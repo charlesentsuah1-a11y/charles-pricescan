@@ -1,0 +1,1477 @@
+import crypto from 'crypto';
+import express, {type NextFunction, type Request, type Response} from 'express';
+import fs from 'fs';
+import path from 'path';
+import {fileURLToPath} from 'url';
+import type {
+  AuthMessageResponse,
+  AuthSessionResponse,
+  AuthStatusResponse,
+  AuthUser,
+  UserRole,
+  UserStatus,
+} from '../src/types/melcom.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const AUTH_STORE_PATH = path.resolve(__dirname, '../data/auth_store.json');
+
+const ENV_SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
+const SESSION_COOKIE_NAME = 'cake_stock_session';
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const RECOVERY_TTL_MS = 30 * 60 * 1000;
+
+const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,32}$/;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export interface StoredUserRecord {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  storeBranch?: string;
+  role: UserRole;
+  status: UserStatus;
+  passwordHash: string;
+  tokenVersion: number;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+  signInCount?: number;
+  adminResetRequested?: boolean;
+  adminResetRequestedAt?: string;
+  resetRequestNote?: string;
+  recoveryCodeHash?: string;
+  recoveryCodeExpiresAt?: string;
+}
+
+interface PersistedAuthStore {
+  version: number;
+  users: StoredUserRecord[];
+  knownBranches?: string[];
+  lastSignupBranch?: string;
+  envAdminDigest?: string;
+  sessionSecret?: string;
+}
+
+export interface AuthenticatedRequest extends Request {
+  authUser?: StoredUserRecord;
+  authJti?: string;
+}
+
+interface TokenPayload {
+  uid: string;
+  ver: number;
+  jti: string;
+  exp: number;
+}
+
+let storeLoaded = false;
+let usersList: StoredUserRecord[] = [];
+let knownBranches: string[] = [];
+let lastSignupBranch = '';
+let envAdminDigest = '';
+let fallbackSessionSecret = '';
+const revokedJtis = new Set<string>();
+const rateBuckets = new Map<string, {count: number; resetAt: number}>();
+
+function getSessionSecret(): string {
+  if (ENV_SESSION_SECRET) {
+    return ENV_SESSION_SECRET;
+  }
+  if (!fallbackSessionSecret) {
+    fallbackSessionSecret = crypto.randomBytes(32).toString('hex');
+    if (storeLoaded) {
+      persistAuthStore();
+    }
+  }
+  return fallbackSessionSecret;
+}
+
+function getEnvAdminDisplayUsername(): string {
+  const configured = process.env.ADMIN_USERNAME?.trim();
+  return configured && USERNAME_PATTERN.test(configured) ? configured : 'Admin';
+}
+
+function getEnvAdminUsername(): string {
+  return getEnvAdminDisplayUsername().toLowerCase();
+}
+
+function getEnvAdminPassword(): string {
+  return process.env.ADMIN_PASSWORD?.trim() || '';
+}
+
+function sha256Buffer(value: string): Buffer {
+  return crypto.createHash('sha256').update(value, 'utf8').digest();
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function safeEqualText(a: string, b: string): boolean {
+  return crypto.timingSafeEqual(sha256Buffer(a), sha256Buffer(b));
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) {
+    return false;
+  }
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) {
+    return false;
+  }
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function signToken(user: StoredUserRecord): {token: string; expiresAt: string} {
+  const exp = Date.now() + TOKEN_TTL_MS;
+  const payload: TokenPayload = {
+    uid: user.id,
+    ver: user.tokenVersion,
+    jti: crypto.randomBytes(16).toString('hex'),
+    exp,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(encodedPayload)
+    .digest('base64url');
+  return {
+    token: `${encodedPayload}.${sig}`,
+    expiresAt: new Date(exp).toISOString(),
+  };
+}
+
+function verifyToken(token: string): TokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    return null;
+  }
+  const [encodedPayload, providedSig] = parts;
+  if (!encodedPayload || !providedSig) {
+    return null;
+  }
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(encodedPayload)
+    .digest('base64url');
+  if (!safeEqualText(providedSig, expectedSig)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encodedPayload, 'base64url').toString('utf8'),
+    ) as Partial<TokenPayload>;
+    if (
+      typeof parsed.uid !== 'string' ||
+      typeof parsed.ver !== 'number' ||
+      typeof parsed.jti !== 'string' ||
+      typeof parsed.exp !== 'number'
+    ) {
+      return null;
+    }
+    if (parsed.exp <= Date.now() || revokedJtis.has(parsed.jti)) {
+      return null;
+    }
+    return parsed as TokenPayload;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookieToken(req: Request): string | null {
+  const rawCookie = req.headers.cookie;
+  if (!rawCookie) {
+    return null;
+  }
+  for (const part of rawCookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === SESSION_COOKIE_NAME) {
+      const value = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return value;
+      }
+    }
+  }
+  return null;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) {
+    return true;
+  }
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  if (typeof forwardedProto === 'string') {
+    return forwardedProto.split(',')[0].trim().toLowerCase() === 'https';
+  }
+  return false;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = Math.floor(TOKEN_TTL_MS / 1000);
+  const encoded = encodeURIComponent(token);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encoded}`,
+    'Path=/api',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/api', 'Max-Age=0', 'HttpOnly'];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function verifyCookieMutationOrigin(req: Request): boolean {
+  if (req.headers['x-requested-with'] !== 'XMLHttpRequest') {
+    return false;
+  }
+  const origin = req.headers.origin;
+  if (!origin) {
+    return true;
+  }
+  try {
+    const parsedOrigin = new URL(origin);
+    const forwardedHost =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim()
+        : '';
+    const expectedHost = (forwardedHost || req.headers.host || '').toLowerCase();
+    return Boolean(expectedHost && parsedOrigin.host.toLowerCase() === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeBranchName(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+
+function registerKnownBranch(branchName: string, markAsLatest = true): string {
+  const clean = normalizeBranchName(branchName);
+  if (!clean) return '';
+  const existingIdx = knownBranches.findIndex((b) => b.toLowerCase() === clean.toLowerCase());
+  const canonical = existingIdx >= 0 ? knownBranches[existingIdx] : clean;
+  if (existingIdx < 0) {
+    knownBranches.push(canonical);
+  }
+  if (markAsLatest) {
+    lastSignupBranch = canonical;
+  }
+  return canonical;
+}
+
+function ensureAuthStoreLoaded(): void {
+  if (storeLoaded) {
+    return;
+  }
+  storeLoaded = true;
+  try {
+    if (fs.existsSync(AUTH_STORE_PATH)) {
+      const raw = fs.readFileSync(AUTH_STORE_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedAuthStore>;
+      if (Array.isArray(parsed.users)) {
+        usersList = parsed.users.filter(
+          (u): u is StoredUserRecord =>
+            Boolean(u && typeof u.id === 'string' && typeof u.username === 'string'),
+        );
+      }
+      if (Array.isArray(parsed.knownBranches)) {
+        for (const b of parsed.knownBranches) {
+          registerKnownBranch(b, false);
+        }
+      }
+      for (const u of usersList) {
+        if (u.storeBranch) {
+          registerKnownBranch(u.storeBranch, false);
+        }
+      }
+      if (typeof parsed.lastSignupBranch === 'string' && parsed.lastSignupBranch.trim()) {
+        lastSignupBranch = registerKnownBranch(parsed.lastSignupBranch, false);
+      }
+      if (typeof parsed.envAdminDigest === 'string') {
+        envAdminDigest = parsed.envAdminDigest;
+      }
+      if (typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32) {
+        fallbackSessionSecret = parsed.sessionSecret;
+      }
+    }
+  } catch {
+    usersList = [];
+    knownBranches = [];
+    lastSignupBranch = '';
+    envAdminDigest = '';
+  }
+  if (!ENV_SESSION_SECRET && !fallbackSessionSecret) {
+    fallbackSessionSecret = crypto.randomBytes(32).toString('hex');
+  }
+  syncEnvAdminOverride();
+}
+
+function persistAuthStore(): void {
+  try {
+    const dir = path.dirname(AUTH_STORE_PATH);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, {recursive: true});
+    }
+    const payload: PersistedAuthStore = {
+      version: 1,
+      users: usersList,
+      knownBranches,
+      lastSignupBranch,
+      envAdminDigest: envAdminDigest || undefined,
+      sessionSecret: fallbackSessionSecret || undefined,
+    };
+    const tmpPath = `${AUTH_STORE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmpPath, AUTH_STORE_PATH);
+  } catch (err) {
+    console.error('Failed to persist auth store:', err);
+  }
+}
+
+function toPublicUser(user: StoredUserRecord): AuthUser {
+  const signInCount = typeof user.signInCount === 'number' ? user.signInCount : user.lastLoginAt ? 1 : 0;
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    fullName: user.fullName,
+    storeBranch: user.storeBranch,
+    role: user.role,
+    status: user.status,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+    lastLoginAt: user.lastLoginAt,
+    signInCount,
+    hasSignedInBefore: Boolean(user.lastLoginAt || signInCount > 0),
+    adminResetRequested: Boolean(user.adminResetRequested),
+    adminResetRequestedAt: user.adminResetRequestedAt,
+    resetRequestNote: user.resetRequestNote,
+  };
+}
+
+function findUserByIdentifier(identifier: string): StoredUserRecord | undefined {
+  const norm = identifier.trim().toLowerCase();
+  if (!norm) return undefined;
+  return usersList.find((u) => u.username === norm || (u.email && u.email === norm));
+}
+
+function hasAnyAdmin(): boolean {
+  ensureAuthStoreLoaded();
+  return usersList.some((u) => u.role === 'admin' && u.status === 'approved');
+}
+
+function syncEnvAdminOverride(): StoredUserRecord | null {
+  const envPass = getEnvAdminPassword();
+  if (!envPass) {
+    return null;
+  }
+  const envUsername = getEnvAdminUsername();
+  const nextDigest = sha256Hex(`${envUsername}:${envPass}`);
+  const digestChanged = envAdminDigest !== nextDigest;
+  let existing = usersList.find((u) => u.username === envUsername);
+  const now = new Date().toISOString();
+  let changed = false;
+
+  if (!existing) {
+    existing = {
+      id: crypto.randomUUID(),
+      username: envUsername,
+      email: '',
+      fullName: 'Administrator',
+      role: 'admin',
+      status: 'approved',
+      passwordHash: '',
+      tokenVersion: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    usersList.push(existing);
+    changed = true;
+  } else if (
+    digestChanged ||
+    existing.role !== 'admin' ||
+    existing.status !== 'approved' ||
+    Boolean(existing.passwordHash) ||
+    Boolean(existing.recoveryCodeHash)
+  ) {
+    existing.role = 'admin';
+    existing.status = 'approved';
+    existing.passwordHash = '';
+    existing.recoveryCodeHash = undefined;
+    existing.recoveryCodeExpiresAt = undefined;
+    existing.adminResetRequested = false;
+    existing.resetRequestNote = undefined;
+    if (digestChanged) {
+      existing.tokenVersion += 1;
+    }
+    existing.updatedAt = now;
+    changed = true;
+  }
+
+  if (digestChanged) {
+    envAdminDigest = nextDigest;
+    changed = true;
+  }
+
+  if (changed) {
+    persistAuthStore();
+  }
+  return existing;
+}
+
+function ensureEnvAdminRecord(): StoredUserRecord | null {
+  ensureAuthStoreLoaded();
+  return syncEnvAdminOverride();
+}
+
+function checkRateLimit(req: Request, res: Response, scope: string, maxRequests = 25): boolean {
+  const now = Date.now();
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const key = `${scope}:${ip}`;
+  const existing = rateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    rateBuckets.set(key, {count: 1, resetAt: now + 5 * 60 * 1000});
+    return true;
+  }
+  if (existing.count >= maxRequests) {
+    res.status(429).json({
+      ok: false,
+      message: 'Too many attempts. Please wait a few minutes and try again.',
+    } satisfies AuthMessageResponse);
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+async function sendRecoveryEmailIfConfigured(
+  toEmail: string,
+  username: string,
+  code: string,
+): Promise<boolean> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const from = process.env.EMAIL_FROM?.trim();
+  if (!apiKey || !from || !toEmail) {
+    return false;
+  }
+
+  try {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from,
+        to: [toEmail],
+        subject: "CAKE's Stock Query Account Recovery Code",
+        text: `Hello ${username},\n\nYour account recovery code is: ${code}\n\nThis code expires in 30 minutes. If you did not request this, contact your administrator.`,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+export function requireApprovedUser(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+): void {
+  ensureAuthStoreLoaded();
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ok: false, message: 'Authentication required.'});
+    return;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  const payload = verifyToken(token);
+  if (!payload) {
+    res.status(401).json({ok: false, message: 'Session expired or invalid. Please sign in.'});
+    return;
+  }
+
+  const user = usersList.find((u) => u.id === payload.uid);
+  if (!user || user.tokenVersion !== payload.ver) {
+    res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in again.'});
+    return;
+  }
+
+  if (user.status !== 'approved') {
+    res.status(403).json({
+      ok: false,
+      status: user.status,
+      message:
+        user.status === 'suspended'
+          ? 'Your account has been suspended by the administrator.'
+          : 'Your account is waiting for admin approval.',
+    });
+    return;
+  }
+
+  req.authUser = user;
+  req.authJti = payload.jti;
+  next();
+}
+
+export function requireAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (!req.authUser || req.authUser.role !== 'admin') {
+    res.status(403).json({ok: false, message: 'Administrator access required.'});
+    return;
+  }
+  next();
+}
+
+export function createAuthRouter(): express.Router {
+  const router = express.Router();
+  ensureAuthStoreLoaded();
+
+  router.get('/auth/status', (_req, res) => {
+    ensureAuthStoreLoaded();
+    const envPass = getEnvAdminPassword();
+    const envOverride = Boolean(envPass);
+    const bootstrapRequired = !envOverride && !hasAnyAdmin();
+    const emailDeliveryConfigured = Boolean(
+      process.env.RESEND_API_KEY?.trim() && process.env.EMAIL_FROM?.trim(),
+    );
+
+    res.json({
+      bootstrapRequired,
+      defaultAdminUsername: getEnvAdminDisplayUsername(),
+      emailDeliveryConfigured,
+      envAdminOverride: envOverride,
+      availableBranches: knownBranches,
+      defaultBranch: lastSignupBranch || knownBranches[0] || '',
+    } satisfies AuthStatusResponse);
+  });
+
+  router.post('/auth/bootstrap-admin', (req, res) => {
+    if (!checkRateLimit(req, res, 'bootstrap', 10)) return;
+    ensureAuthStoreLoaded();
+
+    if (getEnvAdminPassword() || hasAnyAdmin()) {
+      res.status(403).json({
+        ok: false,
+        message: 'Admin account is already initialized.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    const body = req.body as {
+      username?: unknown;
+      email?: unknown;
+      fullName?: unknown;
+      password?: unknown;
+    };
+
+    const username =
+      typeof body.username === 'string' && body.username.trim()
+        ? body.username.trim().toLowerCase()
+        : getEnvAdminUsername();
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const fullName =
+      typeof body.fullName === 'string' && body.fullName.trim()
+        ? body.fullName.trim().slice(0, 80)
+        : 'Administrator';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!USERNAME_PATTERN.test(username)) {
+      res.status(400).json({
+        ok: false,
+        message: 'Username must be 3–32 characters (letters, numbers, ., _, -).',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (email && !EMAIL_PATTERN.test(email)) {
+      res.status(400).json({
+        ok: false,
+        message: 'Enter a valid email address or leave email blank.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({
+        ok: false,
+        message: 'Admin password must be between 8 and 128 characters.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (usersList.some((u) => u.username === username || (email && u.email === email))) {
+      res.status(409).json({
+        ok: false,
+        message: 'Username or email is already taken.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const adminUser: StoredUserRecord = {
+      id: crypto.randomUUID(),
+      username,
+      email,
+      fullName,
+      role: 'admin',
+      status: 'approved',
+      passwordHash: hashPassword(password),
+      tokenVersion: 1,
+      createdAt: now,
+      updatedAt: now,
+      lastLoginAt: now,
+      signInCount: 1,
+    };
+
+    usersList.push(adminUser);
+    persistAuthStore();
+
+    const {token, expiresAt} = signToken(adminUser);
+    setSessionCookie(req, res, token);
+    res.status(201).json({
+      token,
+      expiresAt,
+      user: toPublicUser(adminUser),
+    } satisfies AuthSessionResponse);
+  });
+
+  router.post('/auth/signup', (req, res) => {
+    if (!checkRateLimit(req, res, 'signup', 20)) return;
+    ensureAuthStoreLoaded();
+
+    const body = req.body as {
+      fullName?: unknown;
+      username?: unknown;
+      email?: unknown;
+      storeBranch?: unknown;
+      password?: unknown;
+    };
+
+    const fullName = typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 80) : '';
+    const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const rawBranch = normalizeBranchName(body.storeBranch);
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (fullName.length < 2) {
+      res.status(400).json({
+        ok: false,
+        message: 'Please enter your full name.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (rawBranch.length < 2) {
+      res.status(400).json({
+        ok: false,
+        message: 'Please select or enter your store branch.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (!USERNAME_PATTERN.test(username)) {
+      res.status(400).json({
+        ok: false,
+        message: 'Username must be 3–32 characters (letters, numbers, ., _, -).',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (!EMAIL_PATTERN.test(email)) {
+      res.status(400).json({
+        ok: false,
+        message: 'Please enter a valid email address for account recovery.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({
+        ok: false,
+        message: 'Password must be between 8 and 128 characters.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    if (username === getEnvAdminUsername() && getEnvAdminPassword()) {
+      res.status(409).json({
+        ok: false,
+        message: 'That username is reserved.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    // Check existing signup history by username or email and treat accordingly
+    const existingAccount = usersList.find(
+      (u) => u.username === username || (email && u.email === email),
+    );
+    if (existingAccount) {
+      if (existingAccount.status === 'approved') {
+        res.status(409).json({
+          ok: false,
+          status: 'approved',
+          existingAccount: true,
+          message:
+            'This account already exists in our records and is approved. Please sign in with your credentials instead.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+      if (existingAccount.status === 'suspended') {
+        res.status(403).json({
+          ok: false,
+          status: 'suspended',
+          existingAccount: true,
+          message:
+            'Signup history shows this account was suspended by an administrator. Contact your administrator to reactivate it.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+      res.status(409).json({
+        ok: false,
+        status: 'pending',
+        existingAccount: true,
+        message:
+          'You have already signed up with these details and your account is awaiting administrator approval.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    const storeBranch = registerKnownBranch(rawBranch, true);
+    const now = new Date().toISOString();
+    const newUser: StoredUserRecord = {
+      id: crypto.randomUUID(),
+      username,
+      email,
+      fullName,
+      storeBranch,
+      role: 'user',
+      status: 'pending',
+      passwordHash: hashPassword(password),
+      tokenVersion: 1,
+      createdAt: now,
+      updatedAt: now,
+      signInCount: 0,
+    };
+
+    usersList.push(newUser);
+    persistAuthStore();
+
+    res.status(201).json({
+      ok: true,
+      status: 'pending',
+      message: `Account registered for ${storeBranch}. An administrator must approve your account before you can access the app.`,
+    } satisfies AuthMessageResponse);
+  });
+
+  router.post('/auth/signup-status', (req, res) => {
+    if (!checkRateLimit(req, res, 'signup-status', 30)) return;
+    ensureAuthStoreLoaded();
+
+    const body = req.body as {identifier?: unknown};
+    const identifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+    if (!identifier) {
+      res.status(400).json({
+        found: false,
+        message: 'Enter a username or email to check signup history.',
+      });
+      return;
+    }
+
+    const existing = findUserByIdentifier(identifier);
+    if (!existing) {
+      res.json({
+        found: false,
+        message: 'No previous signup found for those details.',
+      });
+      return;
+    }
+
+    const hasSignedInBefore = Boolean(
+      existing.lastLoginAt || (typeof existing.signInCount === 'number' && existing.signInCount > 0),
+    );
+    if (existing.status === 'approved') {
+      res.json({
+        found: true,
+        status: 'approved',
+        hasSignedInBefore,
+        message: hasSignedInBefore
+          ? 'Your account is approved and has signed in before. Sign in directly.'
+          : 'Your signup has been approved! You can sign in now.',
+      });
+      return;
+    }
+    if (existing.status === 'suspended') {
+      res.json({
+        found: true,
+        status: 'suspended',
+        hasSignedInBefore,
+        message: 'Your account is currently suspended. Contact your administrator.',
+      });
+      return;
+    }
+
+    res.json({
+      found: true,
+      status: 'pending',
+      hasSignedInBefore: false,
+      message: 'Your signup is still awaiting administrator approval.',
+    });
+  });
+
+  router.post('/auth/login', (req, res) => {
+    if (!checkRateLimit(req, res, 'login', 25)) return;
+    ensureAuthStoreLoaded();
+
+    const body = req.body as {identifier?: unknown; username?: unknown; password?: unknown};
+    const rawIdentifier =
+      typeof body.identifier === 'string'
+        ? body.identifier
+        : typeof body.username === 'string'
+          ? body.username
+          : '';
+    const identifier = rawIdentifier.trim().toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!identifier || !password) {
+      res.status(400).json({
+        ok: false,
+        message: 'Enter your username or email and password.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    const envPass = getEnvAdminPassword();
+    const envAdminUsername = getEnvAdminUsername();
+    const matchedUser = findUserByIdentifier(identifier);
+
+    // If ADMIN_PASSWORD is set in env, it overrides any previous credentials for the admin account
+    if (
+      envPass &&
+      (identifier === envAdminUsername ||
+        (matchedUser && matchedUser.username === envAdminUsername))
+    ) {
+      if (!safeEqualText(password, envPass)) {
+        res.status(401).json({
+          ok: false,
+          message:
+            'Incorrect Admin password. Admin sign-in is currently controlled by the ADMIN_PASSWORD secret—update ADMIN_PASSWORD in Settings -> Secrets (or clear it and reset data/auth_store.json to claim via setup).',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+      const envAdminUser = ensureEnvAdminRecord();
+      if (!envAdminUser) {
+        res.status(500).json({ok: false, message: 'Admin record initialization failed.'});
+        return;
+      }
+      const ip = req.ip || req.socket.remoteAddress || 'unknown';
+      rateBuckets.delete(`login:${ip}`);
+      envAdminUser.lastLoginAt = new Date().toISOString();
+      envAdminUser.signInCount = (envAdminUser.signInCount ?? 0) + 1;
+      persistAuthStore();
+      const {token, expiresAt} = signToken(envAdminUser);
+      setSessionCookie(req, res, token);
+      res.json({
+        token,
+        expiresAt,
+        user: toPublicUser(envAdminUser),
+      } satisfies AuthSessionResponse);
+      return;
+    }
+
+    const user = matchedUser;
+    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+      res.status(401).json({
+        ok: false,
+        message: 'Invalid username/email or password.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    if (user.status === 'pending') {
+      res.status(403).json({
+        ok: false,
+        status: 'pending',
+        message: 'Your signup is awaiting administrator approval before you can sign in.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    if (user.status === 'suspended') {
+      res.status(403).json({
+        ok: false,
+        status: 'suspended',
+        message: 'Your account has been suspended. Please contact the administrator.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    rateBuckets.delete(`login:${ip}`);
+    user.lastLoginAt = new Date().toISOString();
+    user.signInCount = (user.signInCount ?? 0) + 1;
+    persistAuthStore();
+
+    const {token, expiresAt} = signToken(user);
+    setSessionCookie(req, res, token);
+    res.json({
+      token,
+      expiresAt,
+      user: toPublicUser(user),
+    } satisfies AuthSessionResponse);
+  });
+
+  // Restore remembered online session via HttpOnly cookie
+  router.post('/auth/session', (req, res) => {
+    ensureAuthStoreLoaded();
+    if (!verifyCookieMutationOrigin(req)) {
+      res.status(403).json({ok: false, message: 'Cross-origin session check rejected.'});
+      return;
+    }
+
+    const cookieToken = parseCookieToken(req);
+    if (!cookieToken) {
+      res.status(401).json({ok: false, message: 'No active remembered session.'});
+      return;
+    }
+
+    const payload = verifyToken(cookieToken);
+    if (!payload) {
+      clearSessionCookie(req, res);
+      res.status(401).json({ok: false, message: 'Remembered session expired. Please sign in.'});
+      return;
+    }
+
+    const user = usersList.find((u) => u.id === payload.uid);
+    if (!user) {
+      clearSessionCookie(req, res);
+      res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in.'});
+      return;
+    }
+
+    if (user.status !== 'approved') {
+      clearSessionCookie(req, res);
+      res.status(403).json({
+        ok: false,
+        status: user.status,
+        message:
+          user.status === 'suspended'
+            ? 'Your account has been suspended by the administrator.'
+            : 'Your account is waiting for administrator approval.',
+      });
+      return;
+    }
+
+    if (user.tokenVersion !== payload.ver) {
+      clearSessionCookie(req, res);
+      res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in.'});
+      return;
+    }
+
+    const {token, expiresAt} = signToken(user);
+    setSessionCookie(req, res, token);
+    res.json({
+      token,
+      expiresAt,
+      user: toPublicUser(user),
+    } satisfies AuthSessionResponse);
+  });
+
+  router.get('/auth/me', requireApprovedUser, (req: AuthenticatedRequest, res) => {
+    res.json({user: toPublicUser(req.authUser!)});
+  });
+
+  router.post('/auth/logout', (req, res) => {
+    ensureAuthStoreLoaded();
+    const authHeader = req.headers.authorization;
+    const bearer =
+      authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const cookieToken = verifyCookieMutationOrigin(req) ? parseCookieToken(req) : null;
+    const rawToken = bearer || cookieToken;
+    if (rawToken) {
+      const payload = verifyToken(rawToken);
+      if (payload) {
+        revokedJtis.add(payload.jti);
+        const user = usersList.find((u) => u.id === payload.uid);
+        if (user && user.tokenVersion === payload.ver) {
+          user.tokenVersion += 1;
+          persistAuthStore();
+        }
+      }
+    }
+    clearSessionCookie(req, res);
+    res.json({ok: true, message: 'Signed out.'} satisfies AuthMessageResponse);
+  });
+
+  router.patch('/auth/profile', requireApprovedUser, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const body = req.body as {fullName?: unknown; email?: unknown};
+
+    const nextFullName =
+      typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 80) : user.fullName;
+    const nextEmail =
+      typeof body.email === 'string' ? body.email.trim().toLowerCase() : user.email;
+
+    if (nextFullName.length < 2) {
+      res.status(400).json({ok: false, message: 'Full name must be at least 2 characters.'});
+      return;
+    }
+    if (nextEmail && !EMAIL_PATTERN.test(nextEmail)) {
+      res.status(400).json({ok: false, message: 'Enter a valid email address.'});
+      return;
+    }
+    if (nextEmail && usersList.some((u) => u.id !== user.id && u.email === nextEmail)) {
+      res.status(409).json({ok: false, message: 'That email is already used by another account.'});
+      return;
+    }
+
+    user.fullName = nextFullName;
+    user.email = nextEmail;
+    user.updatedAt = new Date().toISOString();
+    persistAuthStore();
+
+    res.json({user: toPublicUser(user)});
+  });
+
+  router.post('/auth/change-password', requireApprovedUser, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    if (getEnvAdminPassword() && user.username === getEnvAdminUsername()) {
+      res.status(400).json({
+        ok: false,
+        message: 'This admin password is controlled by ADMIN_PASSWORD in environment secrets.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    const body = req.body as {currentPassword?: unknown; newPassword?: unknown};
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+    if (!currentPassword || !verifyPassword(currentPassword, user.passwordHash)) {
+      res.status(400).json({
+        ok: false,
+        message: 'Current password is incorrect.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      res.status(400).json({
+        ok: false,
+        message: 'New password must be between 8 and 128 characters.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (currentPassword === newPassword) {
+      res.status(400).json({
+        ok: false,
+        message: 'New password must be different from your current password.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    user.passwordHash = hashPassword(newPassword);
+    user.tokenVersion += 1;
+    user.adminResetRequested = false;
+    user.recoveryCodeHash = undefined;
+    user.recoveryCodeExpiresAt = undefined;
+    user.updatedAt = new Date().toISOString();
+    persistAuthStore();
+
+    if (req.authJti) {
+      revokedJtis.add(req.authJti);
+    }
+    const {token, expiresAt} = signToken(user);
+    setSessionCookie(req, res, token);
+    res.json({
+      token,
+      expiresAt,
+      user: toPublicUser(user),
+    } satisfies AuthSessionResponse);
+  });
+
+  router.post('/auth/forgot-password', async (req, res) => {
+    if (!checkRateLimit(req, res, 'forgot', 15)) return;
+    ensureAuthStoreLoaded();
+
+    const body = req.body as {identifier?: unknown; mode?: unknown; note?: unknown};
+    const identifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+    const mode = body.mode === 'admin' ? 'admin' : 'email';
+    const note = typeof body.note === 'string' ? body.note.trim().slice(0, 160) : '';
+
+    if (!identifier) {
+      res.status(400).json({
+        ok: false,
+        message: 'Enter your username or registered email address.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    const user = findUserByIdentifier(identifier);
+    let emailSent = false;
+
+    if (user && !(getEnvAdminPassword() && user.username === getEnvAdminUsername())) {
+      const now = new Date().toISOString();
+      if (mode === 'email' && user.email) {
+        const rawCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+        user.recoveryCodeHash = sha256Hex(rawCode);
+        user.recoveryCodeExpiresAt = new Date(Date.now() + RECOVERY_TTL_MS).toISOString();
+        emailSent = await sendRecoveryEmailIfConfigured(user.email, user.username, rawCode);
+        if (!emailSent) {
+          user.adminResetRequested = true;
+          user.adminResetRequestedAt = now;
+          user.resetRequestNote = note || 'Email recovery requested (awaiting admin code/reset)';
+        }
+      } else {
+        user.adminResetRequested = true;
+        user.adminResetRequestedAt = now;
+        user.resetRequestNote = note || 'Requested password reset via admin';
+      }
+      user.updatedAt = now;
+      persistAuthStore();
+    }
+
+    res.json({
+      ok: true,
+      emailSent,
+      adminResetRequested: !emailSent,
+      message: emailSent
+        ? 'If that account exists, a recovery code has been sent to its registered email.'
+        : 'If that account exists, your reset request has been sent to the administrator (or enter a recovery code issued by your admin below).',
+    } satisfies AuthMessageResponse);
+  });
+
+  router.post('/auth/reset-password', (req, res) => {
+    if (!checkRateLimit(req, res, 'reset', 20)) return;
+    ensureAuthStoreLoaded();
+
+    const body = req.body as {
+      identifier?: unknown;
+      recoveryCode?: unknown;
+      newPassword?: unknown;
+    };
+    const identifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+    const recoveryCode =
+      typeof body.recoveryCode === 'string' ? body.recoveryCode.trim().toUpperCase() : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+    if (!identifier || !recoveryCode || newPassword.length < 8 || newPassword.length > 128) {
+      res.status(400).json({
+        ok: false,
+        message: 'Enter your username/email, valid recovery code, and a password of 8–128 characters.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    const user = findUserByIdentifier(identifier);
+    if (getEnvAdminPassword() && user && user.username === getEnvAdminUsername()) {
+      res.status(400).json({
+        ok: false,
+        message: 'This admin password is controlled by ADMIN_PASSWORD in environment secrets.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+    if (
+      !user ||
+      !user.recoveryCodeHash ||
+      !user.recoveryCodeExpiresAt ||
+      new Date(user.recoveryCodeExpiresAt).getTime() <= Date.now()
+    ) {
+      res.status(400).json({
+        ok: false,
+        message: 'Invalid or expired recovery code.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    if (!safeEqualText(sha256Hex(recoveryCode), user.recoveryCodeHash)) {
+      res.status(400).json({
+        ok: false,
+        message: 'Invalid or expired recovery code.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
+    user.passwordHash = hashPassword(newPassword);
+    user.recoveryCodeHash = undefined;
+    user.recoveryCodeExpiresAt = undefined;
+    user.adminResetRequested = false;
+    user.resetRequestNote = undefined;
+    user.tokenVersion += 1;
+    user.updatedAt = new Date().toISOString();
+    persistAuthStore();
+
+    res.json({
+      ok: true,
+      message:
+        user.status === 'approved'
+          ? 'Password reset complete. You can now sign in with your new password.'
+          : 'Password updated. Your account still requires administrator approval to sign in.',
+    } satisfies AuthMessageResponse);
+  });
+
+  // --- Admin User Management Routes ---
+  router.get('/admin/users', requireApprovedUser, requireAdmin, (_req, res) => {
+    ensureAuthStoreLoaded();
+    const sorted = [...usersList].sort((a, b) => {
+      if (a.status === 'pending' && b.status !== 'pending') return -1;
+      if (b.status === 'pending' && a.status !== 'pending') return 1;
+      if (a.adminResetRequested && !b.adminResetRequested) return -1;
+      if (b.adminResetRequested && !a.adminResetRequested) return 1;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+    res.json({users: sorted.map(toPublicUser)});
+  });
+
+  router.patch('/admin/users/:id', requireApprovedUser, requireAdmin, (req: AuthenticatedRequest, res) => {
+    ensureAuthStoreLoaded();
+    const target = usersList.find((u) => u.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ok: false, message: 'User not found.'});
+      return;
+    }
+
+    const body = req.body as {
+      fullName?: unknown;
+      username?: unknown;
+      email?: unknown;
+      storeBranch?: unknown;
+      role?: unknown;
+      status?: unknown;
+    };
+
+    const nextFullName =
+      typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 80) : target.fullName;
+    const nextUsername =
+      typeof body.username === 'string' ? body.username.trim().toLowerCase() : target.username;
+    const nextEmail =
+      typeof body.email === 'string' ? body.email.trim().toLowerCase() : target.email;
+    const nextBranch =
+      typeof body.storeBranch === 'string'
+        ? registerKnownBranch(body.storeBranch, false) || undefined
+        : target.storeBranch;
+    const nextRole: UserRole =
+      body.role === 'admin' || body.role === 'user' ? body.role : target.role;
+    const nextStatus: UserStatus =
+      body.status === 'pending' || body.status === 'approved' || body.status === 'suspended'
+        ? body.status
+        : target.status;
+
+    if (nextFullName.length < 2) {
+      res.status(400).json({ok: false, message: 'Full name must be at least 2 characters.'});
+      return;
+    }
+    if (!USERNAME_PATTERN.test(nextUsername)) {
+      res.status(400).json({
+        ok: false,
+        message: 'Username must be 3–32 characters (letters, numbers, ., _, -).',
+      });
+      return;
+    }
+    if (nextEmail && !EMAIL_PATTERN.test(nextEmail)) {
+      res.status(400).json({ok: false, message: 'Invalid email address.'});
+      return;
+    }
+    if (usersList.some((u) => u.id !== target.id && u.username === nextUsername)) {
+      res.status(409).json({ok: false, message: 'Username already belongs to another user.'});
+      return;
+    }
+    if (nextEmail && usersList.some((u) => u.id !== target.id && u.email === nextEmail)) {
+      res.status(409).json({ok: false, message: 'Email already belongs to another user.'});
+      return;
+    }
+
+    if (
+      getEnvAdminPassword() &&
+      target.username === getEnvAdminUsername() &&
+      (nextUsername !== target.username || nextRole !== 'admin' || nextStatus !== 'approved')
+    ) {
+      res.status(400).json({
+        ok: false,
+        message:
+          'The environment-managed admin account username, role, and active status cannot be changed here.',
+      });
+      return;
+    }
+
+    if (target.id === req.authUser?.id && (nextRole !== 'admin' || nextStatus !== 'approved')) {
+      res.status(400).json({
+        ok: false,
+        message: 'You cannot suspend or demote your own active admin account.',
+      });
+      return;
+    }
+
+    const activeAdminCount = usersList.filter(
+      (u) => u.role === 'admin' && u.status === 'approved',
+    ).length;
+    if (
+      target.role === 'admin' &&
+      target.status === 'approved' &&
+      (nextRole !== 'admin' || nextStatus !== 'approved') &&
+      activeAdminCount <= 1
+    ) {
+      res.status(400).json({
+        ok: false,
+        message: 'At least one approved administrator account must remain active.',
+      });
+      return;
+    }
+
+    const revokeExistingSession =
+      nextStatus !== 'approved' || nextRole !== target.role || nextUsername !== target.username;
+
+    target.fullName = nextFullName;
+    target.username = nextUsername;
+    target.email = nextEmail;
+    target.storeBranch = nextBranch;
+    target.role = nextRole;
+    target.status = nextStatus;
+    if (revokeExistingSession) {
+      target.tokenVersion += 1;
+    }
+    target.updatedAt = new Date().toISOString();
+    persistAuthStore();
+
+    res.json({user: toPublicUser(target)});
+  });
+
+  router.post(
+    '/admin/users/:id/reset-password',
+    requireApprovedUser,
+    requireAdmin,
+    (req, res) => {
+      ensureAuthStoreLoaded();
+      const target = usersList.find((u) => u.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ok: false, message: 'User not found.'});
+        return;
+      }
+
+      if (getEnvAdminPassword() && target.username === getEnvAdminUsername()) {
+        res.status(400).json({
+          ok: false,
+          message: 'This admin password is controlled by ADMIN_PASSWORD in environment secrets.',
+        });
+        return;
+      }
+
+      const body = req.body as {newPassword?: unknown; generateRecoveryCode?: unknown};
+      const now = new Date().toISOString();
+
+      if (body.generateRecoveryCode === true) {
+        const recoveryCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+        target.recoveryCodeHash = sha256Hex(recoveryCode);
+        target.recoveryCodeExpiresAt = new Date(Date.now() + RECOVERY_TTL_MS).toISOString();
+        target.updatedAt = now;
+        persistAuthStore();
+        res.json({
+          ok: true,
+          recoveryCode,
+          expiresAt: target.recoveryCodeExpiresAt,
+          user: toPublicUser(target),
+        });
+        return;
+      }
+
+      const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+      if (newPassword.length < 8 || newPassword.length > 128) {
+        res.status(400).json({
+          ok: false,
+          message: 'Password must be between 8 and 128 characters.',
+        });
+        return;
+      }
+
+      target.passwordHash = hashPassword(newPassword);
+      target.tokenVersion += 1;
+      target.adminResetRequested = false;
+      target.resetRequestNote = undefined;
+      target.recoveryCodeHash = undefined;
+      target.recoveryCodeExpiresAt = undefined;
+      target.updatedAt = now;
+      persistAuthStore();
+
+      res.json({
+        ok: true,
+        message: `Password reset for ${target.username}.`,
+        user: toPublicUser(target),
+      });
+    },
+  );
+
+  router.delete('/admin/users/:id', requireApprovedUser, requireAdmin, (req: AuthenticatedRequest, res) => {
+    ensureAuthStoreLoaded();
+    const index = usersList.findIndex((u) => u.id === req.params.id);
+    if (index === -1) {
+      res.status(404).json({ok: false, message: 'User not found.'});
+      return;
+    }
+
+    const target = usersList[index];
+    if (getEnvAdminPassword() && target.username === getEnvAdminUsername()) {
+      res.status(400).json({
+        ok: false,
+        message: 'Cannot delete the environment-managed administrator account.',
+      });
+      return;
+    }
+    if (target.id === req.authUser?.id) {
+      res.status(400).json({ok: false, message: 'You cannot delete your own active admin account.'});
+      return;
+    }
+
+    const activeAdminCount = usersList.filter(
+      (u) => u.role === 'admin' && u.status === 'approved',
+    ).length;
+    if (target.role === 'admin' && target.status === 'approved' && activeAdminCount <= 1) {
+      res.status(400).json({
+        ok: false,
+        message: 'Cannot delete the only active administrator account.',
+      });
+      return;
+    }
+
+    usersList.splice(index, 1);
+    persistAuthStore();
+
+    res.json({ok: true, deletedId: target.id});
+  });
+
+  return router;
+}
