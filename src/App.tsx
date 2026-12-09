@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {AuthGate} from './components/AuthGate.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
+import {apiUrl} from './utils/apiUrl.ts';
 import {playScanBeep, triggerNativeHardwareScanner} from './utils/scannerFeedback.ts';
 
 const AdminUsersPanel = lazy(() =>
@@ -96,13 +97,14 @@ async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = 2200,
 ): Promise<Response> {
+  const target = apiUrl(input);
   if (typeof AbortController === 'undefined') {
-    return fetch(input, init);
+    return fetch(target, init);
   }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(input, {...init, signal: controller.signal});
+    return await fetch(target, {...init, signal: controller.signal});
   } finally {
     window.clearTimeout(timer);
   }
@@ -256,7 +258,7 @@ export default function App() {
           '/api/auth/session',
           {
             method: 'POST',
-            credentials: 'same-origin',
+            credentials: 'include',
             headers: {'X-Requested-With': 'XMLHttpRequest'},
           },
           2200,
@@ -371,9 +373,9 @@ export default function App() {
     let active = true;
     async function upgradeOfflineSession() {
       try {
-        const res = await fetch('/api/auth/session', {
+        const res = await fetch(apiUrl('/api/auth/session'), {
           method: 'POST',
-          credentials: 'same-origin',
+          credentials: 'include',
           headers: {'X-Requested-With': 'XMLHttpRequest'},
         });
         if (!active) return;
@@ -462,9 +464,9 @@ export default function App() {
       if (tokenToRevoke) {
         headers.Authorization = `Bearer ${tokenToRevoke}`;
       }
-      void fetch('/api/auth/logout', {
+      void fetch(apiUrl('/api/auth/logout'), {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers,
       }).catch(() => {});
     }
@@ -478,7 +480,7 @@ export default function App() {
     let active = true;
     async function loadPendingBadge() {
       try {
-        const res = await fetch('/api/admin/users', {
+        const res = await fetch(apiUrl('/api/admin/users'), {
           headers: {Authorization: `Bearer ${authToken}`},
         });
         if (!res.ok) return;

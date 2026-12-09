@@ -9,6 +9,7 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
+import {apiUrl} from '../utils/apiUrl.ts';
 import type {
   AuthMessageResponse,
   AuthSessionResponse,
@@ -64,8 +65,9 @@ export function ProfileView({
     setProfileSaving(true);
 
     try {
-      const res = await fetch('/api/auth/profile', {
+      const res = await fetch(apiUrl('/api/auth/profile'), {
         method: 'PATCH',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -107,9 +109,9 @@ export function ProfileView({
 
     setPasswordSaving(true);
     try {
-      const res = await fetch('/api/auth/change-password', {
+      const res = await fetch(apiUrl('/api/auth/change-password'), {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,

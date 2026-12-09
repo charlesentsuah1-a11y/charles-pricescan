@@ -13,6 +13,7 @@ import type {
   SyncStatusResponse,
   UserStatus,
 } from '../types/melcom.ts';
+import {apiUrl} from '../utils/apiUrl.ts';
 
 const DB_NAME = 'melcom_pricescan_db';
 const DB_VERSION = 3;
@@ -87,7 +88,7 @@ async function authedFetch(input: string, init: RequestInit = {}): Promise<Respo
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const response = await fetch(input, {...init, headers});
+  const response = await fetch(apiUrl(input), {...init, headers});
   if ((response.status === 401 || response.status === 403) && unauthorizedHandler) {
     unauthorizedHandler();
   }

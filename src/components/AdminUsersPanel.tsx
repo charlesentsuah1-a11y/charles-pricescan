@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type {AuthUser, UserRole, UserStatus} from '../types/melcom.ts';
+import {apiUrl} from '../utils/apiUrl.ts';
 
 interface AdminUsersPanelProps {
   authToken: string;
@@ -64,7 +65,7 @@ export function AdminUsersPanel({
     }
     setIsLoading(true);
     try {
-      const res = await fetch('/api/admin/users', {
+      const res = await fetch(apiUrl('/api/admin/users'), {
         headers: {Authorization: `Bearer ${authToken}`},
       });
       const data = (await res.json()) as {users?: AuthUser[]; message?: string};
@@ -124,7 +125,7 @@ export function AdminUsersPanel({
   const handleQuickStatus = async (user: AuthUser, nextStatus: UserStatus) => {
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+      const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}`), {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -167,7 +168,7 @@ export function AdminUsersPanel({
     e.preventDefault();
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+      const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(userId)}`), {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -207,7 +208,7 @@ export function AdminUsersPanel({
       return;
     }
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`, {
+      const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -232,7 +233,7 @@ export function AdminUsersPanel({
   const handleIssueRecoveryCode = async (user: AuthUser) => {
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`, {
+      const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -262,7 +263,7 @@ export function AdminUsersPanel({
   const handleDeleteUser = async (user: AuthUser) => {
     setFeedback(null);
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+      const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}`), {
         method: 'DELETE',
         headers: {Authorization: `Bearer ${authToken}`},
       });

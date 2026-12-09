@@ -3,6 +3,13 @@ import express, {type NextFunction, type Request, type Response} from 'express';
 import fs from 'fs';
 import path from 'path';
 import {fileURLToPath} from 'url';
+import {
+  getActivePersistenceMode,
+  readLocalOrTmpJson,
+  readRemoteJson,
+  writeLocalOrTmpJson,
+  writeRemoteJson,
+} from './remoteStore.ts';
 import type {
   AuthMessageResponse,
   AuthSessionResponse,
@@ -15,6 +22,13 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const AUTH_STORE_PATH = path.resolve(__dirname, '../data/auth_store.json');
+const AUTH_STORE_OPTIONS = {
+  primaryFilePath: AUTH_STORE_PATH,
+  bundledSeedPaths: [path.resolve(process.cwd(), 'data/auth_store.json')],
+  tmpFileName: 'auth_store.json',
+  kvKey: 'cake_stock_query:auth_store',
+  githubDefaultPath: process.env.GITHUB_AUTH_PATH?.trim() || 'data/auth_store.json',
+};
 
 const ENV_SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
 const SESSION_COOKIE_NAME = 'cake_stock_session';
@@ -67,6 +81,8 @@ interface TokenPayload {
 }
 
 let storeLoaded = false;
+let lastRemoteSyncAt = 0;
+let remoteLoadInFlight: Promise<void> | null = null;
 let usersList: StoredUserRecord[] = [];
 let knownBranches: string[] = [];
 let lastSignupBranch = '';
@@ -218,7 +234,7 @@ function parseCookieToken(req: Request): string | null {
 }
 
 function isHttpsRequest(req: Request): boolean {
-  if (req.secure) {
+  if (req.secure || Boolean(process.env.VERCEL)) {
     return true;
   }
   const forwardedProto = req.headers['x-forwarded-proto'];
@@ -255,6 +271,58 @@ function clearSessionCookie(req: Request, res: Response): void {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
+export function isTrustedOriginUrl(origin: string, req: Request): boolean {
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'https:' && parsedOrigin.protocol !== 'http:') {
+      return false;
+    }
+    const originHost = parsedOrigin.host.toLowerCase();
+    const originHostname = parsedOrigin.hostname.toLowerCase();
+
+    const forwardedHost =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
+        : '';
+    const expectedHost = (forwardedHost || req.headers.host || '').toLowerCase();
+    if (expectedHost && originHost === expectedHost) {
+      return true;
+    }
+
+    if (
+      originHostname === 'charles-pricescan.vercel.app' ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.vercel.app')) ||
+      originHostname === 'localhost' ||
+      originHostname === '127.0.0.1'
+    ) {
+      return true;
+    }
+
+    const appUrl = process.env.APP_URL?.trim();
+    if (appUrl) {
+      try {
+        if (new URL(appUrl).origin.toLowerCase() === parsedOrigin.origin.toLowerCase()) {
+          return true;
+        }
+      } catch {
+        // Ignore invalid APP_URL
+      }
+    }
+
+    const extraAllowed = (process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (extraAllowed.includes(parsedOrigin.origin.toLowerCase()) || extraAllowed.includes(originHost)) {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function verifyCookieMutationOrigin(req: Request): boolean {
   if (req.headers['x-requested-with'] !== 'XMLHttpRequest') {
     return false;
@@ -263,17 +331,7 @@ function verifyCookieMutationOrigin(req: Request): boolean {
   if (!origin) {
     return true;
   }
-  try {
-    const parsedOrigin = new URL(origin);
-    const forwardedHost =
-      typeof req.headers['x-forwarded-host'] === 'string'
-        ? req.headers['x-forwarded-host'].split(',')[0].trim()
-        : '';
-    const expectedHost = (forwardedHost || req.headers.host || '').toLowerCase();
-    return Boolean(expectedHost && parsedOrigin.host.toLowerCase() === expectedHost);
-  } catch {
-    return false;
-  }
+  return isTrustedOriginUrl(origin, req);
 }
 
 function normalizeBranchName(raw: unknown): string {
@@ -295,41 +353,50 @@ function registerKnownBranch(branchName: string, markAsLatest = true): string {
   return canonical;
 }
 
+function applyLoadedAuthStoreJson(raw: string | null): void {
+  if (!raw) {
+    return;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<PersistedAuthStore>;
+    if (Array.isArray(parsed.users)) {
+      usersList = parsed.users.filter(
+        (u): u is StoredUserRecord =>
+          Boolean(u && typeof u.id === 'string' && typeof u.username === 'string'),
+      );
+    }
+    if (Array.isArray(parsed.knownBranches)) {
+      for (const b of parsed.knownBranches) {
+        registerKnownBranch(b, false);
+      }
+    }
+    for (const u of usersList) {
+      if (u.storeBranch) {
+        registerKnownBranch(u.storeBranch, false);
+      }
+    }
+    if (typeof parsed.lastSignupBranch === 'string' && parsed.lastSignupBranch.trim()) {
+      lastSignupBranch = registerKnownBranch(parsed.lastSignupBranch, false);
+    }
+    if (typeof parsed.envAdminDigest === 'string') {
+      envAdminDigest = parsed.envAdminDigest;
+    }
+    if (typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32) {
+      fallbackSessionSecret = parsed.sessionSecret;
+    }
+  } catch {
+    // Keep existing memory state if parsed payload is invalid
+  }
+}
+
 function ensureAuthStoreLoaded(): void {
   if (storeLoaded) {
     return;
   }
   storeLoaded = true;
   try {
-    if (fs.existsSync(AUTH_STORE_PATH)) {
-      const raw = fs.readFileSync(AUTH_STORE_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedAuthStore>;
-      if (Array.isArray(parsed.users)) {
-        usersList = parsed.users.filter(
-          (u): u is StoredUserRecord =>
-            Boolean(u && typeof u.id === 'string' && typeof u.username === 'string'),
-        );
-      }
-      if (Array.isArray(parsed.knownBranches)) {
-        for (const b of parsed.knownBranches) {
-          registerKnownBranch(b, false);
-        }
-      }
-      for (const u of usersList) {
-        if (u.storeBranch) {
-          registerKnownBranch(u.storeBranch, false);
-        }
-      }
-      if (typeof parsed.lastSignupBranch === 'string' && parsed.lastSignupBranch.trim()) {
-        lastSignupBranch = registerKnownBranch(parsed.lastSignupBranch, false);
-      }
-      if (typeof parsed.envAdminDigest === 'string') {
-        envAdminDigest = parsed.envAdminDigest;
-      }
-      if (typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32) {
-        fallbackSessionSecret = parsed.sessionSecret;
-      }
-    }
+    const raw = readLocalOrTmpJson(AUTH_STORE_OPTIONS);
+    applyLoadedAuthStoreJson(raw);
   } catch {
     usersList = [];
     knownBranches = [];
@@ -342,23 +409,62 @@ function ensureAuthStoreLoaded(): void {
   syncEnvAdminOverride();
 }
 
+async function ensureAuthStoreLoadedAsync(forceRefresh = false): Promise<void> {
+  ensureAuthStoreLoaded();
+  const mode = getActivePersistenceMode(AUTH_STORE_OPTIONS.githubDefaultPath);
+  if (mode === 'file' && lastRemoteSyncAt > 0 && !forceRefresh) {
+    return;
+  }
+  const now = Date.now();
+  if (!forceRefresh && lastRemoteSyncAt > 0 && now - lastRemoteSyncAt < 15000) {
+    return;
+  }
+  if (remoteLoadInFlight) {
+    return remoteLoadInFlight;
+  }
+  remoteLoadInFlight = (async () => {
+    try {
+      if (mode !== 'file') {
+        const remoteRaw = await readRemoteJson(AUTH_STORE_OPTIONS);
+        if (remoteRaw) {
+          applyLoadedAuthStoreJson(remoteRaw);
+          syncEnvAdminOverride();
+        }
+      }
+      lastRemoteSyncAt = Date.now();
+    } catch {
+      // Keep local/tmp state on transient remote read errors
+    } finally {
+      remoteLoadInFlight = null;
+    }
+  })();
+  return remoteLoadInFlight;
+}
+
+function serializeAuthStore(): string {
+  const payload: PersistedAuthStore = {
+    version: 1,
+    users: usersList,
+    knownBranches,
+    lastSignupBranch,
+    envAdminDigest: envAdminDigest || undefined,
+    sessionSecret: fallbackSessionSecret || undefined,
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
 function persistAuthStore(): void {
   try {
-    const dir = path.dirname(AUTH_STORE_PATH);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, {recursive: true});
-    }
-    const payload: PersistedAuthStore = {
-      version: 1,
-      users: usersList,
-      knownBranches,
-      lastSignupBranch,
-      envAdminDigest: envAdminDigest || undefined,
-      sessionSecret: fallbackSessionSecret || undefined,
-    };
-    const tmpPath = `${AUTH_STORE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
-    fs.renameSync(tmpPath, AUTH_STORE_PATH);
+    writeLocalOrTmpJson(AUTH_STORE_OPTIONS, serializeAuthStore());
+  } catch (err) {
+    console.error('Failed to persist auth store:', err);
+  }
+}
+
+async function persistAuthStoreAsync(): Promise<void> {
+  try {
+    await writeRemoteJson(AUTH_STORE_OPTIONS, serializeAuthStore());
+    lastRemoteSyncAt = Date.now();
   } catch (err) {
     console.error('Failed to persist auth store:', err);
   }
@@ -512,46 +618,50 @@ async function sendRecoveryEmailIfConfigured(
   }
 }
 
-export function requireApprovedUser(
+export async function requireApprovedUser(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
-): void {
-  ensureAuthStoreLoaded();
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ok: false, message: 'Authentication required.'});
-    return;
-  }
+): Promise<void> {
+  try {
+    await ensureAuthStoreLoadedAsync();
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ok: false, message: 'Authentication required.'});
+      return;
+    }
 
-  const token = authHeader.slice('Bearer '.length).trim();
-  const payload = verifyToken(token);
-  if (!payload) {
-    res.status(401).json({ok: false, message: 'Session expired or invalid. Please sign in.'});
-    return;
-  }
+    const token = authHeader.slice('Bearer '.length).trim();
+    const payload = verifyToken(token);
+    if (!payload) {
+      res.status(401).json({ok: false, message: 'Session expired or invalid. Please sign in.'});
+      return;
+    }
 
-  const user = usersList.find((u) => u.id === payload.uid);
-  if (!user || user.tokenVersion !== payload.ver) {
-    res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in again.'});
-    return;
-  }
+    const user = usersList.find((u) => u.id === payload.uid);
+    if (!user || user.tokenVersion !== payload.ver) {
+      res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in again.'});
+      return;
+    }
 
-  if (user.status !== 'approved') {
-    res.status(403).json({
-      ok: false,
-      status: user.status,
-      message:
-        user.status === 'suspended'
-          ? 'Your account has been suspended by the administrator.'
-          : 'Your account is waiting for admin approval.',
-    });
-    return;
-  }
+    if (user.status !== 'approved') {
+      res.status(403).json({
+        ok: false,
+        status: user.status,
+        message:
+          user.status === 'suspended'
+            ? 'Your account has been suspended by the administrator.'
+            : 'Your account is waiting for admin approval.',
+      });
+      return;
+    }
 
-  req.authUser = user;
-  req.authJti = payload.jti;
-  next();
+    req.authUser = user;
+    req.authJti = payload.jti;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 export function requireAdmin(
@@ -569,6 +679,15 @@ export function requireAdmin(
 export function createAuthRouter(): express.Router {
   const router = express.Router();
   ensureAuthStoreLoaded();
+
+  router.use(async (_req, _res, next) => {
+    try {
+      await ensureAuthStoreLoadedAsync();
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
 
   router.get('/auth/status', (_req, res) => {
     ensureAuthStoreLoaded();
@@ -589,7 +708,7 @@ export function createAuthRouter(): express.Router {
     } satisfies AuthStatusResponse);
   });
 
-  router.post('/auth/bootstrap-admin', (req, res) => {
+  router.post('/auth/bootstrap-admin', async (req, res) => {
     if (!checkRateLimit(req, res, 'bootstrap', 10)) return;
     ensureAuthStoreLoaded();
 
@@ -665,7 +784,7 @@ export function createAuthRouter(): express.Router {
     };
 
     usersList.push(adminUser);
-    persistAuthStore();
+    await persistAuthStoreAsync();
 
     const {token, expiresAt} = signToken(adminUser);
     setSessionCookie(req, res, token);
@@ -676,7 +795,7 @@ export function createAuthRouter(): express.Router {
     } satisfies AuthSessionResponse);
   });
 
-  router.post('/auth/signup', (req, res) => {
+  router.post('/auth/signup', async (req, res) => {
     if (!checkRateLimit(req, res, 'signup', 20)) return;
     ensureAuthStoreLoaded();
 
@@ -791,7 +910,7 @@ export function createAuthRouter(): express.Router {
     };
 
     usersList.push(newUser);
-    persistAuthStore();
+    await persistAuthStoreAsync();
 
     res.status(201).json({
       ok: true,
@@ -855,7 +974,7 @@ export function createAuthRouter(): express.Router {
     });
   });
 
-  router.post('/auth/login', (req, res) => {
+  router.post('/auth/login', async (req, res) => {
     if (!checkRateLimit(req, res, 'login', 25)) return;
     ensureAuthStoreLoaded();
 
@@ -904,7 +1023,7 @@ export function createAuthRouter(): express.Router {
       rateBuckets.delete(`login:${ip}`);
       envAdminUser.lastLoginAt = new Date().toISOString();
       envAdminUser.signInCount = (envAdminUser.signInCount ?? 0) + 1;
-      persistAuthStore();
+      await persistAuthStoreAsync();
       const {token, expiresAt} = signToken(envAdminUser);
       setSessionCookie(req, res, token);
       res.json({
@@ -946,7 +1065,7 @@ export function createAuthRouter(): express.Router {
     rateBuckets.delete(`login:${ip}`);
     user.lastLoginAt = new Date().toISOString();
     user.signInCount = (user.signInCount ?? 0) + 1;
-    persistAuthStore();
+    await persistAuthStoreAsync();
 
     const {token, expiresAt} = signToken(user);
     setSessionCookie(req, res, token);
@@ -1017,7 +1136,7 @@ export function createAuthRouter(): express.Router {
     res.json({user: toPublicUser(req.authUser!)});
   });
 
-  router.post('/auth/logout', (req, res) => {
+  router.post('/auth/logout', async (req, res) => {
     ensureAuthStoreLoaded();
     const authHeader = req.headers.authorization;
     const bearer =
@@ -1031,7 +1150,7 @@ export function createAuthRouter(): express.Router {
         const user = usersList.find((u) => u.id === payload.uid);
         if (user && user.tokenVersion === payload.ver) {
           user.tokenVersion += 1;
-          persistAuthStore();
+          await persistAuthStoreAsync();
         }
       }
     }
@@ -1039,7 +1158,7 @@ export function createAuthRouter(): express.Router {
     res.json({ok: true, message: 'Signed out.'} satisfies AuthMessageResponse);
   });
 
-  router.patch('/auth/profile', requireApprovedUser, (req: AuthenticatedRequest, res) => {
+  router.patch('/auth/profile', requireApprovedUser, async (req: AuthenticatedRequest, res) => {
     const user = req.authUser!;
     const body = req.body as {fullName?: unknown; email?: unknown};
 
@@ -1064,12 +1183,12 @@ export function createAuthRouter(): express.Router {
     user.fullName = nextFullName;
     user.email = nextEmail;
     user.updatedAt = new Date().toISOString();
-    persistAuthStore();
+    await persistAuthStoreAsync();
 
     res.json({user: toPublicUser(user)});
   });
 
-  router.post('/auth/change-password', requireApprovedUser, (req: AuthenticatedRequest, res) => {
+  router.post('/auth/change-password', requireApprovedUser, async (req: AuthenticatedRequest, res) => {
     const user = req.authUser!;
     if (getEnvAdminPassword() && user.username === getEnvAdminUsername()) {
       res.status(400).json({
@@ -1111,7 +1230,7 @@ export function createAuthRouter(): express.Router {
     user.recoveryCodeHash = undefined;
     user.recoveryCodeExpiresAt = undefined;
     user.updatedAt = new Date().toISOString();
-    persistAuthStore();
+    await persistAuthStoreAsync();
 
     if (req.authJti) {
       revokedJtis.add(req.authJti);
@@ -1163,7 +1282,7 @@ export function createAuthRouter(): express.Router {
         user.resetRequestNote = note || 'Requested password reset via admin';
       }
       user.updatedAt = now;
-      persistAuthStore();
+      await persistAuthStoreAsync();
     }
 
     res.json({
@@ -1176,7 +1295,7 @@ export function createAuthRouter(): express.Router {
     } satisfies AuthMessageResponse);
   });
 
-  router.post('/auth/reset-password', (req, res) => {
+  router.post('/auth/reset-password', async (req, res) => {
     if (!checkRateLimit(req, res, 'reset', 20)) return;
     ensureAuthStoreLoaded();
 
@@ -1234,7 +1353,7 @@ export function createAuthRouter(): express.Router {
     user.resetRequestNote = undefined;
     user.tokenVersion += 1;
     user.updatedAt = new Date().toISOString();
-    persistAuthStore();
+    await persistAuthStoreAsync();
 
     res.json({
       ok: true,
@@ -1258,7 +1377,7 @@ export function createAuthRouter(): express.Router {
     res.json({users: sorted.map(toPublicUser)});
   });
 
-  router.patch('/admin/users/:id', requireApprovedUser, requireAdmin, (req: AuthenticatedRequest, res) => {
+  router.patch('/admin/users/:id', requireApprovedUser, requireAdmin, async (req: AuthenticatedRequest, res) => {
     ensureAuthStoreLoaded();
     const target = usersList.find((u) => u.id === req.params.id);
     if (!target) {
@@ -1366,7 +1485,7 @@ export function createAuthRouter(): express.Router {
       target.tokenVersion += 1;
     }
     target.updatedAt = new Date().toISOString();
-    persistAuthStore();
+    await persistAuthStoreAsync();
 
     res.json({user: toPublicUser(target)});
   });
@@ -1375,7 +1494,7 @@ export function createAuthRouter(): express.Router {
     '/admin/users/:id/reset-password',
     requireApprovedUser,
     requireAdmin,
-    (req, res) => {
+    async (req, res) => {
       ensureAuthStoreLoaded();
       const target = usersList.find((u) => u.id === req.params.id);
       if (!target) {
@@ -1399,7 +1518,7 @@ export function createAuthRouter(): express.Router {
         target.recoveryCodeHash = sha256Hex(recoveryCode);
         target.recoveryCodeExpiresAt = new Date(Date.now() + RECOVERY_TTL_MS).toISOString();
         target.updatedAt = now;
-        persistAuthStore();
+        await persistAuthStoreAsync();
         res.json({
           ok: true,
           recoveryCode,
@@ -1425,7 +1544,7 @@ export function createAuthRouter(): express.Router {
       target.recoveryCodeHash = undefined;
       target.recoveryCodeExpiresAt = undefined;
       target.updatedAt = now;
-      persistAuthStore();
+      await persistAuthStoreAsync();
 
       res.json({
         ok: true,
@@ -1435,7 +1554,7 @@ export function createAuthRouter(): express.Router {
     },
   );
 
-  router.delete('/admin/users/:id', requireApprovedUser, requireAdmin, (req: AuthenticatedRequest, res) => {
+  router.delete('/admin/users/:id', requireApprovedUser, requireAdmin, async (req: AuthenticatedRequest, res) => {
     ensureAuthStoreLoaded();
     const index = usersList.findIndex((u) => u.id === req.params.id);
     if (index === -1) {
@@ -1468,7 +1587,7 @@ export function createAuthRouter(): express.Router {
     }
 
     usersList.splice(index, 1);
-    persistAuthStore();
+    await persistAuthStoreAsync();
 
     res.json({ok: true, deletedId: target.id});
   });

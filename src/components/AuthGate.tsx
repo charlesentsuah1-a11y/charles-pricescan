@@ -14,6 +14,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
+import {apiUrl} from '../utils/apiUrl.ts';
 import {
   getLatestLocalSignupRecord,
   getRememberedAuthSummary,
@@ -88,6 +89,20 @@ function saveSignupBranch(branch: string): void {
     }
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+async function parseJsonResponse<T>(
+  res: Response,
+): Promise<{data: T | null; nonJson: boolean}> {
+  const raw = await res.text().catch(() => '');
+  if (!raw.trim()) {
+    return {data: null, nonJson: false};
+  }
+  try {
+    return {data: JSON.parse(raw) as T, nonJson: false};
+  } catch {
+    return {data: null, nonJson: true};
   }
 }
 
@@ -231,9 +246,9 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/auth/bootstrap-admin', {
+      const res = await fetch(apiUrl('/api/auth/bootstrap-admin'), {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           username: adminUsername.trim(),
@@ -242,7 +257,15 @@ export function AuthGate({
           password: adminPassword,
         }),
       });
-      const data = (await res.json()) as Partial<AuthSessionResponse & AuthMessageResponse>;
+      const {data, nonJson} = await parseJsonResponse<
+        Partial<AuthSessionResponse & AuthMessageResponse>
+      >(res);
+      if (nonJson || !data) {
+        setErrorMsg(
+          `Server API error (HTTP ${res.status}). Ensure /api/auth routes are running on the server.`,
+        );
+        return;
+      }
       if (!res.ok || !data.token || !data.user) {
         setErrorMsg(data.message || 'Could not initialize admin account.');
         return;
@@ -250,7 +273,7 @@ export function AuthGate({
       onBootstrapCompleted();
       onAuthenticated(data.token, data.user, adminPassword, false);
     } catch {
-      setErrorMsg('Network error while setting up admin account.');
+      setErrorMsg('Network error while reaching the server to set up the admin account.');
     } finally {
       setIsSubmitting(false);
     }
@@ -268,16 +291,24 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch(apiUrl('/api/auth/login'), {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           identifier: loginIdentifier.trim(),
           password: loginPassword,
         }),
       });
-      const data = (await res.json()) as Partial<AuthSessionResponse & AuthMessageResponse>;
+      const {data, nonJson} = await parseJsonResponse<
+        Partial<AuthSessionResponse & AuthMessageResponse>
+      >(res);
+      if (nonJson || !data) {
+        setErrorMsg(
+          `Server authentication endpoint returned HTTP ${res.status}. Please check server API deployment.`,
+        );
+        return;
+      }
       if (!res.ok || !data.token || !data.user) {
         if (data.status === 'pending' || data.status === 'suspended') {
           void updateRememberedUserStatus(loginIdentifier.trim(), data.status);
@@ -292,7 +323,7 @@ export function AuthGate({
       }
       onAuthenticated(data.token, data.user, loginPassword, false);
     } catch {
-      // Server unreachable / offline — verify against remembered approved credentials in IndexedDB
+      // Server truly unreachable / offline — verify against remembered approved credentials in IndexedDB
       const offlineCheck = await verifyRememberedOfflineLogin(
         loginIdentifier.trim(),
         loginPassword,
@@ -334,7 +365,7 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/auth/signup', {
+      const res = await fetch(apiUrl('/api/auth/signup'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -345,7 +376,13 @@ export function AuthGate({
           password: signupPassword,
         }),
       });
-      const data = (await res.json()) as AuthMessageResponse;
+      const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
+      if (nonJson || !data) {
+        setErrorMsg(
+          `Server signup endpoint returned HTTP ${res.status}. Please check server API deployment.`,
+        );
+        return;
+      }
       if (!res.ok) {
         if (data.existingAccount && data.status) {
           const cleanUser = signupUsername.trim().toLowerCase() || signupEmail.trim().toLowerCase();
@@ -417,12 +454,16 @@ export function AuthGate({
     setInfoMsg(null);
     setCheckingSignupStatus(true);
     try {
-      const res = await fetch('/api/auth/signup-status', {
+      const res = await fetch(apiUrl('/api/auth/signup-status'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({identifier: clean}),
       });
-      const data = (await res.json()) as AuthHistoryCheckResponse;
+      const {data, nonJson} = await parseJsonResponse<AuthHistoryCheckResponse>(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server status check returned HTTP ${res.status}.`);
+        return;
+      }
       if (data.found && data.status) {
         await updateLocalSignupStatus(clean, data.status);
         setLocalSignupRecord((prev) =>
@@ -461,7 +502,7 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/auth/forgot-password', {
+      const res = await fetch(apiUrl('/api/auth/forgot-password'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -470,7 +511,11 @@ export function AuthGate({
           note: recoveryNote.trim(),
         }),
       });
-      const data = (await res.json()) as AuthMessageResponse;
+      const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server recovery endpoint returned HTTP ${res.status}.`);
+        return;
+      }
       if (!res.ok) {
         setErrorMsg(data.message || 'Could not submit recovery request.');
         return;
@@ -478,7 +523,7 @@ export function AuthGate({
       setInfoMsg(data.message);
       setRecoveryStage('verify');
     } catch {
-      setErrorMsg('Unable to submit recovery request.');
+      setErrorMsg('Unable to reach server for recovery request.');
     } finally {
       setIsSubmitting(false);
     }
@@ -500,7 +545,7 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/auth/reset-password', {
+      const res = await fetch(apiUrl('/api/auth/reset-password'), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -509,7 +554,11 @@ export function AuthGate({
           newPassword: resetNewPassword,
         }),
       });
-      const data = (await res.json()) as AuthMessageResponse;
+      const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server password reset endpoint returned HTTP ${res.status}.`);
+        return;
+      }
       if (!res.ok) {
         setErrorMsg(data.message || 'Invalid or expired recovery code.');
         return;
@@ -521,7 +570,7 @@ export function AuthGate({
       setRecoveryStage('request');
       setMode('login');
     } catch {
-      setErrorMsg('Unable to reset password.');
+      setErrorMsg('Unable to reach server to reset password.');
     } finally {
       setIsSubmitting(false);
     }

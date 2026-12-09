@@ -5,7 +5,14 @@ import http from 'http';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import zlib from 'zlib';
-import {createAuthRouter, requireApprovedUser} from './server/auth.ts';
+import {createAuthRouter, isTrustedOriginUrl, requireApprovedUser} from './server/auth.ts';
+import {
+  getActivePersistenceMode,
+  readLocalOrTmpJson,
+  readRemoteJson,
+  writeLocalOrTmpJson,
+  writeRemoteJson,
+} from './server/remoteStore.ts';
 import type {
   BarcodeSyncResponse,
   CatalogSeedPayload,
@@ -22,6 +29,13 @@ const MELCOM_PORTAL_URL = 'http://item.melcom.com/';
 const BARCODE_PATTERN = /^[A-Z0-9\-_./]{1,64}$/;
 
 const BARCODE_STORE_PATH = path.resolve(__dirname, 'data/barcode_mappings.json');
+const BARCODE_STORE_OPTIONS = {
+  primaryFilePath: BARCODE_STORE_PATH,
+  bundledSeedPaths: [path.resolve(process.cwd(), 'data/barcode_mappings.json')],
+  tmpFileName: 'barcode_mappings.json',
+  kvKey: 'cake_stock_query:barcode_mappings',
+  githubDefaultPath: process.env.GITHUB_BARCODES_PATH?.trim() || 'data/barcode_mappings.json',
+};
 
 interface EmbeddedCatalogCache {
   version: string;
@@ -102,8 +116,8 @@ function ensureBarcodeStoreLoaded(): void {
   barcodeStoreLoaded = true;
 
   try {
-    if (fs.existsSync(BARCODE_STORE_PATH)) {
-      const raw = fs.readFileSync(BARCODE_STORE_PATH, 'utf8');
+    const raw = readLocalOrTmpJson(BARCODE_STORE_OPTIONS);
+    if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedBarcodeStore>;
       if (parsed.byItemCode && typeof parsed.byItemCode === 'object') {
         for (const [itemCode, list] of Object.entries(parsed.byItemCode)) {
@@ -121,28 +135,68 @@ function ensureBarcodeStoreLoaded(): void {
   }
 }
 
+function buildBarcodePayloadJson(): string {
+  const byItemCode: Record<string, string[]> = {};
+  for (const [itemCode, barcodes] of itemCodeToBarcodes.entries()) {
+    if (barcodes.length > 0) {
+      byItemCode[itemCode] = barcodes;
+    }
+  }
+  const payload: PersistedBarcodeStore = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    byItemCode,
+  };
+  return JSON.stringify(payload);
+}
+
 function persistBarcodeStore(): void {
   try {
-    const dir = path.dirname(BARCODE_STORE_PATH);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, {recursive: true});
-    }
-    const byItemCode: Record<string, string[]> = {};
-    for (const [itemCode, barcodes] of itemCodeToBarcodes.entries()) {
-      if (barcodes.length > 0) {
-        byItemCode[itemCode] = barcodes;
-      }
-    }
-    const payload: PersistedBarcodeStore = {
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      byItemCode,
-    };
-    const tmpPath = `${BARCODE_STORE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
-    fs.renameSync(tmpPath, BARCODE_STORE_PATH);
+    writeLocalOrTmpJson(BARCODE_STORE_OPTIONS, buildBarcodePayloadJson());
   } catch {
     // Ignore filesystem write errors in read-only environments
+  }
+}
+
+let lastBarcodeRemoteSyncAt = 0;
+
+async function ensureBarcodeStoreLoadedAsync(): Promise<void> {
+  ensureBarcodeStoreLoaded();
+  const mode = getActivePersistenceMode(BARCODE_STORE_OPTIONS.githubDefaultPath);
+  if (mode === 'file') {
+    return;
+  }
+  const now = Date.now();
+  if (lastBarcodeRemoteSyncAt > 0 && now - lastBarcodeRemoteSyncAt < 30000) {
+    return;
+  }
+  try {
+    const raw = await readRemoteJson(BARCODE_STORE_OPTIONS);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedBarcodeStore>;
+      if (parsed.byItemCode && typeof parsed.byItemCode === 'object') {
+        for (const [itemCode, list] of Object.entries(parsed.byItemCode)) {
+          if (Array.isArray(list)) {
+            addBarcodeToMemoryMaps(
+              itemCode,
+              list.filter((b): b is string => typeof b === 'string'),
+            );
+          }
+        }
+      }
+    }
+    lastBarcodeRemoteSyncAt = Date.now();
+  } catch {
+    // Keep in-memory / local barcode mappings on transient remote error
+  }
+}
+
+async function persistBarcodeStoreAsync(): Promise<void> {
+  try {
+    await writeRemoteJson(BARCODE_STORE_OPTIONS, buildBarcodePayloadJson());
+    lastBarcodeRemoteSyncAt = Date.now();
+  } catch {
+    // Keep local/tmp copy
   }
 }
 
@@ -233,6 +287,7 @@ function loadEmbeddedCatalog(): EmbeddedCatalogCache | null {
 
   const candidatePaths = [
     path.resolve(__dirname, 'data/melcom_catalog.json'),
+    path.resolve(process.cwd(), 'data/melcom_catalog.json'),
     path.resolve(__dirname, 'public/data/melcom_catalog.json'),
     path.resolve(__dirname, 'dist/data/melcom_catalog.json'),
   ];
@@ -453,12 +508,34 @@ async function queryUpstreamMelcom(queryCode: string): Promise<LookupResponse> {
   }
 }
 
-async function createServer() {
+export async function createExpressApp(options?: {
+  httpServer?: http.Server;
+  enableStaticAndVite?: boolean;
+}): Promise<express.Express> {
   ensureBarcodeStoreLoaded();
   const app = express();
   app.set('trust proxy', 1);
-  const httpServer = http.createServer(app);
   app.use(express.json({limit: '2mb'}));
+
+  // Allow requests from https://charles-pricescan.vercel.app, Vercel previews, APP_URL, and localhost
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && isTrustedOriginUrl(origin, req)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With',
+      );
+      res.setHeader('Vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   app.get(['/health', '/api/health'], (_req, res) => {
     res.json({ok: true, status: 'ready'});
@@ -620,17 +697,23 @@ async function createServer() {
     });
   });
 
-  app.get('/api/melcom/barcodes', requireApprovedUser, (_req, res) => {
-    const {mappings, totalBarcodes} = buildBarcodeMappingsObject();
-    res.json({
-      mappings,
-      totalBarcodes,
-      checkedAt: new Date().toISOString(),
-    } satisfies BarcodeSyncResponse);
+  app.get('/api/melcom/barcodes', requireApprovedUser, async (_req, res, next) => {
+    try {
+      await ensureBarcodeStoreLoadedAsync();
+      const {mappings, totalBarcodes} = buildBarcodeMappingsObject();
+      res.json({
+        mappings,
+        totalBarcodes,
+        checkedAt: new Date().toISOString(),
+      } satisfies BarcodeSyncResponse);
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.post('/api/melcom/sync-barcodes', requireApprovedUser, (req, res) => {
-    ensureBarcodeStoreLoaded();
+  app.post('/api/melcom/sync-barcodes', requireApprovedUser, async (req, res, next) => {
+    try {
+      await ensureBarcodeStoreLoadedAsync();
     const rawMappings = (req.body as {mappings?: unknown})?.mappings;
     let changed = false;
 
@@ -653,15 +736,18 @@ async function createServer() {
     }
 
     if (changed) {
-      persistBarcodeStore();
+      await persistBarcodeStoreAsync();
     }
 
-    const {mappings, totalBarcodes} = buildBarcodeMappingsObject();
-    res.json({
-      mappings,
-      totalBarcodes,
-      checkedAt: new Date().toISOString(),
-    } satisfies BarcodeSyncResponse);
+      const {mappings, totalBarcodes} = buildBarcodeMappingsObject();
+      res.json({
+        mappings,
+        totalBarcodes,
+        checkedAt: new Date().toISOString(),
+      } satisfies BarcodeSyncResponse);
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get('/api/melcom/catalog', requireApprovedUser, (req, res) => {
@@ -687,80 +773,107 @@ async function createServer() {
     res.status(403).json({error: 'Forbidden'});
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const {createServer: createViteServer} = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        ws: {server: httpServer},
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    const assetsDir = path.resolve(distDir, 'assets');
-    const gzipAssetCache = new Map<string, {gzipped: Buffer; contentType: string}>();
+  const enableStaticAndVite =
+    options?.enableStaticAndVite ?? !Boolean(process.env.VERCEL);
 
-    app.get('/assets/*', (req, res, next) => {
-      const acceptEncoding = String(req.headers['accept-encoding'] || '');
-      if (!acceptEncoding.includes('gzip')) {
-        next();
-        return;
-      }
-      const rel = req.path.replace(/^\/assets\//, '');
-      const resolved = path.resolve(assetsDir, rel);
-      if (!resolved.startsWith(assetsDir + path.sep)) {
-        res.status(403).end();
-        return;
-      }
-      if (!resolved.endsWith('.js') && !resolved.endsWith('.css')) {
-        next();
-        return;
-      }
-      let cached = gzipAssetCache.get(resolved);
-      if (!cached && fs.existsSync(resolved)) {
-        const rawBuf = fs.readFileSync(resolved);
-        cached = {
-          gzipped: zlib.gzipSync(rawBuf),
-          contentType: resolved.endsWith('.css')
-            ? 'text/css; charset=utf-8'
-            : 'application/javascript; charset=utf-8',
-        };
-        gzipAssetCache.set(resolved, cached);
-      }
-      if (!cached) {
-        next();
-        return;
-      }
-      res.setHeader('Content-Type', cached.contentType);
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      res.send(cached.gzipped);
-    });
-
-    app.use(
-      express.static(distDir, {
-        setHeaders: (res, filePath) => {
-          if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          }
+  if (enableStaticAndVite) {
+    if (process.env.NODE_ENV !== 'production') {
+      const {createServer: createViteServer} = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          ...(options?.httpServer ? {ws: {server: options.httpServer}} : {}),
         },
-      }),
-    );
-    app.get('*', (_req, res) => {
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build output not found.');
-      }
-    });
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      const assetsDir = path.resolve(distDir, 'assets');
+      const gzipAssetCache = new Map<string, {gzipped: Buffer; contentType: string}>();
+
+      app.get('/assets/*', (req, res, next) => {
+        const acceptEncoding = String(req.headers['accept-encoding'] || '');
+        if (!acceptEncoding.includes('gzip')) {
+          next();
+          return;
+        }
+        const rel = req.path.replace(/^\/assets\//, '');
+        const resolved = path.resolve(assetsDir, rel);
+        if (!resolved.startsWith(assetsDir + path.sep)) {
+          res.status(403).end();
+          return;
+        }
+        if (!resolved.endsWith('.js') && !resolved.endsWith('.css')) {
+          next();
+          return;
+        }
+        let cached = gzipAssetCache.get(resolved);
+        if (!cached && fs.existsSync(resolved)) {
+          const rawBuf = fs.readFileSync(resolved);
+          cached = {
+            gzipped: zlib.gzipSync(rawBuf),
+            contentType: resolved.endsWith('.css')
+              ? 'text/css; charset=utf-8'
+              : 'application/javascript; charset=utf-8',
+          };
+          gzipAssetCache.set(resolved, cached);
+        }
+        if (!cached) {
+          next();
+          return;
+        }
+        res.setHeader('Content-Type', cached.contentType);
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.send(cached.gzipped);
+      });
+
+      app.use(
+        express.static(distDir, {
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
+              res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            }
+          },
+        }),
+      );
+      app.get('*', (_req, res) => {
+        const indexFile = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexFile)) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          res.sendFile(indexFile);
+        } else {
+          res.status(404).send('Build output not found.');
+        }
+      });
+    }
   }
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      console.error('Unhandled API error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({ok: false, message: 'Internal server error.'});
+      }
+    },
+  );
+
+  return app;
+}
+
+async function startStandaloneServer() {
+  const httpServer = http.createServer();
+  const app = await createExpressApp({httpServer, enableStaticAndVite: true});
+  httpServer.on('request', app);
 
   const port = Number(process.env.PORT) || 3000;
   httpServer.listen(port, '0.0.0.0', () => {
@@ -777,7 +890,9 @@ async function createServer() {
   process.on('SIGINT', shutdown);
 }
 
-createServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startStandaloneServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
