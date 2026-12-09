@@ -5,7 +5,14 @@ import http from 'http';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import zlib from 'zlib';
-import {createAuthRouter, isTrustedOriginUrl, requireApprovedUser} from './server/auth.ts';
+import {
+  type AuthenticatedRequest,
+  createAuthRouter,
+  getAppUsageSummary,
+  isTrustedOriginUrl,
+  recordAppUsageEvent,
+  requireApprovedUser,
+} from './server/auth.ts';
 import {
   getActivePersistenceMode,
   readLocalOrTmpJson,
@@ -200,10 +207,14 @@ async function persistBarcodeStoreAsync(): Promise<void> {
   }
 }
 
-function registerItemBarcodes(itemCode: string, candidates: string[]): boolean {
+function registerItemBarcodes(
+  itemCode: string,
+  candidates: string[],
+  persistImmediately = true,
+): boolean {
   ensureBarcodeStoreLoaded();
   const changed = addBarcodeToMemoryMaps(itemCode, candidates);
-  if (changed) {
+  if (changed && persistImmediately) {
     persistBarcodeStore();
   }
   return changed;
@@ -382,7 +393,11 @@ function asCleanString(value: unknown): string {
   return String(value).trim();
 }
 
-function mapMelcomRow(row: Record<string, unknown>, fallbackCode: string): MelcomItem {
+function mapMelcomRow(
+  row: Record<string, unknown>,
+  fallbackCode: string,
+  persistImmediately = true,
+): MelcomItem {
   const itemCode = asCleanString(row['VC_ITEM_CODE']).toUpperCase() || fallbackCode;
   const upstreamBarcodeRaw =
     asCleanString(row['BARCODE']) ||
@@ -406,7 +421,7 @@ function mapMelcomRow(row: Record<string, unknown>, fallbackCode: string): Melco
   }
 
   if (candidateBarcodes.length > 0) {
-    registerItemBarcodes(itemCode, candidateBarcodes);
+    registerItemBarcodes(itemCode, candidateBarcodes, persistImmediately);
   }
 
   return enrichItemWithBarcodes({
@@ -429,7 +444,10 @@ function mapMelcomRow(row: Record<string, unknown>, fallbackCode: string): Melco
   });
 }
 
-async function queryUpstreamMelcom(queryCode: string): Promise<LookupResponse> {
+async function queryUpstreamMelcom(
+  queryCode: string,
+  persistImmediately = true,
+): Promise<LookupResponse> {
   const checkedAt = new Date().toISOString();
   const targetUrl = resolveSafeLookupUrl();
   targetUrl.searchParams.set('itemCode', queryCode);
@@ -474,7 +492,11 @@ async function queryUpstreamMelcom(queryCode: string): Promise<LookupResponse> {
     }
 
     if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
-      const item = mapMelcomRow(parsed[0] as Record<string, unknown>, queryCode);
+      const item = mapMelcomRow(
+        parsed[0] as Record<string, unknown>,
+        queryCode,
+        persistImmediately,
+      );
       return {
         status: 'found',
         queryCode,
@@ -543,7 +565,7 @@ export async function createExpressApp(options?: {
 
   app.use('/api', createAuthRouter());
 
-  app.get('/api/melcom/lookup', requireApprovedUser, async (req, res) => {
+  app.get('/api/melcom/lookup', requireApprovedUser, async (req: AuthenticatedRequest, res) => {
     const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
     const queryCode = rawCode.trim().toUpperCase();
     const checkedAt = new Date().toISOString();
@@ -558,6 +580,8 @@ export async function createExpressApp(options?: {
       } satisfies LookupResponse);
       return;
     }
+
+    void recordAppUsageEvent(req.authUser?.id, 'lookup', 1, 1);
 
     let upstreamResult = await queryUpstreamMelcom(queryCode);
     if (upstreamResult.status === 'found' && upstreamResult.item) {
@@ -668,14 +692,18 @@ export async function createExpressApp(options?: {
 
     const CONCURRENCY = 20;
     let index = 0;
+    let discoveredBarcodes = false;
 
     async function worker() {
       while (index < validCodes.length) {
         const currentIndex = index;
         index += 1;
         const code = validCodes[currentIndex];
-        const result = await queryUpstreamMelcom(code);
+        const result = await queryUpstreamMelcom(code, false);
         if (result.status === 'found' && result.item) {
+          if (result.item.barcodes && result.item.barcodes.length > 0) {
+            discoveredBarcodes = true;
+          }
           items.push(enrichItemWithBarcodes(result.item));
         } else if (result.status === 'not_found') {
           notFoundCodes.push(code);
@@ -689,12 +717,36 @@ export async function createExpressApp(options?: {
       Array.from({length: Math.min(CONCURRENCY, validCodes.length)}, () => worker()),
     );
 
+    if (discoveredBarcodes) {
+      persistBarcodeStore();
+    }
+
     res.json({
       items,
       notFoundCodes,
       errorCodes,
       checkedAt: new Date().toISOString(),
     });
+  });
+
+  app.get('/api/melcom/usage', requireApprovedUser, (req: AuthenticatedRequest, res) => {
+    res.json(getAppUsageSummary(req.authUser?.id));
+  });
+
+  app.post('/api/melcom/usage/sync', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const body = req.body as {offlineUsesDelta?: unknown; offlineLookupsDelta?: unknown};
+      const rawUses = Number(body?.offlineUsesDelta ?? 0);
+      const rawLookups = Number(body?.offlineLookupsDelta ?? 0);
+      const usesDelta = Number.isFinite(rawUses) ? Math.max(0, Math.min(10000, Math.floor(rawUses))) : 0;
+      const lookupsDelta = Number.isFinite(rawLookups)
+        ? Math.max(0, Math.min(10000, Math.floor(rawLookups)))
+        : 0;
+      const summary = await recordAppUsageEvent(req.authUser?.id, 'sync', usesDelta, lookupsDelta);
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get('/api/melcom/barcodes', requireApprovedUser, async (_req, res, next) => {

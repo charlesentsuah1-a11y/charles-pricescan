@@ -218,7 +218,7 @@ export function AuthGate({
     }
   }, [externalNotice]);
 
-  // Load remembered previous login & signup history from IndexedDB
+  // Load remembered previous login & signup history from IndexedDB and auto-check pending approvals online
   useEffect(() => {
     let active = true;
     async function loadLocalAuthHistory() {
@@ -233,13 +233,42 @@ export function AuthGate({
       }
       if (signupRec) {
         setLocalSignupRecord(signupRec);
+        if (signupRec.status === 'pending' && isOnline) {
+          try {
+            const res = await fetchAuthWithTimeout(
+              '/api/auth/signup-status',
+              {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({identifier: signupRec.username}),
+              },
+              4500,
+            );
+            const {data} = await parseJsonResponse<AuthHistoryCheckResponse>(res);
+            if (active && data?.found && data.status && data.status !== signupRec.status) {
+              await updateLocalSignupStatus(signupRec.username, data.status);
+              setLocalSignupRecord({
+                ...signupRec,
+                status: data.status,
+                updatedAt: new Date().toISOString(),
+              });
+              if (data.status === 'approved') {
+                setLoginIdentifier((prev) => prev || signupRec.username);
+                setMode('login');
+                setInfoMsg(data.message);
+              }
+            }
+          } catch {
+            // Keep local record if background check fails
+          }
+        }
       }
     }
     void loadLocalAuthHistory();
     return () => {
       active = false;
     };
-  }, []);
+  }, [isOnline]);
 
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
@@ -835,16 +864,6 @@ export function AuthGate({
                     <p className="mt-0.5 text-xs text-slate-500">
                       Only administrator-approved accounts can access scanner &amp; database tools.
                     </p>
-                    {authStatus?.envAdminOverride && (
-                      <p className="mt-1.5 rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] text-slate-600">
-                        Admin sign-in uses username{' '}
-                        <span className="font-semibold text-slate-800">
-                          {authStatus.defaultAdminUsername || 'Admin'}
-                        </span>{' '}
-                        with the <span className="font-mono font-semibold">ADMIN_PASSWORD</span>{' '}
-                        secret.
-                      </p>
-                    )}
                     {rememberedSummary && (
                       <p className="mt-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-900">
                         Remembered login:{' '}
@@ -853,6 +872,24 @@ export function AuthGate({
                           ? ' — offline sign-in ready on this device.'
                           : ' — previously signed in here.'}
                       </p>
+                    )}
+                    {!rememberedSummary && localSignupRecord?.status === 'pending' && (
+                      <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                        <span>
+                          Pending signup:{' '}
+                          <span className="font-mono font-bold">@{localSignupRecord.username}</span>
+                        </span>
+                        <button
+                          type="button"
+                          disabled={checkingSignupStatus || !isOnline}
+                          onClick={() =>
+                            void handleCheckSignupStatus(localSignupRecord.username)
+                          }
+                          className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                        >
+                          {checkingSignupStatus ? 'Checking...' : 'Check Status'}
+                        </button>
+                      </div>
                     )}
                   </div>
 

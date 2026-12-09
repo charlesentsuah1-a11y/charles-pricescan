@@ -71,11 +71,23 @@ export interface DatabaseSyncProgress {
   targetDate: string | null;
 }
 
+export interface AppUsageStats {
+  totalUses: number;
+  totalLookups: number;
+  totalSignIns: number;
+  userUses?: number;
+  updatedAt: string;
+}
+
 export interface DatabaseStats {
   totalItems: number;
   barcodesCount: number;
   liveUpdatedCount: number;
   customAddedCount: number;
+  appUses: number;
+  localAppUses: number;
+  totalLookups: number;
+  totalSignIns: number;
   lastDailySyncDate: string | null;
   lastDailySyncAt: string | null;
   lastSyncSummary: string | null;
@@ -118,7 +130,9 @@ export interface AuthUser {
   createdAt: string;
   updatedAt: string;
   lastLoginAt?: string;
+  lastUsedAt?: string;
   signInCount?: number;
+  useCount?: number;
   hasSignedInBefore?: boolean;
   adminResetRequested?: boolean;
   adminResetRequestedAt?: string;

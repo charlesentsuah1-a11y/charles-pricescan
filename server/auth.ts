@@ -11,6 +11,7 @@ import {
   writeRemoteJson,
 } from './remoteStore.ts';
 import type {
+  AppUsageStats,
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
@@ -51,7 +52,9 @@ export interface StoredUserRecord {
   createdAt: string;
   updatedAt: string;
   lastLoginAt?: string;
+  lastUsedAt?: string;
   signInCount?: number;
+  useCount?: number;
   adminResetRequested?: boolean;
   adminResetRequestedAt?: string;
   resetRequestNote?: string;
@@ -66,6 +69,7 @@ interface PersistedAuthStore {
   lastSignupBranch?: string;
   envAdminDigest?: string;
   sessionSecret?: string;
+  appUsage?: AppUsageStats;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -88,6 +92,13 @@ let knownBranches: string[] = [];
 let lastSignupBranch = '';
 let envAdminDigest = '';
 let fallbackSessionSecret = '';
+let appUsageState: AppUsageStats = {
+  totalUses: 0,
+  totalLookups: 0,
+  totalSignIns: 0,
+  updatedAt: new Date(0).toISOString(),
+};
+let remoteUsageSyncTimer: ReturnType<typeof setTimeout> | null = null;
 const revokedJtis = new Set<string>();
 const rateBuckets = new Map<string, {count: number; resetAt: number}>();
 
@@ -384,6 +395,33 @@ function applyLoadedAuthStoreJson(raw: string | null): void {
     if (typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32) {
       fallbackSessionSecret = parsed.sessionSecret;
     }
+    if (parsed.appUsage && typeof parsed.appUsage === 'object') {
+      const nextUses = Math.max(appUsageState.totalUses, Number(parsed.appUsage.totalUses) || 0);
+      const nextLookups = Math.max(appUsageState.totalLookups, Number(parsed.appUsage.totalLookups) || 0);
+      const nextSignIns = Math.max(appUsageState.totalSignIns, Number(parsed.appUsage.totalSignIns) || 0);
+      appUsageState = {
+        totalUses: nextUses,
+        totalLookups: nextLookups,
+        totalSignIns: nextSignIns,
+        updatedAt:
+          typeof parsed.appUsage.updatedAt === 'string' && parsed.appUsage.updatedAt
+            ? parsed.appUsage.updatedAt
+            : new Date().toISOString(),
+      };
+    } else if (appUsageState.totalUses === 0) {
+      const baselineSignIns = usersList.reduce(
+        (sum, u) => sum + (typeof u.signInCount === 'number' ? u.signInCount : u.lastLoginAt ? 1 : 0),
+        0,
+      );
+      if (baselineSignIns > 0) {
+        appUsageState = {
+          totalUses: baselineSignIns,
+          totalLookups: 0,
+          totalSignIns: baselineSignIns,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    }
   } catch {
     // Keep existing memory state if parsed payload is invalid
   }
@@ -449,6 +487,7 @@ function serializeAuthStore(): string {
     lastSignupBranch,
     envAdminDigest: envAdminDigest || undefined,
     sessionSecret: fallbackSessionSecret || undefined,
+    appUsage: appUsageState,
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -470,8 +509,77 @@ async function persistAuthStoreAsync(): Promise<void> {
   }
 }
 
+function scheduleRemoteUsagePersist(): void {
+  if (getActivePersistenceMode(AUTH_STORE_OPTIONS.githubDefaultPath) === 'file') {
+    return;
+  }
+  if (remoteUsageSyncTimer) {
+    return;
+  }
+  remoteUsageSyncTimer = setTimeout(() => {
+    remoteUsageSyncTimer = null;
+    void persistAuthStoreAsync();
+  }, 15000);
+  if (typeof remoteUsageSyncTimer.unref === 'function') {
+    remoteUsageSyncTimer.unref();
+  }
+}
+
+export function getAppUsageSummary(userId?: string): AppUsageStats {
+  ensureAuthStoreLoaded();
+  const user = userId ? usersList.find((u) => u.id === userId) : undefined;
+  return {
+    totalUses: appUsageState.totalUses,
+    totalLookups: appUsageState.totalLookups,
+    totalSignIns: appUsageState.totalSignIns,
+    userUses: user ? (user.useCount ?? user.signInCount ?? 0) : undefined,
+    updatedAt: appUsageState.updatedAt,
+  };
+}
+
+export async function recordAppUsageEvent(
+  userId: string | undefined,
+  eventType: 'lookup' | 'signin' | 'sync',
+  usesDelta = 1,
+  lookupsDelta = 0,
+): Promise<AppUsageStats> {
+  ensureAuthStoreLoaded();
+  const safeUses = Math.max(0, Math.min(10000, Math.floor(usesDelta)));
+  const safeLookups = Math.max(0, Math.min(10000, Math.floor(lookupsDelta)));
+  const now = new Date().toISOString();
+
+  if (safeUses > 0 || safeLookups > 0) {
+    appUsageState = {
+      totalUses: appUsageState.totalUses + safeUses,
+      totalLookups:
+        appUsageState.totalLookups + (eventType === 'lookup' ? safeUses : safeLookups),
+      totalSignIns: appUsageState.totalSignIns + (eventType === 'signin' ? safeUses : 0),
+      updatedAt: now,
+    };
+  }
+
+  if (userId) {
+    const user = usersList.find((u) => u.id === userId);
+    if (user && (safeUses > 0 || safeLookups > 0)) {
+      const prevUses = user.useCount ?? user.signInCount ?? 0;
+      user.useCount = prevUses + safeUses;
+      user.lastUsedAt = now;
+    }
+  }
+
+  persistAuthStore();
+  if (eventType === 'sync') {
+    await persistAuthStoreAsync();
+  } else {
+    scheduleRemoteUsagePersist();
+  }
+
+  return getAppUsageSummary(userId);
+}
+
 function toPublicUser(user: StoredUserRecord): AuthUser {
   const signInCount = typeof user.signInCount === 'number' ? user.signInCount : user.lastLoginAt ? 1 : 0;
+  const useCount = typeof user.useCount === 'number' ? user.useCount : signInCount;
   return {
     id: user.id,
     username: user.username,
@@ -483,7 +591,9 @@ function toPublicUser(user: StoredUserRecord): AuthUser {
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
     lastLoginAt: user.lastLoginAt,
+    lastUsedAt: user.lastUsedAt || user.lastLoginAt,
     signInCount,
+    useCount,
     hasSignedInBefore: Boolean(user.lastLoginAt || signInCount > 0),
     adminResetRequested: Boolean(user.adminResetRequested),
     adminResetRequestedAt: user.adminResetRequestedAt,
@@ -682,7 +792,9 @@ export function createAuthRouter(): express.Router {
 
   router.use(async (_req, _res, next) => {
     try {
-      await ensureAuthStoreLoadedAsync();
+      if (!storeLoaded || lastRemoteSyncAt === 0) {
+        await ensureAuthStoreLoadedAsync();
+      }
       next();
     } catch (err) {
       next(err);
@@ -780,9 +892,17 @@ export function createAuthRouter(): express.Router {
       createdAt: now,
       updatedAt: now,
       lastLoginAt: now,
+      lastUsedAt: now,
       signInCount: 1,
+      useCount: 1,
     };
 
+    appUsageState = {
+      totalUses: appUsageState.totalUses + 1,
+      totalLookups: appUsageState.totalLookups,
+      totalSignIns: appUsageState.totalSignIns + 1,
+      updatedAt: now,
+    };
     usersList.push(adminUser);
     await persistAuthStoreAsync();
 
@@ -1018,8 +1138,7 @@ export function createAuthRouter(): express.Router {
       if (!safeEqualText(password, envPass)) {
         res.status(401).json({
           ok: false,
-          message:
-            'Incorrect Admin password. Admin sign-in is currently controlled by the ADMIN_PASSWORD secret—update ADMIN_PASSWORD in Settings -> Secrets (or clear it and reset data/auth_store.json to claim via setup).',
+          message: 'Invalid username/email or password.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -1030,8 +1149,17 @@ export function createAuthRouter(): express.Router {
       }
       const ip = req.ip || req.socket.remoteAddress || 'unknown';
       rateBuckets.delete(`login:${ip}`);
-      envAdminUser.lastLoginAt = new Date().toISOString();
+      const now = new Date().toISOString();
+      envAdminUser.lastLoginAt = now;
+      envAdminUser.lastUsedAt = now;
       envAdminUser.signInCount = (envAdminUser.signInCount ?? 0) + 1;
+      envAdminUser.useCount = (envAdminUser.useCount ?? envAdminUser.signInCount - 1) + 1;
+      appUsageState = {
+        totalUses: appUsageState.totalUses + 1,
+        totalLookups: appUsageState.totalLookups,
+        totalSignIns: appUsageState.totalSignIns + 1,
+        updatedAt: now,
+      };
       await persistAuthStoreAsync();
       const {token, expiresAt} = signToken(envAdminUser);
       setSessionCookie(req, res, token);
@@ -1072,8 +1200,17 @@ export function createAuthRouter(): express.Router {
 
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     rateBuckets.delete(`login:${ip}`);
-    user.lastLoginAt = new Date().toISOString();
+    const now = new Date().toISOString();
+    user.lastLoginAt = now;
+    user.lastUsedAt = now;
     user.signInCount = (user.signInCount ?? 0) + 1;
+    user.useCount = (user.useCount ?? user.signInCount - 1) + 1;
+    appUsageState = {
+      totalUses: appUsageState.totalUses + 1,
+      totalLookups: appUsageState.totalLookups,
+      totalSignIns: appUsageState.totalSignIns + 1,
+      updatedAt: now,
+    };
     await persistAuthStoreAsync();
 
     const {token, expiresAt} = signToken(user);
@@ -1089,59 +1226,75 @@ export function createAuthRouter(): express.Router {
   });
 
   // Restore remembered online session via HttpOnly cookie
-  router.post('/auth/session', (req, res) => {
-    ensureAuthStoreLoaded();
-    if (!verifyCookieMutationOrigin(req)) {
-      res.status(403).json({ok: false, message: 'Cross-origin session check rejected.'});
-      return;
-    }
+  router.post('/auth/session', async (req, res, next) => {
+    try {
+      await ensureAuthStoreLoadedAsync();
+      if (!verifyCookieMutationOrigin(req)) {
+        res.status(403).json({ok: false, message: 'Cross-origin session check rejected.'});
+        return;
+      }
 
-    const cookieToken = parseCookieToken(req);
-    if (!cookieToken) {
-      res.status(401).json({ok: false, message: 'No active remembered session.'});
-      return;
-    }
+      const cookieToken = parseCookieToken(req);
+      if (!cookieToken) {
+        res.status(401).json({ok: false, message: 'No active remembered session.'});
+        return;
+      }
 
-    const payload = verifyToken(cookieToken);
-    if (!payload) {
-      clearSessionCookie(req, res);
-      res.status(401).json({ok: false, message: 'Remembered session expired. Please sign in.'});
-      return;
-    }
+      const payload = verifyToken(cookieToken);
+      if (!payload) {
+        clearSessionCookie(req, res);
+        res.status(401).json({ok: false, message: 'Remembered session expired. Please sign in.'});
+        return;
+      }
 
-    const user = usersList.find((u) => u.id === payload.uid);
-    if (!user) {
-      clearSessionCookie(req, res);
-      res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in.'});
-      return;
-    }
+      const user = usersList.find((u) => u.id === payload.uid);
+      if (!user) {
+        clearSessionCookie(req, res);
+        res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in.'});
+        return;
+      }
 
-    if (user.status !== 'approved') {
-      clearSessionCookie(req, res);
-      res.status(403).json({
-        ok: false,
-        status: user.status,
-        message:
-          user.status === 'suspended'
-            ? 'Your account has been suspended by the administrator.'
-            : 'Your account is waiting for administrator approval.',
-      });
-      return;
-    }
+      if (user.status !== 'approved') {
+        clearSessionCookie(req, res);
+        res.status(403).json({
+          ok: false,
+          status: user.status,
+          message:
+            user.status === 'suspended'
+              ? 'Your account has been suspended by the administrator.'
+              : 'Your account is waiting for administrator approval.',
+        });
+        return;
+      }
 
-    if (user.tokenVersion !== payload.ver) {
-      clearSessionCookie(req, res);
-      res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in.'});
-      return;
-    }
+      if (user.tokenVersion !== payload.ver) {
+        clearSessionCookie(req, res);
+        res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in.'});
+        return;
+      }
 
-    const {token, expiresAt} = signToken(user);
-    setSessionCookie(req, res, token);
-    res.json({
-      token,
-      expiresAt,
-      user: toPublicUser(user),
-    } satisfies AuthSessionResponse);
+      const now = new Date().toISOString();
+      user.lastUsedAt = now;
+      user.useCount = (user.useCount ?? user.signInCount ?? 0) + 1;
+      appUsageState = {
+        totalUses: appUsageState.totalUses + 1,
+        totalLookups: appUsageState.totalLookups,
+        totalSignIns: appUsageState.totalSignIns + 1,
+        updatedAt: now,
+      };
+      persistAuthStore();
+      scheduleRemoteUsagePersist();
+
+      const {token, expiresAt} = signToken(user);
+      setSessionCookie(req, res, token);
+      res.json({
+        token,
+        expiresAt,
+        user: toPublicUser(user),
+      } satisfies AuthSessionResponse);
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/auth/me', requireApprovedUser, (req: AuthenticatedRequest, res) => {
@@ -1256,9 +1409,10 @@ export function createAuthRouter(): express.Router {
     } satisfies AuthSessionResponse);
   });
 
-  router.post('/auth/forgot-password', async (req, res) => {
-    if (!checkRateLimit(req, res, 'forgot', 15)) return;
-    ensureAuthStoreLoaded();
+  router.post('/auth/forgot-password', async (req, res, next) => {
+    try {
+      if (!checkRateLimit(req, res, 'forgot', 15)) return;
+      await ensureAuthStoreLoadedAsync(true);
 
     const body = req.body as {identifier?: unknown; mode?: unknown; note?: unknown};
     const identifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
@@ -1297,14 +1451,17 @@ export function createAuthRouter(): express.Router {
       await persistAuthStoreAsync();
     }
 
-    res.json({
-      ok: true,
-      emailSent,
-      adminResetRequested: !emailSent,
-      message: emailSent
-        ? 'If that account exists, a recovery code has been sent to its registered email.'
-        : 'If that account exists, your reset request has been sent to the administrator (or enter a recovery code issued by your admin below).',
-    } satisfies AuthMessageResponse);
+      res.json({
+        ok: true,
+        emailSent,
+        adminResetRequested: !emailSent,
+        message: emailSent
+          ? 'If that account exists, a recovery code has been sent to its registered email.'
+          : 'If that account exists, your reset request has been sent to the administrator (or enter a recovery code issued by your admin below).',
+      } satisfies AuthMessageResponse);
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.post('/auth/reset-password', async (req, res, next) => {
@@ -1381,231 +1538,340 @@ export function createAuthRouter(): express.Router {
   });
 
   // --- Admin User Management Routes ---
-  router.get('/admin/users', requireApprovedUser, requireAdmin, (_req, res) => {
-    ensureAuthStoreLoaded();
-    const sorted = [...usersList].sort((a, b) => {
-      if (a.status === 'pending' && b.status !== 'pending') return -1;
-      if (b.status === 'pending' && a.status !== 'pending') return 1;
-      if (a.adminResetRequested && !b.adminResetRequested) return -1;
-      if (b.adminResetRequested && !a.adminResetRequested) return 1;
-      return b.createdAt.localeCompare(a.createdAt);
-    });
-    res.json({users: sorted.map(toPublicUser)});
+  router.get('/admin/users', requireApprovedUser, requireAdmin, async (_req, res, next) => {
+    try {
+      await ensureAuthStoreLoadedAsync(true);
+      const sorted = [...usersList].sort((a, b) => {
+        if (a.status === 'pending' && b.status !== 'pending') return -1;
+        if (b.status === 'pending' && a.status !== 'pending') return 1;
+        if (a.adminResetRequested && !b.adminResetRequested) return -1;
+        if (b.adminResetRequested && !a.adminResetRequested) return 1;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+      const persistenceMode = getActivePersistenceMode(AUTH_STORE_OPTIONS.githubDefaultPath);
+      res.json({
+        users: sorted.map(toPublicUser),
+        branches: knownBranches,
+        persistenceMode,
+        isEphemeralServerless: Boolean(process.env.VERCEL) && persistenceMode === 'file',
+        appUsage: getAppUsageSummary(),
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  router.patch('/admin/users/:id', requireApprovedUser, requireAdmin, async (req: AuthenticatedRequest, res) => {
-    ensureAuthStoreLoaded();
-    const target = usersList.find((u) => u.id === req.params.id);
-    if (!target) {
-      res.status(404).json({ok: false, message: 'User not found.'});
-      return;
-    }
+  router.post('/admin/users', requireApprovedUser, requireAdmin, async (req, res, next) => {
+    try {
+      await ensureAuthStoreLoadedAsync(true);
+      const body = req.body as {
+        fullName?: unknown;
+        username?: unknown;
+        email?: unknown;
+        storeBranch?: unknown;
+        password?: unknown;
+        role?: unknown;
+        status?: unknown;
+      };
 
-    const body = req.body as {
-      fullName?: unknown;
-      username?: unknown;
-      email?: unknown;
-      storeBranch?: unknown;
-      role?: unknown;
-      status?: unknown;
-    };
+      const fullName = typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 80) : '';
+      const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const rawBranch = normalizeBranchName(body.storeBranch);
+      const password = typeof body.password === 'string' ? body.password : '';
+      const role: UserRole = body.role === 'admin' ? 'admin' : 'user';
+      const status: UserStatus =
+        body.status === 'pending' || body.status === 'suspended' ? body.status : 'approved';
 
-    const nextFullName =
-      typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 80) : target.fullName;
-    const nextUsername =
-      typeof body.username === 'string' ? body.username.trim().toLowerCase() : target.username;
-    const nextEmail =
-      typeof body.email === 'string' ? body.email.trim().toLowerCase() : target.email;
-    const nextBranch =
-      typeof body.storeBranch === 'string'
-        ? registerKnownBranch(body.storeBranch, false) || undefined
-        : target.storeBranch;
-    const nextRole: UserRole =
-      body.role === 'admin' || body.role === 'user' ? body.role : target.role;
-    const nextStatus: UserStatus =
-      body.status === 'pending' || body.status === 'approved' || body.status === 'suspended'
-        ? body.status
-        : target.status;
-
-    if (nextFullName.length < 2) {
-      res.status(400).json({ok: false, message: 'Full name must be at least 2 characters.'});
-      return;
-    }
-    if (!USERNAME_PATTERN.test(nextUsername)) {
-      res.status(400).json({
-        ok: false,
-        message: 'Username must be 3–32 characters (letters, numbers, ., _, -).',
-      });
-      return;
-    }
-    if (nextEmail && !EMAIL_PATTERN.test(nextEmail)) {
-      res.status(400).json({ok: false, message: 'Invalid email address.'});
-      return;
-    }
-    if (usersList.some((u) => u.id !== target.id && u.username === nextUsername)) {
-      res.status(409).json({ok: false, message: 'Username already belongs to another user.'});
-      return;
-    }
-    if (nextEmail && usersList.some((u) => u.id !== target.id && u.email === nextEmail)) {
-      res.status(409).json({ok: false, message: 'Email already belongs to another user.'});
-      return;
-    }
-
-    if (
-      getEnvAdminPassword() &&
-      target.username === getEnvAdminUsername() &&
-      (nextUsername !== target.username || nextRole !== 'admin' || nextStatus !== 'approved')
-    ) {
-      res.status(400).json({
-        ok: false,
-        message:
-          'The environment-managed admin account username, role, and active status cannot be changed here.',
-      });
-      return;
-    }
-
-    if (target.id === req.authUser?.id && (nextRole !== 'admin' || nextStatus !== 'approved')) {
-      res.status(400).json({
-        ok: false,
-        message: 'You cannot suspend or demote your own active admin account.',
-      });
-      return;
-    }
-
-    const activeAdminCount = usersList.filter(
-      (u) => u.role === 'admin' && u.status === 'approved',
-    ).length;
-    if (
-      target.role === 'admin' &&
-      target.status === 'approved' &&
-      (nextRole !== 'admin' || nextStatus !== 'approved') &&
-      activeAdminCount <= 1
-    ) {
-      res.status(400).json({
-        ok: false,
-        message: 'At least one approved administrator account must remain active.',
-      });
-      return;
-    }
-
-    const revokeExistingSession =
-      nextStatus !== 'approved' || nextRole !== target.role || nextUsername !== target.username;
-
-    target.fullName = nextFullName;
-    target.username = nextUsername;
-    target.email = nextEmail;
-    target.storeBranch = nextBranch;
-    target.role = nextRole;
-    target.status = nextStatus;
-    if (revokeExistingSession) {
-      target.tokenVersion += 1;
-    }
-    target.updatedAt = new Date().toISOString();
-    await persistAuthStoreAsync();
-
-    res.json({user: toPublicUser(target)});
-  });
-
-  router.post(
-    '/admin/users/:id/reset-password',
-    requireApprovedUser,
-    requireAdmin,
-    async (req, res) => {
-      ensureAuthStoreLoaded();
-      const target = usersList.find((u) => u.id === req.params.id);
-      if (!target) {
-        res.status(404).json({ok: false, message: 'User not found.'});
+      if (fullName.length < 2) {
+        res.status(400).json({ok: false, message: 'Full name must be at least 2 characters.'});
         return;
       }
-
-      if (getEnvAdminPassword() && target.username === getEnvAdminUsername()) {
+      if (rawBranch.length < 2) {
+        res.status(400).json({ok: false, message: 'Enter the store / branch for this user.'});
+        return;
+      }
+      if (!USERNAME_PATTERN.test(username)) {
         res.status(400).json({
           ok: false,
-          message: 'This admin password is controlled by ADMIN_PASSWORD in environment secrets.',
+          message: 'Username must be 3–32 characters (letters, numbers, ., _, -).',
         });
         return;
       }
-
-      const body = req.body as {newPassword?: unknown; generateRecoveryCode?: unknown};
-      const now = new Date().toISOString();
-
-      if (body.generateRecoveryCode === true) {
-        const recoveryCode = crypto.randomBytes(4).toString('hex').toUpperCase();
-        target.recoveryCodeHash = sha256Hex(recoveryCode);
-        target.recoveryCodeExpiresAt = new Date(Date.now() + RECOVERY_TTL_MS).toISOString();
-        target.updatedAt = now;
-        await persistAuthStoreAsync();
-        res.json({
-          ok: true,
-          recoveryCode,
-          expiresAt: target.recoveryCodeExpiresAt,
-          user: toPublicUser(target),
-        });
+      if (email && !EMAIL_PATTERN.test(email)) {
+        res.status(400).json({ok: false, message: 'Enter a valid email address or leave blank.'});
         return;
       }
-
-      const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
-      if (newPassword.length < 8 || newPassword.length > 128) {
+      if (password.length < 8 || password.length > 128) {
         res.status(400).json({
           ok: false,
           message: 'Password must be between 8 and 128 characters.',
         });
         return;
       }
+      if (username === getEnvAdminUsername() && getEnvAdminPassword()) {
+        res.status(409).json({ok: false, message: 'That username is reserved.'});
+        return;
+      }
+      if (usersList.some((u) => u.username === username || (email && u.email === email))) {
+        res.status(409).json({
+          ok: false,
+          message: 'A user with that username or email already exists.',
+        });
+        return;
+      }
 
-      target.passwordHash = hashPassword(newPassword);
-      target.tokenVersion += 1;
-      target.adminResetRequested = false;
-      target.resetRequestNote = undefined;
-      target.recoveryCodeHash = undefined;
-      target.recoveryCodeExpiresAt = undefined;
-      target.updatedAt = now;
+      const storeBranch = registerKnownBranch(rawBranch, false);
+      const now = new Date().toISOString();
+      const created: StoredUserRecord = {
+        id: crypto.randomUUID(),
+        username,
+        email,
+        fullName,
+        storeBranch,
+        role,
+        status,
+        passwordHash: hashPassword(password),
+        tokenVersion: 1,
+        createdAt: now,
+        updatedAt: now,
+        signInCount: 0,
+      };
+
+      usersList.push(created);
       await persistAuthStoreAsync();
 
-      res.json({
-        ok: true,
-        message: `Password reset for ${target.username}.`,
-        user: toPublicUser(target),
-      });
+      res.status(201).json({user: toPublicUser(created)});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/admin/users/:id', requireApprovedUser, requireAdmin, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      await ensureAuthStoreLoadedAsync(true);
+      const target = usersList.find((u) => u.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ok: false, message: 'User not found.'});
+        return;
+      }
+
+      const body = req.body as {
+        fullName?: unknown;
+        username?: unknown;
+        email?: unknown;
+        storeBranch?: unknown;
+        role?: unknown;
+        status?: unknown;
+      };
+
+      const nextFullName =
+        typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 80) : target.fullName;
+      const nextUsername =
+        typeof body.username === 'string' ? body.username.trim().toLowerCase() : target.username;
+      const nextEmail =
+        typeof body.email === 'string' ? body.email.trim().toLowerCase() : target.email;
+      const nextBranch =
+        typeof body.storeBranch === 'string'
+          ? registerKnownBranch(body.storeBranch, false) || undefined
+          : target.storeBranch;
+      const nextRole: UserRole =
+        body.role === 'admin' || body.role === 'user' ? body.role : target.role;
+      const nextStatus: UserStatus =
+        body.status === 'pending' || body.status === 'approved' || body.status === 'suspended'
+          ? body.status
+          : target.status;
+
+      if (nextFullName.length < 2) {
+        res.status(400).json({ok: false, message: 'Full name must be at least 2 characters.'});
+        return;
+      }
+      if (!USERNAME_PATTERN.test(nextUsername)) {
+        res.status(400).json({
+          ok: false,
+          message: 'Username must be 3–32 characters (letters, numbers, ., _, -).',
+        });
+        return;
+      }
+      if (nextEmail && !EMAIL_PATTERN.test(nextEmail)) {
+        res.status(400).json({ok: false, message: 'Invalid email address.'});
+        return;
+      }
+      if (usersList.some((u) => u.id !== target.id && u.username === nextUsername)) {
+        res.status(409).json({ok: false, message: 'Username already belongs to another user.'});
+        return;
+      }
+      if (nextEmail && usersList.some((u) => u.id !== target.id && u.email === nextEmail)) {
+        res.status(409).json({ok: false, message: 'Email already belongs to another user.'});
+        return;
+      }
+
+      if (
+        getEnvAdminPassword() &&
+        target.username === getEnvAdminUsername() &&
+        (nextUsername !== target.username || nextRole !== 'admin' || nextStatus !== 'approved')
+      ) {
+        res.status(400).json({
+          ok: false,
+          message:
+            'The environment-managed admin account username, role, and active status cannot be changed here.',
+        });
+        return;
+      }
+
+      if (target.id === req.authUser?.id && (nextRole !== 'admin' || nextStatus !== 'approved')) {
+        res.status(400).json({
+          ok: false,
+          message: 'You cannot suspend or demote your own active admin account.',
+        });
+        return;
+      }
+
+      const activeAdminCount = usersList.filter(
+        (u) => u.role === 'admin' && u.status === 'approved',
+      ).length;
+      if (
+        target.role === 'admin' &&
+        target.status === 'approved' &&
+        (nextRole !== 'admin' || nextStatus !== 'approved') &&
+        activeAdminCount <= 1
+      ) {
+        res.status(400).json({
+          ok: false,
+          message: 'At least one approved administrator account must remain active.',
+        });
+        return;
+      }
+
+      const revokeExistingSession =
+        nextStatus !== 'approved' || nextRole !== target.role || nextUsername !== target.username;
+
+      target.fullName = nextFullName;
+      target.username = nextUsername;
+      target.email = nextEmail;
+      target.storeBranch = nextBranch;
+      target.role = nextRole;
+      target.status = nextStatus;
+      if (revokeExistingSession) {
+        target.tokenVersion += 1;
+      }
+      target.updatedAt = new Date().toISOString();
+      await persistAuthStoreAsync();
+
+      res.json({user: toPublicUser(target)});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/admin/users/:id/reset-password',
+    requireApprovedUser,
+    requireAdmin,
+    async (req, res, next) => {
+      try {
+        await ensureAuthStoreLoadedAsync(true);
+        const target = usersList.find((u) => u.id === req.params.id);
+        if (!target) {
+          res.status(404).json({ok: false, message: 'User not found.'});
+          return;
+        }
+
+        if (getEnvAdminPassword() && target.username === getEnvAdminUsername()) {
+          res.status(400).json({
+            ok: false,
+            message: 'This admin password is controlled by ADMIN_PASSWORD in environment secrets.',
+          });
+          return;
+        }
+
+        const body = req.body as {newPassword?: unknown; generateRecoveryCode?: unknown};
+        const now = new Date().toISOString();
+
+        if (body.generateRecoveryCode === true) {
+          const recoveryCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+          target.recoveryCodeHash = sha256Hex(recoveryCode);
+          target.recoveryCodeExpiresAt = new Date(Date.now() + RECOVERY_TTL_MS).toISOString();
+          target.updatedAt = now;
+          await persistAuthStoreAsync();
+          res.json({
+            ok: true,
+            recoveryCode,
+            expiresAt: target.recoveryCodeExpiresAt,
+            user: toPublicUser(target),
+          });
+          return;
+        }
+
+        const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+        if (newPassword.length < 8 || newPassword.length > 128) {
+          res.status(400).json({
+            ok: false,
+            message: 'Password must be between 8 and 128 characters.',
+          });
+          return;
+        }
+
+        target.passwordHash = hashPassword(newPassword);
+        target.tokenVersion += 1;
+        target.adminResetRequested = false;
+        target.resetRequestNote = undefined;
+        target.recoveryCodeHash = undefined;
+        target.recoveryCodeExpiresAt = undefined;
+        target.updatedAt = now;
+        await persistAuthStoreAsync();
+
+        res.json({
+          ok: true,
+          message: `Password reset for ${target.username}.`,
+          user: toPublicUser(target),
+        });
+      } catch (err) {
+        next(err);
+      }
     },
   );
 
-  router.delete('/admin/users/:id', requireApprovedUser, requireAdmin, async (req: AuthenticatedRequest, res) => {
-    ensureAuthStoreLoaded();
-    const index = usersList.findIndex((u) => u.id === req.params.id);
-    if (index === -1) {
-      res.status(404).json({ok: false, message: 'User not found.'});
-      return;
-    }
+  router.delete('/admin/users/:id', requireApprovedUser, requireAdmin, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      await ensureAuthStoreLoadedAsync(true);
+      const index = usersList.findIndex((u) => u.id === req.params.id);
+      if (index === -1) {
+        res.status(404).json({ok: false, message: 'User not found.'});
+        return;
+      }
 
-    const target = usersList[index];
-    if (getEnvAdminPassword() && target.username === getEnvAdminUsername()) {
-      res.status(400).json({
-        ok: false,
-        message: 'Cannot delete the environment-managed administrator account.',
-      });
-      return;
-    }
-    if (target.id === req.authUser?.id) {
-      res.status(400).json({ok: false, message: 'You cannot delete your own active admin account.'});
-      return;
-    }
+      const target = usersList[index];
+      if (getEnvAdminPassword() && target.username === getEnvAdminUsername()) {
+        res.status(400).json({
+          ok: false,
+          message: 'Cannot delete the environment-managed administrator account.',
+        });
+        return;
+      }
+      if (target.id === req.authUser?.id) {
+        res.status(400).json({ok: false, message: 'You cannot delete your own active admin account.'});
+        return;
+      }
 
-    const activeAdminCount = usersList.filter(
-      (u) => u.role === 'admin' && u.status === 'approved',
-    ).length;
-    if (target.role === 'admin' && target.status === 'approved' && activeAdminCount <= 1) {
-      res.status(400).json({
-        ok: false,
-        message: 'Cannot delete the only active administrator account.',
-      });
-      return;
+      const activeAdminCount = usersList.filter(
+        (u) => u.role === 'admin' && u.status === 'approved',
+      ).length;
+      if (target.role === 'admin' && target.status === 'approved' && activeAdminCount <= 1) {
+        res.status(400).json({
+          ok: false,
+          message: 'Cannot delete the only active administrator account.',
+        });
+        return;
+      }
+
+      usersList.splice(index, 1);
+      await persistAuthStoreAsync();
+
+      res.json({ok: true, deletedId: target.id});
+    } catch (err) {
+      next(err);
     }
-
-    usersList.splice(index, 1);
-    await persistAuthStoreAsync();
-
-    res.json({ok: true, deletedId: target.id});
   });
 
   return router;

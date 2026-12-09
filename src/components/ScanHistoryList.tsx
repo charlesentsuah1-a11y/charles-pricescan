@@ -187,7 +187,13 @@ export function ScanHistoryList({
             </div>
           )}
 
-        <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 sm:grid-cols-4">
+        <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 sm:grid-cols-5">
+          <div>
+            <p className="text-[11px] font-medium text-slate-500">App Uses</p>
+            <p className="mt-0.5 font-mono text-base font-bold text-[#C8161D]">
+              {dbStats ? dbStats.appUses.toLocaleString() : '—'}
+            </p>
+          </div>
           <div>
             <p className="text-[11px] font-medium text-slate-500">Stored Items</p>
             <p className="mt-0.5 font-mono text-base font-bold text-slate-900">
@@ -214,13 +220,24 @@ export function ScanHistoryList({
           </div>
         </div>
 
-        <p className="mt-3 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
-          Last daily sync:{' '}
-          <span className="font-medium text-slate-700">
-            {formatDateTime(dbStats?.lastDailySyncAt || null)}
-          </span>
-          {dbStats?.lastSyncSummary ? ` · ${dbStats.lastSyncSummary}` : ''}
-        </p>
+        <div className="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
+          <p>
+            App usage:{' '}
+            <span className="font-mono font-semibold text-slate-800">
+              {dbStats ? dbStats.appUses.toLocaleString() : '0'} total uses
+            </span>
+            {dbStats
+              ? ` · ${dbStats.totalLookups.toLocaleString()} lookups · ${dbStats.totalSignIns.toLocaleString()} sign-ins · ${dbStats.localAppUses.toLocaleString()} on this device`
+              : ''}
+          </p>
+          <p>
+            Last daily sync:{' '}
+            <span className="font-medium text-slate-700">
+              {formatDateTime(dbStats?.lastDailySyncAt || null)}
+            </span>
+            {dbStats?.lastSyncSummary ? ` · ${dbStats.lastSyncSummary}` : ''}
+          </p>
+        </div>
       </section>
 
       {/* Database Search & Barcode Linking for Recollection */}

@@ -63,15 +63,28 @@ function getGitHubConfig(defaultPath: string): {
   filePath: string;
 } | null {
   const token = (process.env.GITHUB_TOKEN || '').trim();
-  const repoSlug = (process.env.GITHUB_REPO || '').trim();
-  if (!token || !repoSlug) return null;
+  if (!token) return null;
+
+  let repoSlug = (process.env.GITHUB_REPO || '').trim();
+  if (!repoSlug && process.env.VERCEL_GIT_REPO_OWNER && process.env.VERCEL_GIT_REPO_SLUG) {
+    repoSlug = `${process.env.VERCEL_GIT_REPO_OWNER.trim()}/${process.env.VERCEL_GIT_REPO_SLUG.trim()}`;
+  }
+  if (!repoSlug) return null;
+
+  repoSlug = repoSlug
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/^github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+
   const parts = repoSlug.split('/').map((s) => s.trim()).filter(Boolean);
   if (parts.length !== 2) return null;
   const [owner, repo] = parts;
   if (!/^[a-zA-Z0-9._-]+$/.test(owner) || !/^[a-zA-Z0-9._-]+$/.test(repo)) {
     return null;
   }
-  const branch = (process.env.GITHUB_BRANCH || 'main').trim() || 'main';
+  const branch =
+    (process.env.GITHUB_BRANCH || process.env.VERCEL_GIT_COMMIT_REF || 'main').trim() || 'main';
   const cleanPath = defaultPath.replace(/^\/+/, '');
   return {token, owner, repo, branch, filePath: cleanPath};
 }

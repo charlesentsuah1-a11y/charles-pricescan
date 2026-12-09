@@ -272,8 +272,7 @@ export function ProfileView({
 
         {isEnvManagedAdmin ? (
           <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs font-semibold text-amber-900">
-            The environment secret ADMIN_PASSWORD currently manages this admin login. Remove or
-            update it in server secrets to change the admin password here.
+            This administrator password is managed via server configuration.
           </p>
         ) : (
           <form onSubmit={handleChangePassword} className="mt-3.5 space-y-3">

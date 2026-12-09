@@ -1,8 +1,11 @@
 import {type FormEvent, useCallback, useEffect, useState} from 'react';
 import {
+  AlertTriangle,
   Ban,
+  Building2,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Edit3,
   KeyRound,
@@ -11,9 +14,10 @@ import {
   ShieldCheck,
   Trash2,
   UserCheck,
+  UserPlus,
   X,
 } from 'lucide-react';
-import type {AuthUser, UserRole, UserStatus} from '../types/melcom.ts';
+import type {AppUsageStats, AuthUser, UserRole, UserStatus} from '../types/melcom.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
 
 interface AdminUsersPanelProps {
@@ -33,6 +37,18 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
   }
 }
 
+function formatRecordTimestamp(iso?: string): string {
+  if (!iso) return 'Never';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Never';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 type FilterTab = 'all' | 'pending' | 'approved' | 'suspended' | 'resets';
 
 export function AdminUsersPanel({
@@ -42,11 +58,26 @@ export function AdminUsersPanel({
   onPendingCountChange,
 }: AdminUsersPanelProps) {
   const [users, setUsers] = useState<AuthUser[]>([]);
+  const [knownBranches, setKnownBranches] = useState<string[]>([]);
+  const [appUsage, setAppUsage] = useState<AppUsageStats | null>(null);
+  const [isEphemeralServerless, setIsEphemeralServerless] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [filter, setFilter] = useState<FilterTab>('all');
+  const [branchFilter, setBranchFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [feedback, setFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
+
+  // Add Store User inline form
+  const [showAddUser, setShowAddUser] = useState(false);
+  const [addFullName, setAddFullName] = useState('');
+  const [addStoreBranch, setAddStoreBranch] = useState('');
+  const [addUsername, setAddUsername] = useState('');
+  const [addEmail, setAddEmail] = useState('');
+  const [addPassword, setAddPassword] = useState('');
+  const [addRole, setAddRole] = useState<UserRole>('user');
+  const [addStatus, setAddStatus] = useState<UserStatus>('approved');
+  const [isCreatingUser, setIsCreatingUser] = useState(false);
 
   // Edit user modal/inline state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -78,7 +109,13 @@ export function AdminUsersPanel({
       const res = await fetch(apiUrl('/api/admin/users'), {
         headers: {Authorization: `Bearer ${authToken}`},
       });
-      const data = await parseJsonSafe<{users?: AuthUser[]; message?: string}>(res);
+      const data = await parseJsonSafe<{
+        users?: AuthUser[];
+        branches?: string[];
+        isEphemeralServerless?: boolean;
+        appUsage?: AppUsageStats;
+        message?: string;
+      }>(res);
       if (!data) {
         setFeedback({type: 'err', text: `Server returned HTTP ${res.status} loading users.`});
         return;
@@ -88,6 +125,9 @@ export function AdminUsersPanel({
         return;
       }
       setUsers(data.users);
+      setKnownBranches(Array.isArray(data.branches) ? data.branches : []);
+      setAppUsage(data.appUsage ?? null);
+      setIsEphemeralServerless(Boolean(data.isEphemeralServerless));
       onPendingCountChange?.(data.users.filter((u) => u.status === 'pending').length);
     } catch {
       setFeedback({type: 'err', text: 'Network error loading user accounts.'});
@@ -321,10 +361,87 @@ export function AdminUsersPanel({
     }
   };
 
+  const handleCreateStoreUser = async (e: FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    if (addPassword.length < 8) {
+      setFeedback({type: 'err', text: 'Password must be at least 8 characters.'});
+      return;
+    }
+    setIsCreatingUser(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/users'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          fullName: addFullName.trim(),
+          storeBranch: addStoreBranch.trim(),
+          username: addUsername.trim(),
+          email: addEmail.trim(),
+          password: addPassword,
+          role: addRole,
+          status: addStatus,
+        }),
+      });
+      const data = await parseJsonSafe<{user?: AuthUser; message?: string}>(res);
+      if (!data) {
+        setFeedback({type: 'err', text: `Server returned HTTP ${res.status} creating user.`});
+        return;
+      }
+      if (!res.ok || !data.user) {
+        setFeedback({type: 'err', text: data.message || 'Could not create store user.'});
+        return;
+      }
+      setUsers((prev) => {
+        const next = [data.user!, ...prev];
+        onPendingCountChange?.(next.filter((u) => u.status === 'pending').length);
+        return next;
+      });
+      if (data.user.storeBranch) {
+        setKnownBranches((prev) =>
+          prev.some((b) => b.toLowerCase() === data.user!.storeBranch!.toLowerCase())
+            ? prev
+            : [...prev, data.user!.storeBranch!],
+        );
+      }
+      setFeedback({
+        type: 'ok',
+        text: `Added @${data.user.username} (${data.user.storeBranch || 'Store'}) as ${data.user.status}.`,
+      });
+      setAddFullName('');
+      setAddUsername('');
+      setAddEmail('');
+      setAddPassword('');
+      setShowAddUser(false);
+    } catch {
+      setFeedback({type: 'err', text: 'Network error creating store user.'});
+    } finally {
+      setIsCreatingUser(false);
+    }
+  };
+
   const pendingCount = users.filter((u) => u.status === 'pending').length;
   const approvedCount = users.filter((u) => u.status === 'approved').length;
   const suspendedCount = users.filter((u) => u.status === 'suspended').length;
   const resetCount = users.filter((u) => u.adminResetRequested).length;
+
+  // Build store branch summary counts
+  const storeCounts = new Map<string, number>();
+  for (const b of knownBranches) {
+    if (b.trim()) storeCounts.set(b.trim(), 0);
+  }
+  for (const u of users) {
+    const branch = (u.storeBranch || '').trim();
+    if (branch) {
+      storeCounts.set(branch, (storeCounts.get(branch) ?? 0) + 1);
+    }
+  }
+  const storeBranchEntries = Array.from(storeCounts.entries()).sort((a, b) =>
+    a[0].localeCompare(b[0]),
+  );
 
   const normalizedSearch = searchTerm.trim().toLowerCase();
   const filteredUsers = users.filter((u) => {
@@ -332,6 +449,12 @@ export function AdminUsersPanel({
     if (filter === 'approved' && u.status !== 'approved') return false;
     if (filter === 'suspended' && u.status !== 'suspended') return false;
     if (filter === 'resets' && !u.adminResetRequested) return false;
+    if (
+      branchFilter !== 'all' &&
+      (u.storeBranch || '').trim().toLowerCase() !== branchFilter.toLowerCase()
+    ) {
+      return false;
+    }
     if (!normalizedSearch) return true;
     return (
       u.username.toLowerCase().includes(normalizedSearch) ||
@@ -352,11 +475,21 @@ export function AdminUsersPanel({
               <span>Admin User Control</span>
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Approve shared-link signups, edit details, reset passwords, suspend, or delete users
+              Store user records, branch approvals, sign-in history, password resets, and access control
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!isOnline}
+              onClick={() => setShowAddUser((prev) => !prev)}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#C8161D] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-50 whitespace-nowrap"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              <span>{showAddUser ? 'Close Form' : 'Add Store User'}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => void handleCopySignupLink()}
@@ -388,7 +521,7 @@ export function AdminUsersPanel({
         </div>
 
         {/* Summary Counters */}
-        <div className="mt-4 grid grid-cols-4 gap-2 border-t border-slate-100 pt-3">
+        <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-100 pt-3 sm:grid-cols-5">
           <div>
             <p className="text-[11px] font-medium text-slate-500">Pending</p>
             <p className="font-mono text-base font-bold text-amber-700">{pendingCount}</p>
@@ -405,8 +538,126 @@ export function AdminUsersPanel({
             <p className="text-[11px] font-medium text-slate-500">Resets</p>
             <p className="font-mono text-base font-bold text-[#0B63B8]">{resetCount}</p>
           </div>
+          <div>
+            <p className="text-[11px] font-medium text-slate-500">App Uses</p>
+            <p className="font-mono text-base font-bold text-[#C8161D]">
+              {appUsage ? appUsage.totalUses.toLocaleString() : '—'}
+            </p>
+          </div>
         </div>
       </section>
+
+      {isEphemeralServerless && (
+        <div className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <div>
+            <p className="font-bold">Shared Cloud Database Sync Needed on Vercel</p>
+            <p className="mt-0.5 leading-relaxed text-amber-900">
+              Your deployment is currently saving users only in temporary container storage. To see
+              store sign-ups across all devices and deployments, add{' '}
+              <span className="font-mono font-semibold">GITHUB_TOKEN</span> +{' '}
+              <span className="font-mono font-semibold">GITHUB_REPO</span> (or{' '}
+              <span className="font-mono font-semibold">KV_REST_API_URL</span> +{' '}
+              <span className="font-mono font-semibold">KV_REST_API_TOKEN</span>) in Vercel
+              Environment Variables.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {showAddUser && (
+        <form
+          onSubmit={(e) => void handleCreateStoreUser(e)}
+          className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              Add Store User Record
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowAddUser(false)}
+              className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <input
+              type="text"
+              required
+              value={addFullName}
+              onChange={(e) => setAddFullName(e.target.value)}
+              placeholder="Full Name (e.g. Cake)"
+              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+            />
+            <input
+              type="text"
+              required
+              list="admin-known-branches"
+              value={addStoreBranch}
+              onChange={(e) => setAddStoreBranch(e.target.value)}
+              placeholder="Store / Branch (e.g. Weija)"
+              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+            />
+            <datalist id="admin-known-branches">
+              {storeBranchEntries.map(([branch]) => (
+                <option key={branch} value={branch} />
+              ))}
+            </datalist>
+            <input
+              type="text"
+              required
+              value={addUsername}
+              onChange={(e) => setAddUsername(e.target.value)}
+              placeholder="Username (e.g. cake)"
+              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+            />
+            <input
+              type="email"
+              value={addEmail}
+              onChange={(e) => setAddEmail(e.target.value)}
+              placeholder="Recovery Email (optional)"
+              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={addPassword}
+              onChange={(e) => setAddPassword(e.target.value)}
+              placeholder="Initial password (min 8 chars)"
+              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={addRole}
+                onChange={(e) => setAddRole(e.target.value as UserRole)}
+                className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-2.5 text-xs font-bold text-slate-900"
+              >
+                <option value="user">Store User</option>
+                <option value="admin">Admin</option>
+              </select>
+              <select
+                value={addStatus}
+                onChange={(e) => setAddStatus(e.target.value as UserStatus)}
+                className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-2.5 text-xs font-bold text-slate-900"
+              >
+                <option value="approved">Approved</option>
+                <option value="pending">Pending</option>
+              </select>
+            </div>
+          </div>
+          <button
+            type="submit"
+            disabled={isCreatingUser}
+            className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#C8161D] px-4 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-60"
+          >
+            <UserPlus className="h-4 w-4" />
+            <span>{isCreatingUser ? 'Saving Store User...' : 'Save Store User Record'}</span>
+          </button>
+        </form>
+      )}
 
       {feedback && (
         <div
@@ -440,8 +691,42 @@ export function AdminUsersPanel({
         </div>
       )}
 
-      {/* Filters & Search */}
+      {/* Store Branches & Status Filters */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
+        {storeBranchEntries.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-3">
+            <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 uppercase">
+              <Building2 className="h-3.5 w-3.5 text-[#0B63B8]" />
+              <span>Stores:</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setBranchFilter('all')}
+              className={`rounded-xl px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
+                branchFilter === 'all'
+                  ? 'bg-[#0B63B8] text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              All Stores ({users.length})
+            </button>
+            {storeBranchEntries.map(([branch, count]) => (
+              <button
+                key={branch}
+                type="button"
+                onClick={() => setBranchFilter(branch)}
+                className={`rounded-xl px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
+                  branchFilter.toLowerCase() === branch.toLowerCase()
+                    ? 'bg-[#0B63B8] text-white'
+                    : 'bg-[#EAF5FF] text-[#0B4A8A] hover:bg-sky-100'
+                }`}
+              >
+                {branch} ({count})
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="flex flex-wrap gap-1.5">
           {(
             [
@@ -473,7 +758,7 @@ export function AdminUsersPanel({
             type="search"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Filter users by name, username, or email..."
+            placeholder="Filter by name, store branch, username, or email..."
             className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 pr-3 pl-9 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
           />
         </div>
@@ -483,9 +768,9 @@ export function AdminUsersPanel({
             Connect to the internet to manage user accounts and approvals.
           </p>
         ) : isLoading ? (
-          <p className="mt-4 text-xs text-slate-500">Loading user accounts...</p>
+          <p className="mt-4 text-xs text-slate-500">Loading store user records...</p>
         ) : filteredUsers.length === 0 ? (
-          <p className="mt-4 text-xs text-slate-500">No user accounts match this view.</p>
+          <p className="mt-4 text-xs text-slate-500">No store user records match this view.</p>
         ) : (
           <ul className="mt-4 divide-y divide-slate-100 border-t border-slate-100">
             {filteredUsers.map((u) => {
@@ -493,15 +778,22 @@ export function AdminUsersPanel({
               const isEditing = editingId === u.id;
               const isResetting = resetUserId === u.id;
               const isConfirmDelete = confirmDeleteId === u.id;
+              const signInCount = u.signInCount ?? (u.lastLoginAt ? 1 : 0);
 
               return (
                 <li key={u.id} className="py-3.5">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <p className="truncate text-sm font-bold text-slate-900">
                           {u.fullName || u.username}
                         </p>
+                        {u.storeBranch && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#EAF5FF] px-2 py-0.5 text-[10px] font-extrabold text-[#0B4A8A] uppercase">
+                            <Building2 className="h-3 w-3" />
+                            <span>{u.storeBranch}</span>
+                          </span>
+                        )}
                         <span
                           className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase ${
                             u.status === 'approved'
@@ -525,11 +817,34 @@ export function AdminUsersPanel({
                         )}
                       </div>
 
-                      <p className="mt-0.5 truncate text-xs text-slate-500">
-                        <span className="font-mono font-semibold text-slate-700">@{u.username}</span>
-                        {u.storeBranch ? ` · ${u.storeBranch}` : ''}
+                      <p className="mt-0.5 truncate text-xs text-slate-600">
+                        <span className="font-mono font-semibold text-slate-800">@{u.username}</span>
                         {u.email ? ` · ${u.email}` : ''}
                       </p>
+
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="h-3 w-3 text-slate-400" />
+                          <span>Registered {formatRecordTimestamp(u.createdAt)}</span>
+                        </span>
+                        <span>
+                          Last sign-in:{' '}
+                          <strong className="font-semibold text-slate-700">
+                            {formatRecordTimestamp(u.lastLoginAt)}
+                          </strong>
+                        </span>
+                        <span>
+                          {signInCount > 0
+                            ? `${signInCount} sign-in${signInCount === 1 ? '' : 's'}`
+                            : 'Not signed in yet'}
+                        </span>
+                        <span>
+                          <strong className="font-semibold text-slate-700">
+                            {(u.useCount ?? signInCount).toLocaleString()}
+                          </strong>{' '}
+                          app use{(u.useCount ?? signInCount) === 1 ? '' : 's'}
+                        </span>
+                      </div>
 
                       {u.adminResetRequested && u.resetRequestNote && (
                         <p className="mt-1 text-xs font-medium text-sky-800">

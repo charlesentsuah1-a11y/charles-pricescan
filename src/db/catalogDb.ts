@@ -1,4 +1,5 @@
 import type {
+  AppUsageStats,
   AuthUser,
   BarcodeSyncResponse,
   CatalogSeedPayload,
@@ -32,6 +33,12 @@ const META_SYNC_CURSOR = 'syncCursor';
 const META_SYNC_UPDATED_COUNT = 'syncUpdatedCount';
 const META_SYNC_ADDED_COUNT = 'syncAddedCount';
 const META_ACTIVE_AUTH_USER = 'activeRememberedUsername';
+const META_LOCAL_APP_USES = 'localAppUses';
+const META_PENDING_USAGE_USES = 'pendingUsageUses';
+const META_PENDING_USAGE_LOOKUPS = 'pendingUsageLookups';
+const META_SERVER_TOTAL_USES = 'serverTotalUses';
+const META_SERVER_TOTAL_LOOKUPS = 'serverTotalLookups';
+const META_SERVER_TOTAL_SIGNINS = 'serverTotalSignIns';
 
 const SYNC_BATCH_SIZE = 100;
 
@@ -878,6 +885,8 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
 
   await ensureCatalogSeeded().catch(() => {});
 
+  let hitServerLookup = false;
+
   if (isOnline && authTokenGetter()) {
     try {
       const response = await authedFetch(`/api/melcom/lookup?code=${encodeURIComponent(normalized)}`);
@@ -891,6 +900,8 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
           checkedAt,
         };
       }
+      hitServerLookup = true;
+      void recordLocalAppUse('lookup', false);
       const data = (await response.json()) as LookupResponse;
 
       if (data.status === 'found' && data.item && data.dataSource === 'live') {
@@ -981,6 +992,10 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
     }
   }
 
+  if (!hitServerLookup) {
+    void recordLocalAppUse('lookup', true);
+  }
+
   const offlineItem = await lookupLocalItem(normalized).catch(() => null);
   if (offlineItem) {
     return {
@@ -1005,6 +1020,71 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
       ? "Item can't be found on item.melcom.com or in the internal database."
       : 'Item not found in offline internal database.',
   };
+}
+
+export async function recordLocalAppUse(
+  eventType: 'session' | 'lookup',
+  pendingServerSync = false,
+): Promise<void> {
+  try {
+    const db = await openDatabase();
+    const localUses = Number((await getMeta<number>(db, META_LOCAL_APP_USES)) ?? 0) + 1;
+    const entries: Array<[string, unknown]> = [[META_LOCAL_APP_USES, localUses]];
+
+    if (pendingServerSync) {
+      const pendingUses = Number((await getMeta<number>(db, META_PENDING_USAGE_USES)) ?? 0) + 1;
+      entries.push([META_PENDING_USAGE_USES, pendingUses]);
+      if (eventType === 'lookup') {
+        const pendingLookups =
+          Number((await getMeta<number>(db, META_PENDING_USAGE_LOOKUPS)) ?? 0) + 1;
+        entries.push([META_PENDING_USAGE_LOOKUPS, pendingLookups]);
+      }
+    }
+
+    await setMetaEntries(db, entries);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function syncAppUsageWithServer(isOnline: boolean): Promise<AppUsageStats | null> {
+  if (!isOnline || !authTokenGetter()) {
+    return null;
+  }
+  try {
+    const db = await openDatabase();
+    const pendingUses = Number((await getMeta<number>(db, META_PENDING_USAGE_USES)) ?? 0);
+    const pendingLookups = Number((await getMeta<number>(db, META_PENDING_USAGE_LOOKUPS)) ?? 0);
+
+    const res =
+      pendingUses > 0 || pendingLookups > 0
+        ? await authedFetch('/api/melcom/usage/sync', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              offlineUsesDelta: pendingUses,
+              offlineLookupsDelta: pendingLookups,
+            }),
+          })
+        : await authedFetch('/api/melcom/usage');
+
+    if (!res.ok) {
+      return null;
+    }
+    const stats = (await res.json()) as AppUsageStats;
+    const entries: Array<[string, unknown]> = [
+      [META_SERVER_TOTAL_USES, Math.max(0, Number(stats.totalUses) || 0)],
+      [META_SERVER_TOTAL_LOOKUPS, Math.max(0, Number(stats.totalLookups) || 0)],
+      [META_SERVER_TOTAL_SIGNINS, Math.max(0, Number(stats.totalSignIns) || 0)],
+    ];
+    if (pendingUses > 0 || pendingLookups > 0) {
+      entries.push([META_PENDING_USAGE_USES, 0], [META_PENDING_USAGE_LOOKUPS, 0]);
+    }
+    await setMetaEntries(db, entries);
+    return stats;
+  } catch {
+    return null;
+  }
 }
 
 export async function getDatabaseStats(): Promise<DatabaseStats> {
@@ -1034,6 +1114,15 @@ export async function getDatabaseStats(): Promise<DatabaseStats> {
   const cursor = Number(metaMap.get(META_SYNC_CURSOR) ?? 0);
   const updated = Number(metaMap.get(META_SYNC_UPDATED_COUNT) ?? 0);
   const added = Number(metaMap.get(META_SYNC_ADDED_COUNT) ?? 0);
+  const localAppUses = Number(metaMap.get(META_LOCAL_APP_USES) ?? 0);
+  const pendingUses = Number(metaMap.get(META_PENDING_USAGE_USES) ?? 0);
+  const pendingLookups = Number(metaMap.get(META_PENDING_USAGE_LOOKUPS) ?? 0);
+  const serverTotalUses = Number(metaMap.get(META_SERVER_TOTAL_USES) ?? 0);
+  const serverTotalLookups = Number(metaMap.get(META_SERVER_TOTAL_LOOKUPS) ?? 0);
+  const serverTotalSignIns = Number(metaMap.get(META_SERVER_TOTAL_SIGNINS) ?? 0);
+  const appUses = Math.max(localAppUses, serverTotalUses + pendingUses);
+  const totalLookups = serverTotalLookups + pendingLookups;
+  const totalSignIns = serverTotalSignIns;
   const today = getTodayDateString();
 
   let status: DatabaseSyncProgress['status'] = 'idle';
@@ -1048,6 +1137,10 @@ export async function getDatabaseStats(): Promise<DatabaseStats> {
     barcodesCount,
     liveUpdatedCount,
     customAddedCount,
+    appUses,
+    localAppUses,
+    totalLookups,
+    totalSignIns,
     lastDailySyncDate,
     lastDailySyncAt: (metaMap.get(META_LAST_SYNC_AT) as string) || null,
     lastSyncSummary: (metaMap.get(META_LAST_SYNC_SUMMARY) as string) || null,

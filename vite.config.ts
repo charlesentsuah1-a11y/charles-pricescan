@@ -1,4 +1,3 @@
-import legacy from '@vitejs/plugin-legacy';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
@@ -34,19 +33,6 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
-      legacy({
-        targets: [
-          'defaults',
-          'chrome >= 49',
-          'ios_saf >= 12',
-          'safari >= 12',
-          'android >= 6',
-          'edge >= 18',
-          'firefox >= 60',
-        ],
-        modernPolyfills: false,
-        renderLegacyChunks: true,
-      }),
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['apple-touch-icon.png', 'icon.svg'],

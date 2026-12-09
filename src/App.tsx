@@ -46,9 +46,11 @@ import {
   linkBarcodeToItem,
   lookupItemSmart,
   markRememberedSignedOut,
+  recordLocalAppUse,
   runDailyDatabaseSync,
   saveRememberedLogin,
   setCatalogAuthCallbacks,
+  syncAppUsageWithServer,
   updateLocalSignupStatus,
   updateRememberedUserStatus,
 } from './db/catalogDb.ts';
@@ -186,6 +188,8 @@ export default function App() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeRequestIdRef = useRef(0);
   const syncDoneTimerRef = useRef<number | null>(null);
+  const hasRecordedSessionUseRef = useRef(false);
+  const prevOnlineRef = useRef(isOnline);
 
   const isApprovedSession = Boolean(
     currentUser && currentUser.status === 'approved' && (authToken || isOfflineSession),
@@ -265,12 +269,15 @@ export default function App() {
         ).catch(() => null)
       : Promise.resolve(null);
 
-    // Never keep the initial loading splash up longer than 900ms
-    const revealTimer = window.setTimeout(() => {
-      if (active) {
-        setAuthStatusLoaded(true);
-      }
-    }, 900);
+    // Never keep the initial loading splash up longer than 500ms (0ms when offline or cached)
+    const revealTimer = window.setTimeout(
+      () => {
+        if (active) {
+          setAuthStatusLoaded(true);
+        }
+      },
+      online ? 500 : 0,
+    );
 
     async function bootstrapSessionAndStatus() {
       const rememberedUser = await rememberedPromise;
@@ -281,12 +288,14 @@ export default function App() {
         if (res.ok) {
           const data = (await res.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
           if (active && data.token && data.user && data.user.status === 'approved') {
+            hasRecordedSessionUseRef.current = true;
             authTokenRef.current = data.token;
             setAuthToken(data.token);
             setCurrentUser(data.user);
             setIsOfflineSession(false);
             setAuthNotice(null);
             setAuthStatusLoaded(true);
+            void recordLocalAppUse('session', false);
             void saveRememberedLogin(data.user);
             return true;
           }
@@ -308,20 +317,26 @@ export default function App() {
           }
           return true;
         } else if (res.status === 401 && rememberedUser && rememberedUser.hasSignedInBefore) {
-          if (active) {
-            authTokenRef.current = null;
-            setAuthToken(null);
-            setCurrentUser(null);
-            setIsOfflineSession(false);
-            setAuthStatusLoaded(true);
+          const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
+          const msg = (errData.message || '').toLowerCase();
+          if (msg.includes('no longer valid')) {
+            if (active) {
+              authTokenRef.current = null;
+              setAuthToken(null);
+              setCurrentUser(null);
+              setIsOfflineSession(false);
+              setAuthStatusLoaded(true);
+            }
+            return true;
           }
-          return true;
+          // Cookie absent (e.g. PWA or cleared cookies): keep approved remembered session unless server revoked it
+          return false;
         }
         return false;
       };
 
       if (online) {
-        const fastWaitMs = rememberedUser ? 900 : 700;
+        const fastWaitMs = rememberedUser ? 600 : 500;
         const firstOutcome = await Promise.race([
           sessionPromise.then((res) => ({settled: true as const, res})),
           new Promise<{settled: false}>((resolve) =>
@@ -436,96 +451,6 @@ export default function App() {
     };
   }, [isOnline, isOfflineSession, authToken, currentUser, handleUnauthorized]);
 
-  useEffect(() => {
-    if (isOnline && !isApprovedSession) {
-      void refreshAuthStatus();
-    }
-  }, [isOnline, isApprovedSession, refreshAuthStatus]);
-
-  const handleAuthenticated = useCallback(
-    (token: string | null, user: AuthUser, passwordUsed?: string, offlineOnly = false) => {
-      authTokenRef.current = token;
-      setAuthToken(token);
-      setCurrentUser(user);
-      setIsOfflineSession(offlineOnly || !token);
-      setAuthNotice(null);
-      setActivePanel('scanner');
-      if (token && !offlineOnly) {
-        void saveRememberedLogin(user, passwordUsed);
-      }
-    },
-    [],
-  );
-
-  const handleUserUpdated = useCallback(
-    (updatedUser: AuthUser, nextToken?: string, updatedPassword?: string) => {
-      setCurrentUser(updatedUser);
-      if (nextToken) {
-        authTokenRef.current = nextToken;
-        setAuthToken(nextToken);
-      }
-      void saveRememberedLogin(updatedUser, updatedPassword);
-    },
-    [],
-  );
-
-  const handleLogout = useCallback(() => {
-    const tokenToRevoke = authTokenRef.current;
-    const prevUsername = currentUser?.username;
-    activeRequestIdRef.current += 1;
-    authTokenRef.current = null;
-    setAuthToken(null);
-    setCurrentUser(null);
-    setIsOfflineSession(false);
-    setIsScanning(false);
-    setBarcode('');
-    setLookupResult(null);
-    setActivePanel('scanner');
-    setPendingAdminCount(0);
-    setSyncDoneBanner(null);
-    setAuthNotice('You have been signed out.');
-
-    void markRememberedSignedOut(prevUsername);
-
-    if (navigator.onLine) {
-      const headers: Record<string, string> = {'X-Requested-With': 'XMLHttpRequest'};
-      if (tokenToRevoke) {
-        headers.Authorization = `Bearer ${tokenToRevoke}`;
-      }
-      void fetch(apiUrl('/api/auth/logout'), {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-      }).catch(() => {});
-    }
-  }, [currentUser?.username]);
-
-  // Load pending admin approvals badge when signed in as admin
-  useEffect(() => {
-    if (!isApprovedSession || currentUser?.role !== 'admin' || !isOnline || !authToken) {
-      return;
-    }
-    let active = true;
-    async function loadPendingBadge() {
-      try {
-        const res = await fetch(apiUrl('/api/admin/users'), {
-          headers: {Authorization: `Bearer ${authToken}`},
-        });
-        if (!res.ok) return;
-        const data = (await res.json()) as {users?: AuthUser[]};
-        if (active && Array.isArray(data.users)) {
-          setPendingAdminCount(data.users.filter((u) => u.status === 'pending').length);
-        }
-      } catch {
-        // Ignore transient network error
-      }
-    }
-    void loadPendingBadge();
-    return () => {
-      active = false;
-    };
-  }, [isApprovedSession, currentUser?.role, isOnline, authToken, activePanel]);
-
   const triggerDailySyncIfDue = useCallback(
     async (force = false) => {
       if (!isApprovedSession || !authTokenRef.current || !navigator.onLine) {
@@ -565,7 +490,108 @@ export default function App() {
     [isApprovedSession, showSyncCompletionNotice],
   );
 
-  // Seed embedded catalog into IndexedDB & run daily item.melcom.com sync ONLY when approved
+  useEffect(() => {
+    const wentOnline = isOnline && !prevOnlineRef.current;
+    prevOnlineRef.current = isOnline;
+    if (wentOnline && !isApprovedSession) {
+      void refreshAuthStatus();
+    }
+    if (wentOnline && isApprovedSession) {
+      void triggerDailySyncIfDue(false);
+      void syncAppUsageWithServer(true).then(() => getDatabaseStats().then(setDbStats).catch(() => {}));
+    }
+  }, [isOnline, isApprovedSession, refreshAuthStatus, triggerDailySyncIfDue]);
+
+  const handleAuthenticated = useCallback(
+    (token: string | null, user: AuthUser, passwordUsed?: string, offlineOnly = false) => {
+      const isOfflineAuth = offlineOnly || !token;
+      hasRecordedSessionUseRef.current = true;
+      authTokenRef.current = token;
+      setAuthToken(token);
+      setCurrentUser(user);
+      setIsOfflineSession(isOfflineAuth);
+      setAuthNotice(null);
+      setActivePanel('scanner');
+      void recordLocalAppUse('session', isOfflineAuth);
+      if (token && !offlineOnly) {
+        void saveRememberedLogin(user, passwordUsed);
+      }
+    },
+    [],
+  );
+
+  const handleUserUpdated = useCallback(
+    (updatedUser: AuthUser, nextToken?: string, updatedPassword?: string) => {
+      setCurrentUser(updatedUser);
+      if (nextToken) {
+        authTokenRef.current = nextToken;
+        setAuthToken(nextToken);
+      }
+      void saveRememberedLogin(updatedUser, updatedPassword);
+    },
+    [],
+  );
+
+  const handleLogout = useCallback(() => {
+    const tokenToRevoke = authTokenRef.current;
+    const prevUsername = currentUser?.username;
+    activeRequestIdRef.current += 1;
+    hasRecordedSessionUseRef.current = false;
+    authTokenRef.current = null;
+    setAuthToken(null);
+    setCurrentUser(null);
+    setIsOfflineSession(false);
+    setIsScanning(false);
+    setBarcode('');
+    setLookupResult(null);
+    setActivePanel('scanner');
+    setPendingAdminCount(0);
+    setSyncDoneBanner(null);
+    setAuthNotice('You have been signed out.');
+
+    void markRememberedSignedOut(prevUsername);
+
+    if (navigator.onLine) {
+      const headers: Record<string, string> = {'X-Requested-With': 'XMLHttpRequest'};
+      if (tokenToRevoke) {
+        headers.Authorization = `Bearer ${tokenToRevoke}`;
+      }
+      void fetch(apiUrl('/api/auth/logout'), {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      }).catch(() => {});
+    }
+  }, [currentUser?.username]);
+
+  // Load pending admin approvals badge once when signed in as online admin
+  useEffect(() => {
+    if (!isApprovedSession || currentUser?.role !== 'admin' || !isOnline || !authToken) {
+      return;
+    }
+    let active = true;
+    async function loadPendingBadge() {
+      try {
+        const res = await fetch(apiUrl('/api/admin/users'), {
+          headers: {Authorization: `Bearer ${authToken}`},
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {users?: AuthUser[]};
+        if (active && Array.isArray(data.users)) {
+          setPendingAdminCount(data.users.filter((u) => u.status === 'pending').length);
+        }
+      } catch {
+        // Ignore transient network error
+      }
+    }
+    void loadPendingBadge();
+    return () => {
+      active = false;
+    };
+  }, [isApprovedSession, currentUser?.role, isOnline, authToken]);
+
+
+  // Seed embedded catalog, record session usage, sync usage totals, and run daily sync once when approved
   useEffect(() => {
     if (!isApprovedSession) {
       return;
@@ -575,11 +601,22 @@ export default function App() {
     async function initDatabase() {
       try {
         await ensureCatalogSeeded();
+        if (!hasRecordedSessionUseRef.current) {
+          hasRecordedSessionUseRef.current = true;
+          await recordLocalAppUse('session', !navigator.onLine && !authTokenRef.current);
+        }
+        if (navigator.onLine && authTokenRef.current) {
+          await syncAppUsageWithServer(true);
+        }
         const initialStats = await getDatabaseStats();
         if (active) {
           setDbStats(initialStats);
         }
-        if (navigator.onLine && initialStats.lastDailySyncDate !== getTodayDateString()) {
+        if (
+          navigator.onLine &&
+          authTokenRef.current &&
+          initialStats.lastDailySyncDate !== getTodayDateString()
+        ) {
           await triggerDailySyncIfDue(false);
         }
       } catch {
@@ -592,14 +629,28 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [isApprovedSession, triggerDailySyncIfDue]);
+  }, [isApprovedSession, authToken, triggerDailySyncIfDue]);
 
-  // Resume/run daily sync when returning online or resuming app on a new day after 00:00
+  // Refresh app usage stats whenever opening the Database view
   useEffect(() => {
-    if (isApprovedSession && isOnline) {
-      void triggerDailySyncIfDue(false);
+    if (!isApprovedSession || activePanel !== 'database') {
+      return;
     }
-  }, [isApprovedSession, isOnline, triggerDailySyncIfDue]);
+    let active = true;
+    async function refreshDbAndUsage() {
+      if (isOnline && authTokenRef.current) {
+        await syncAppUsageWithServer(true);
+      }
+      const stats = await getDatabaseStats().catch(() => null);
+      if (active && stats) {
+        setDbStats(stats);
+      }
+    }
+    void refreshDbAndUsage();
+    return () => {
+      active = false;
+    };
+  }, [isApprovedSession, activePanel, isOnline]);
 
   useEffect(() => {
     if (!isApprovedSession) {
