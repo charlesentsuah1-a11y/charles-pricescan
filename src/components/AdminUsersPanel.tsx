@@ -23,6 +23,16 @@ interface AdminUsersPanelProps {
   onPendingCountChange?: (count: number) => void;
 }
 
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  const raw = await res.text().catch(() => '');
+  if (!raw.trim()) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
 type FilterTab = 'all' | 'pending' | 'approved' | 'suspended' | 'resets';
 
 export function AdminUsersPanel({
@@ -68,7 +78,11 @@ export function AdminUsersPanel({
       const res = await fetch(apiUrl('/api/admin/users'), {
         headers: {Authorization: `Bearer ${authToken}`},
       });
-      const data = (await res.json()) as {users?: AuthUser[]; message?: string};
+      const data = await parseJsonSafe<{users?: AuthUser[]; message?: string}>(res);
+      if (!data) {
+        setFeedback({type: 'err', text: `Server returned HTTP ${res.status} loading users.`});
+        return;
+      }
       if (!res.ok || !Array.isArray(data.users)) {
         setFeedback({type: 'err', text: data.message || 'Could not load user accounts.'});
         return;
@@ -133,7 +147,11 @@ export function AdminUsersPanel({
         },
         body: JSON.stringify({status: nextStatus}),
       });
-      const data = (await res.json()) as {user?: AuthUser; message?: string};
+      const data = await parseJsonSafe<{user?: AuthUser; message?: string}>(res);
+      if (!data) {
+        setFeedback({type: 'err', text: `Server returned HTTP ${res.status} updating status.`});
+        return;
+      }
       if (!res.ok || !data.user) {
         setFeedback({type: 'err', text: data.message || 'Could not update user status.'});
         return;
@@ -183,7 +201,11 @@ export function AdminUsersPanel({
           status: editStatus,
         }),
       });
-      const data = (await res.json()) as {user?: AuthUser; message?: string};
+      const data = await parseJsonSafe<{user?: AuthUser; message?: string}>(res);
+      if (!data) {
+        setFeedback({type: 'err', text: `Server returned HTTP ${res.status} saving changes.`});
+        return;
+      }
       if (!res.ok || !data.user) {
         setFeedback({type: 'err', text: data.message || 'Could not save user changes.'});
         return;
@@ -216,7 +238,11 @@ export function AdminUsersPanel({
         },
         body: JSON.stringify({newPassword: resetPasswordValue}),
       });
-      const data = (await res.json()) as {user?: AuthUser; message?: string};
+      const data = await parseJsonSafe<{user?: AuthUser; message?: string}>(res);
+      if (!data) {
+        setFeedback({type: 'err', text: `Server returned HTTP ${res.status} resetting password.`});
+        return;
+      }
       if (!res.ok || !data.user) {
         setFeedback({type: 'err', text: data.message || 'Could not reset password.'});
         return;
@@ -241,11 +267,18 @@ export function AdminUsersPanel({
         },
         body: JSON.stringify({generateRecoveryCode: true}),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonSafe<{
         recoveryCode?: string;
         user?: AuthUser;
         message?: string;
-      };
+      }>(res);
+      if (!data) {
+        setFeedback({
+          type: 'err',
+          text: `Server returned HTTP ${res.status} generating recovery code.`,
+        });
+        return;
+      }
       if (!res.ok || !data.recoveryCode) {
         setFeedback({type: 'err', text: data.message || 'Could not generate recovery code.'});
         return;
@@ -267,7 +300,11 @@ export function AdminUsersPanel({
         method: 'DELETE',
         headers: {Authorization: `Bearer ${authToken}`},
       });
-      const data = (await res.json()) as {ok?: boolean; message?: string};
+      const data = await parseJsonSafe<{ok?: boolean; message?: string}>(res);
+      if (!data) {
+        setFeedback({type: 'err', text: `Server returned HTTP ${res.status} deleting user.`});
+        return;
+      }
       if (!res.ok) {
         setFeedback({type: 'err', text: data.message || 'Could not delete user.'});
         return;

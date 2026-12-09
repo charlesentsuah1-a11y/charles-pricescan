@@ -25,7 +25,7 @@ interface ProfileViewProps {
   envAdminOverride: boolean;
   defaultAdminUsername?: string;
   dbStats: DatabaseStats | null;
-  onUserUpdated: (user: AuthUser, nextToken?: string) => void;
+  onUserUpdated: (user: AuthUser, nextToken?: string, updatedPassword?: string) => void;
   onLogout: () => void;
 }
 
@@ -74,7 +74,14 @@ export function ProfileView({
         },
         body: JSON.stringify({fullName: fullName.trim(), email: email.trim()}),
       });
-      const data = (await res.json()) as {user?: AuthUser; message?: string};
+      const raw = await res.text().catch(() => '');
+      let data: {user?: AuthUser; message?: string} = {};
+      try {
+        if (raw.trim()) data = JSON.parse(raw) as {user?: AuthUser; message?: string};
+      } catch {
+        setProfileErr(`Server returned HTTP ${res.status} updating profile.`);
+        return;
+      }
       if (!res.ok || !data.user) {
         setProfileErr(data.message || 'Could not update profile.');
         return;
@@ -118,16 +125,23 @@ export function ProfileView({
         },
         body: JSON.stringify({currentPassword, newPassword}),
       });
-      const data = (await res.json()) as Partial<AuthSessionResponse & AuthMessageResponse>;
+      const raw = await res.text().catch(() => '');
+      let data: Partial<AuthSessionResponse & AuthMessageResponse> = {};
+      try {
+        if (raw.trim()) data = JSON.parse(raw) as Partial<AuthSessionResponse & AuthMessageResponse>;
+      } catch {
+        setPasswordErr(`Server returned HTTP ${res.status} updating password.`);
+        return;
+      }
       if (!res.ok || !data.token || !data.user) {
         setPasswordErr(data.message || 'Could not change password.');
         return;
       }
-      onUserUpdated(data.user, data.token);
+      onUserUpdated(data.user, data.token, newPassword);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      setPasswordMsg('Password updated cleanly across your account.');
+      setPasswordMsg('Password updated cleanly for both online & offline sign-in.');
     } catch {
       setPasswordErr('Unable to reach server while offline.');
     } finally {

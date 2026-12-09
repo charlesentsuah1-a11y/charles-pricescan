@@ -32,7 +32,7 @@ const AUTH_STORE_OPTIONS = {
 
 const ENV_SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
 const SESSION_COOKIE_NAME = 'cake_stock_session';
-const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const TOKEN_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const RECOVERY_TTL_MS = 30 * 60 * 1000;
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,32}$/;
@@ -795,9 +795,10 @@ export function createAuthRouter(): express.Router {
     } satisfies AuthSessionResponse);
   });
 
-  router.post('/auth/signup', async (req, res) => {
-    if (!checkRateLimit(req, res, 'signup', 20)) return;
-    ensureAuthStoreLoaded();
+  router.post('/auth/signup', async (req, res, next) => {
+    try {
+      if (!checkRateLimit(req, res, 'signup', 20)) return;
+      await ensureAuthStoreLoadedAsync(true);
 
     const body = req.body as {
       fullName?: unknown;
@@ -912,18 +913,22 @@ export function createAuthRouter(): express.Router {
     usersList.push(newUser);
     await persistAuthStoreAsync();
 
-    res.status(201).json({
-      ok: true,
-      status: 'pending',
-      message: `Account registered for ${storeBranch}. An administrator must approve your account before you can access the app.`,
-    } satisfies AuthMessageResponse);
+      res.status(201).json({
+        ok: true,
+        status: 'pending',
+        message: `Account registered for ${storeBranch}. An administrator must approve your account before you can access the app.`,
+      } satisfies AuthMessageResponse);
+    } catch (err) {
+      next(err);
+    }
   });
 
-  router.post('/auth/signup-status', (req, res) => {
-    if (!checkRateLimit(req, res, 'signup-status', 30)) return;
-    ensureAuthStoreLoaded();
+  router.post('/auth/signup-status', async (req, res, next) => {
+    try {
+      if (!checkRateLimit(req, res, 'signup-status', 30)) return;
+      await ensureAuthStoreLoadedAsync(true);
 
-    const body = req.body as {identifier?: unknown};
+      const body = req.body as {identifier?: unknown};
     const identifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
     if (!identifier) {
       res.status(400).json({
@@ -966,17 +971,21 @@ export function createAuthRouter(): express.Router {
       return;
     }
 
-    res.json({
-      found: true,
-      status: 'pending',
-      hasSignedInBefore: false,
-      message: 'Your signup is still awaiting administrator approval.',
-    });
+      res.json({
+        found: true,
+        status: 'pending',
+        hasSignedInBefore: false,
+        message: 'Your signup is still awaiting administrator approval.',
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  router.post('/auth/login', async (req, res) => {
-    if (!checkRateLimit(req, res, 'login', 25)) return;
-    ensureAuthStoreLoaded();
+  router.post('/auth/login', async (req, res, next) => {
+    try {
+      if (!checkRateLimit(req, res, 'login', 25)) return;
+      await ensureAuthStoreLoadedAsync(true);
 
     const body = req.body as {identifier?: unknown; username?: unknown; password?: unknown};
     const rawIdentifier =
@@ -1069,11 +1078,14 @@ export function createAuthRouter(): express.Router {
 
     const {token, expiresAt} = signToken(user);
     setSessionCookie(req, res, token);
-    res.json({
-      token,
-      expiresAt,
-      user: toPublicUser(user),
-    } satisfies AuthSessionResponse);
+      res.json({
+        token,
+        expiresAt,
+        user: toPublicUser(user),
+      } satisfies AuthSessionResponse);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Restore remembered online session via HttpOnly cookie
@@ -1295,9 +1307,10 @@ export function createAuthRouter(): express.Router {
     } satisfies AuthMessageResponse);
   });
 
-  router.post('/auth/reset-password', async (req, res) => {
-    if (!checkRateLimit(req, res, 'reset', 20)) return;
-    ensureAuthStoreLoaded();
+  router.post('/auth/reset-password', async (req, res, next) => {
+    try {
+      if (!checkRateLimit(req, res, 'reset', 20)) return;
+      await ensureAuthStoreLoadedAsync(true);
 
     const body = req.body as {
       identifier?: unknown;
@@ -1355,13 +1368,16 @@ export function createAuthRouter(): express.Router {
     user.updatedAt = new Date().toISOString();
     await persistAuthStoreAsync();
 
-    res.json({
-      ok: true,
-      message:
-        user.status === 'approved'
-          ? 'Password reset complete. You can now sign in with your new password.'
-          : 'Password updated. Your account still requires administrator approval to sign in.',
-    } satisfies AuthMessageResponse);
+      res.json({
+        ok: true,
+        message:
+          user.status === 'approved'
+            ? 'Password reset complete. You can now sign in with your new password.'
+            : 'Password updated. Your account still requires administrator approval to sign in.',
+      } satisfies AuthMessageResponse);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // --- Admin User Management Routes ---

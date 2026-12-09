@@ -389,7 +389,32 @@ export default function App() {
             void saveRememberedLogin(data.user);
           }
         } else if (res.status === 401) {
-          handleUnauthorized();
+          const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
+          const msg = (errData.message || '').toLowerCase();
+          if (msg.includes('no longer valid')) {
+            handleUnauthorized();
+          } else {
+            // Cookie missing or expired: verify account is still approved before keeping offline access
+            try {
+              const statusRes = await fetch(apiUrl('/api/auth/signup-status'), {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({identifier: rememberedUsername}),
+              });
+              if (statusRes.ok) {
+                const statusData = (await statusRes.json()) as {found?: boolean; status?: string};
+                if (!statusData.found || statusData.status !== 'approved') {
+                  if (statusData.status === 'suspended' || statusData.status === 'pending') {
+                    await updateRememberedUserStatus(rememberedUsername, statusData.status);
+                    await updateLocalSignupStatus(rememberedUsername, statusData.status);
+                  }
+                  handleUnauthorized();
+                }
+              }
+            } catch {
+              // Keep offline session if status check fails transiently
+            }
+          }
         } else if (res.status === 403) {
           const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
           if (errData.status === 'suspended' || errData.status === 'pending') {
@@ -432,14 +457,17 @@ export default function App() {
     [],
   );
 
-  const handleUserUpdated = useCallback((updatedUser: AuthUser, nextToken?: string) => {
-    setCurrentUser(updatedUser);
-    if (nextToken) {
-      authTokenRef.current = nextToken;
-      setAuthToken(nextToken);
-    }
-    void saveRememberedLogin(updatedUser);
-  }, []);
+  const handleUserUpdated = useCallback(
+    (updatedUser: AuthUser, nextToken?: string, updatedPassword?: string) => {
+      setCurrentUser(updatedUser);
+      if (nextToken) {
+        authTokenRef.current = nextToken;
+        setAuthToken(nextToken);
+      }
+      void saveRememberedLogin(updatedUser, updatedPassword);
+    },
+    [],
+  );
 
   const handleLogout = useCallback(() => {
     const tokenToRevoke = authTokenRef.current;

@@ -235,7 +235,7 @@ export async function writeRemoteJson(options: RemoteStoreOptions, jsonText: str
             'User-Agent': 'CAKES-Stock-Query/1.0',
           },
           body: JSON.stringify({
-            message: `Sync ${gh.filePath} via CAKE's Stock Query`,
+            message: `Sync ${gh.filePath} via CAKE's Stock Query [skip ci]`,
             content: Buffer.from(jsonText, 'utf8').toString('base64'),
             branch: gh.branch,
             ...(sha ? {sha} : {}),
@@ -250,10 +250,14 @@ export async function writeRemoteJson(options: RemoteStoreOptions, jsonText: str
           }
           break;
         }
-        if (putRes.status !== 409) {
-          break;
+        if (putRes.status === 409 || putRes.status === 422) {
+          githubShaCache.delete(cacheKey);
+          continue;
         }
-      } catch {
+        console.error(`GitHub sync for ${gh.filePath} returned HTTP ${putRes.status}`);
+        break;
+      } catch (err) {
+        console.error('GitHub sync request error:', err instanceof Error ? err.message : err);
         break;
       }
     }

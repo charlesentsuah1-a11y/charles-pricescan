@@ -106,6 +106,24 @@ async function parseJsonResponse<T>(
   }
 }
 
+async function fetchAuthWithTimeout(
+  path: string,
+  init: RequestInit,
+  timeoutMs = 8000,
+): Promise<Response> {
+  const target = apiUrl(path);
+  if (typeof AbortController === 'undefined') {
+    return fetch(target, init);
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(target, {...init, signal: controller.signal});
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function AuthGate({
   authStatus,
   isOnline,
@@ -246,17 +264,21 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch(apiUrl('/api/auth/bootstrap-admin'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          username: adminUsername.trim(),
-          email: adminEmail.trim(),
-          fullName: 'Administrator',
-          password: adminPassword,
-        }),
-      });
+      const res = await fetchAuthWithTimeout(
+        '/api/auth/bootstrap-admin',
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            username: adminUsername.trim(),
+            email: adminEmail.trim(),
+            fullName: 'Administrator',
+            password: adminPassword,
+          }),
+        },
+        8000,
+      );
       const {data, nonJson} = await parseJsonResponse<
         Partial<AuthSessionResponse & AuthMessageResponse>
       >(res);
@@ -290,16 +312,37 @@ export function AuthGate({
     }
 
     setIsSubmitting(true);
+    if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      try {
+        const offlineCheck = await verifyRememberedOfflineLogin(
+          loginIdentifier.trim(),
+          loginPassword,
+        );
+        if (offlineCheck.ok) {
+          onAuthenticated(null, offlineCheck.user, undefined, true);
+          return;
+        }
+        setErrorMsg(offlineCheck.reason);
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
     try {
-      const res = await fetch(apiUrl('/api/auth/login'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          identifier: loginIdentifier.trim(),
-          password: loginPassword,
-        }),
-      });
+      const res = await fetchAuthWithTimeout(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            identifier: loginIdentifier.trim(),
+            password: loginPassword,
+          }),
+        },
+        5500,
+      );
       const {data, nonJson} = await parseJsonResponse<
         Partial<AuthSessionResponse & AuthMessageResponse>
       >(res);
@@ -323,7 +366,7 @@ export function AuthGate({
       }
       onAuthenticated(data.token, data.user, loginPassword, false);
     } catch {
-      // Server truly unreachable / offline — verify against remembered approved credentials in IndexedDB
+      // Server unreachable / timed out — verify against remembered approved credentials in IndexedDB
       const offlineCheck = await verifyRememberedOfflineLogin(
         loginIdentifier.trim(),
         loginPassword,
@@ -365,17 +408,21 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch(apiUrl('/api/auth/signup'), {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          fullName: signupFullName.trim(),
-          username: signupUsername.trim(),
-          email: signupEmail.trim(),
-          storeBranch: resolvedSignupBranch,
-          password: signupPassword,
-        }),
-      });
+      const res = await fetchAuthWithTimeout(
+        '/api/auth/signup',
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            fullName: signupFullName.trim(),
+            username: signupUsername.trim(),
+            email: signupEmail.trim(),
+            storeBranch: resolvedSignupBranch,
+            password: signupPassword,
+          }),
+        },
+        8000,
+      );
       const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
       if (nonJson || !data) {
         setErrorMsg(
@@ -454,11 +501,15 @@ export function AuthGate({
     setInfoMsg(null);
     setCheckingSignupStatus(true);
     try {
-      const res = await fetch(apiUrl('/api/auth/signup-status'), {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({identifier: clean}),
-      });
+      const res = await fetchAuthWithTimeout(
+        '/api/auth/signup-status',
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({identifier: clean}),
+        },
+        6000,
+      );
       const {data, nonJson} = await parseJsonResponse<AuthHistoryCheckResponse>(res);
       if (nonJson || !data) {
         setErrorMsg(`Server status check returned HTTP ${res.status}.`);
@@ -502,15 +553,19 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch(apiUrl('/api/auth/forgot-password'), {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          identifier: recoveryIdentifier.trim(),
-          mode: recoveryMethod,
-          note: recoveryNote.trim(),
-        }),
-      });
+      const res = await fetchAuthWithTimeout(
+        '/api/auth/forgot-password',
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            identifier: recoveryIdentifier.trim(),
+            mode: recoveryMethod,
+            note: recoveryNote.trim(),
+          }),
+        },
+        8000,
+      );
       const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
       if (nonJson || !data) {
         setErrorMsg(`Server recovery endpoint returned HTTP ${res.status}.`);
@@ -545,15 +600,19 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch(apiUrl('/api/auth/reset-password'), {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          identifier: recoveryIdentifier.trim(),
-          recoveryCode: recoveryCode.trim().toUpperCase(),
-          newPassword: resetNewPassword,
-        }),
-      });
+      const res = await fetchAuthWithTimeout(
+        '/api/auth/reset-password',
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            identifier: recoveryIdentifier.trim(),
+            recoveryCode: recoveryCode.trim().toUpperCase(),
+            newPassword: resetNewPassword,
+          }),
+        },
+        8000,
+      );
       const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
       if (nonJson || !data) {
         setErrorMsg(`Server password reset endpoint returned HTTP ${res.status}.`);

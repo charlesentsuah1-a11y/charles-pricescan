@@ -525,6 +525,7 @@ export async function ensureCatalogSeeded(): Promise<void> {
     return seedPromise;
   }
 
+  let seededOrReady = false;
   seedPromise = (async () => {
     const db = await openDatabase();
     const countTx = db.transaction(STORE_ITEMS, 'readonly');
@@ -532,6 +533,7 @@ export async function ensureCatalogSeeded(): Promise<void> {
     const storedSeedVersion = await getMeta<string>(db, META_SEED_VERSION);
 
     if (existingCount > 0 && storedSeedVersion) {
+      seededOrReady = true;
       return;
     }
 
@@ -545,13 +547,15 @@ export async function ensureCatalogSeeded(): Promise<void> {
     }
     const payload = (await response.json()) as CatalogSeedPayload;
     await seedCatalogFromPayload(db, payload, existingCount > 0);
+    seededOrReady = true;
   })();
 
   try {
     await seedPromise;
-  } catch (err) {
-    seedPromise = null;
-    throw err;
+  } finally {
+    if (!seededOrReady) {
+      seedPromise = null;
+    }
   }
 }
 
@@ -1528,35 +1532,44 @@ export async function verifyRememberedOfflineLogin(
 export async function markRememberedSignedOut(username?: string): Promise<void> {
   try {
     const db = await openDatabase();
-    const tx = db.transaction([STORE_AUTH_RECORDS, STORE_META], 'readwrite');
-    const authStore = tx.objectStore(STORE_AUTH_RECORDS);
-    const metaStore = tx.objectStore(STORE_META);
-    metaStore.delete(META_ACTIVE_AUTH_USER);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_META], 'readwrite');
+      const authStore = tx.objectStore(STORE_AUTH_RECORDS);
+      const metaStore = tx.objectStore(STORE_META);
+      metaStore.delete(META_ACTIVE_AUTH_USER);
 
-    const norm = (username || '').trim().toLowerCase();
-    if (norm) {
-      const existing = (await idbRequest(authStore.get(norm))) as
-        | StoredRememberedAuthRecord
-        | undefined;
-      if (existing) {
-        authStore.put({
-          ...existing,
-          activeSession: false,
-          signedOutExplicitly: true,
-        } satisfies StoredRememberedAuthRecord);
+      const norm = (username || '').trim().toLowerCase();
+      if (norm) {
+        const req = authStore.get(norm);
+        req.onsuccess = () => {
+          const existing = req.result as StoredRememberedAuthRecord | undefined;
+          if (existing) {
+            authStore.put({
+              ...existing,
+              activeSession: false,
+              signedOutExplicitly: true,
+            } satisfies StoredRememberedAuthRecord);
+          }
+        };
+      } else {
+        const req = authStore.getAll();
+        req.onsuccess = () => {
+          const all = (req.result as StoredRememberedAuthRecord[]) || [];
+          for (const rec of all) {
+            if (rec.activeSession) {
+              authStore.put({
+                ...rec,
+                activeSession: false,
+                signedOutExplicitly: true,
+              } satisfies StoredRememberedAuthRecord);
+            }
+          }
+        };
       }
-    } else {
-      const all = (await idbRequest(authStore.getAll())) as StoredRememberedAuthRecord[];
-      for (const rec of all) {
-        if (rec.activeSession) {
-          authStore.put({
-            ...rec,
-            activeSession: false,
-            signedOutExplicitly: true,
-          } satisfies StoredRememberedAuthRecord);
-        }
-      }
-    }
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
   } catch {
     // Ignore storage errors
   }
@@ -1570,25 +1583,32 @@ export async function updateRememberedUserStatus(
     const norm = identifier.trim().toLowerCase();
     if (!norm) return;
     const db = await openDatabase();
-    const tx = db.transaction([STORE_AUTH_RECORDS, STORE_META], 'readwrite');
-    const authStore = tx.objectStore(STORE_AUTH_RECORDS);
-    const all = (await idbRequest(authStore.getAll())) as StoredRememberedAuthRecord[];
-    for (const rec of all) {
-      if (rec.username === norm || (rec.email && rec.email === norm)) {
-        authStore.put({
-          ...rec,
-          activeSession: status === 'approved' ? rec.activeSession : false,
-          user: {
-            ...rec.user,
-            status,
-            updatedAt: new Date().toISOString(),
-          },
-        } satisfies StoredRememberedAuthRecord);
-        if (status !== 'approved') {
-          tx.objectStore(STORE_META).delete(META_ACTIVE_AUTH_USER);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_META], 'readwrite');
+      const authStore = tx.objectStore(STORE_AUTH_RECORDS);
+      const req = authStore.getAll();
+      req.onsuccess = () => {
+        const all = (req.result as StoredRememberedAuthRecord[]) || [];
+        for (const rec of all) {
+          if (rec.username === norm || (rec.email && rec.email === norm)) {
+            authStore.put({
+              ...rec,
+              activeSession: status === 'approved' ? rec.activeSession : false,
+              user: {
+                ...rec.user,
+                status,
+                updatedAt: new Date().toISOString(),
+              },
+            } satisfies StoredRememberedAuthRecord);
+            if (status !== 'approved') {
+              tx.objectStore(STORE_META).delete(META_ACTIVE_AUTH_USER);
+            }
+          }
         }
-      }
-    }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
   } catch {
     // Ignore storage errors
   }
@@ -1663,18 +1683,25 @@ export async function updateLocalSignupStatus(
   if (!norm) return;
   try {
     const db = await openDatabase();
-    const tx = db.transaction(STORE_SIGNUP_HISTORY, 'readwrite');
-    const store = tx.objectStore(STORE_SIGNUP_HISTORY);
-    const all = (await idbRequest(store.getAll())) as LocalSignupRecord[];
-    for (const rec of all) {
-      if (rec.username === norm || (rec.email && rec.email === norm)) {
-        store.put({
-          ...rec,
-          status,
-          updatedAt: new Date().toISOString(),
-        } satisfies LocalSignupRecord);
-      }
-    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_SIGNUP_HISTORY, 'readwrite');
+      const store = tx.objectStore(STORE_SIGNUP_HISTORY);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const all = (req.result as LocalSignupRecord[]) || [];
+        for (const rec of all) {
+          if (rec.username === norm || (rec.email && rec.email === norm)) {
+            store.put({
+              ...rec,
+              status,
+              updatedAt: new Date().toISOString(),
+            } satisfies LocalSignupRecord);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
   } catch {
     // Ignore storage errors
   }
