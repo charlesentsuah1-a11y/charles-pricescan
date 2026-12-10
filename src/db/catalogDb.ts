@@ -12,6 +12,7 @@ import type {
   RememberedAuthSummary,
   SyncBatchResponse,
   SyncStatusResponse,
+  UserRole,
   UserStatus,
 } from '../types/melcom.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
@@ -39,6 +40,60 @@ const META_PENDING_USAGE_LOOKUPS = 'pendingUsageLookups';
 const META_SERVER_TOTAL_USES = 'serverTotalUses';
 const META_SERVER_TOTAL_LOOKUPS = 'serverTotalLookups';
 const META_SERVER_TOTAL_SIGNINS = 'serverTotalSignIns';
+const META_ADMIN_USERS_CACHE = 'adminUsersCache';
+const META_ADMIN_PENDING_OPS = 'adminPendingOps';
+
+export interface AdminUsersCachePayload {
+  users: AuthUser[];
+  branches: string[];
+  appUsage: AppUsageStats | null;
+  isEphemeralServerless: boolean;
+  cachedAt: string;
+}
+
+export type AdminPendingOp =
+  | {
+      id: string;
+      type: 'create';
+      tempId: string;
+      payload: {
+        fullName: string;
+        storeBranch: string;
+        username: string;
+        email: string;
+        password: string;
+        role: UserRole;
+        status: UserStatus;
+      };
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: 'update';
+      userId: string;
+      payload: {
+        fullName?: string;
+        username?: string;
+        email?: string;
+        storeBranch?: string;
+        role?: UserRole;
+        status?: UserStatus;
+      };
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: 'reset_password';
+      userId: string;
+      payload: {newPassword: string};
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: 'delete';
+      userId: string;
+      createdAt: string;
+    };
 
 const SYNC_BATCH_SIZE = 100;
 
@@ -1799,3 +1854,278 @@ export async function updateLocalSignupStatus(
     // Ignore storage errors
   }
 }
+
+// --- Offline Admin User Control Cache & Sync Queue ---
+
+export async function getCachedAdminUsersSnapshot(
+  currentAdminUser?: AuthUser | null,
+): Promise<AdminUsersCachePayload> {
+  try {
+    const db = await openDatabase();
+    const cached = await getMeta<AdminUsersCachePayload>(db, META_ADMIN_USERS_CACHE);
+    if (cached && Array.isArray(cached.users) && cached.users.length > 0) {
+      return cached;
+    }
+
+    // Build initial offline snapshot from remembered local accounts & local signup records
+    const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY, STORE_META], 'readonly');
+    const authRecords = (await idbRequest(
+      tx.objectStore(STORE_AUTH_RECORDS).getAll(),
+    )) as StoredRememberedAuthRecord[];
+    const signupRecords = (await idbRequest(
+      tx.objectStore(STORE_SIGNUP_HISTORY).getAll(),
+    )) as LocalSignupRecord[];
+    const metaList = (await idbRequest(tx.objectStore(STORE_META).getAll())) as MetaRecord[];
+    const metaMap = new Map(metaList.map((m) => [m.key, m.value]));
+
+    const userMap = new Map<string, AuthUser>();
+    if (currentAdminUser) {
+      userMap.set(currentAdminUser.username.toLowerCase(), currentAdminUser);
+    }
+    for (const rec of authRecords) {
+      if (rec.user?.username && !userMap.has(rec.user.username.toLowerCase())) {
+        userMap.set(rec.user.username.toLowerCase(), rec.user);
+      }
+    }
+    for (const s of signupRecords) {
+      const key = s.username.toLowerCase();
+      if (!userMap.has(key)) {
+        userMap.set(key, {
+          id: `local-${key}`,
+          username: s.username,
+          email: s.email,
+          fullName: s.fullName,
+          storeBranch: s.storeBranch,
+          role: 'user',
+          status: s.status,
+          createdAt: s.submittedAt,
+          updatedAt: s.updatedAt,
+          signInCount: 0,
+        });
+      }
+    }
+
+    const users = Array.from(userMap.values());
+    const branches = Array.from(
+      new Set(users.map((u) => (u.storeBranch || '').trim()).filter(Boolean)),
+    ).sort((a, b) => a.localeCompare(b));
+
+    const serverUses = Number(metaMap.get(META_SERVER_TOTAL_USES) ?? 0);
+    const localUses = Number(metaMap.get(META_LOCAL_APP_USES) ?? 0);
+    const pendingUses = Number(metaMap.get(META_PENDING_USAGE_USES) ?? 0);
+    const totalUses = Math.max(localUses, serverUses + pendingUses);
+    const appUsage: AppUsageStats | null =
+      totalUses > 0
+        ? {
+            totalUses,
+            totalLookups:
+              Number(metaMap.get(META_SERVER_TOTAL_LOOKUPS) ?? 0) +
+              Number(metaMap.get(META_PENDING_USAGE_LOOKUPS) ?? 0),
+            totalSignIns: Number(metaMap.get(META_SERVER_TOTAL_SIGNINS) ?? 0),
+            updatedAt: new Date().toISOString(),
+          }
+        : null;
+
+    return {
+      users,
+      branches,
+      appUsage,
+      isEphemeralServerless: false,
+      cachedAt: new Date().toISOString(),
+    };
+  } catch {
+    return {
+      users: currentAdminUser ? [currentAdminUser] : [],
+      branches: [],
+      appUsage: null,
+      isEphemeralServerless: false,
+      cachedAt: new Date().toISOString(),
+    };
+  }
+}
+
+export async function saveCachedAdminUsersSnapshot(
+  payload: AdminUsersCachePayload,
+): Promise<void> {
+  try {
+    const db = await openDatabase();
+    await setMetaEntries(db, [[META_ADMIN_USERS_CACHE, payload]]);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function getPendingAdminOps(): Promise<AdminPendingOp[]> {
+  try {
+    const db = await openDatabase();
+    const list = await getMeta<AdminPendingOp[]>(db, META_ADMIN_PENDING_OPS);
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function enqueuePendingAdminOp(op: AdminPendingOp): Promise<AdminPendingOp[]> {
+  try {
+    const db = await openDatabase();
+    const existing = await getPendingAdminOps();
+    let next = [...existing];
+
+    if (op.type === 'update') {
+      const createIdx = next.findIndex((item) => item.type === 'create' && item.tempId === op.userId);
+      if (createIdx >= 0 && next[createIdx].type === 'create') {
+        next[createIdx] = {
+          ...next[createIdx],
+          payload: {
+            ...next[createIdx].payload,
+            ...op.payload,
+          },
+        };
+      } else {
+        next.push(op);
+      }
+    } else if (op.type === 'reset_password') {
+      const createIdx = next.findIndex((item) => item.type === 'create' && item.tempId === op.userId);
+      if (createIdx >= 0 && next[createIdx].type === 'create') {
+        next[createIdx] = {
+          ...next[createIdx],
+          payload: {
+            ...next[createIdx].payload,
+            password: op.payload.newPassword,
+          },
+        };
+      } else {
+        next.push(op);
+      }
+    } else if (op.type === 'delete') {
+      const hadUnsyncedCreate = next.some(
+        (item) => item.type === 'create' && item.tempId === op.userId,
+      );
+      if (hadUnsyncedCreate) {
+        next = next.filter(
+          (item) =>
+            !(
+              (item.type === 'create' && item.tempId === op.userId) ||
+              (item.type !== 'create' && item.userId === op.userId)
+            ),
+        );
+      } else {
+        next = next.filter((item) => !(item.type !== 'create' && item.userId === op.userId));
+        next.push(op);
+      }
+    } else {
+      next.push(op);
+    }
+
+    await setMetaEntries(db, [[META_ADMIN_PENDING_OPS, next]]);
+    return next;
+  } catch {
+    return [];
+  }
+}
+
+export async function syncPendingAdminOps(): Promise<{
+  syncedCount: number;
+  failedCount: number;
+  remainingCount: number;
+  lastError?: string;
+}> {
+  if ((typeof navigator !== 'undefined' && !navigator.onLine) || !authTokenGetter()) {
+    const current = await getPendingAdminOps();
+    return {syncedCount: 0, failedCount: 0, remainingCount: current.length};
+  }
+
+  const db = await openDatabase();
+  let queue = await getPendingAdminOps();
+  if (queue.length === 0) {
+    return {syncedCount: 0, failedCount: 0, remainingCount: 0};
+  }
+
+  let syncedCount = 0;
+  let failedCount = 0;
+  let lastError: string | undefined;
+  const remaining: AdminPendingOp[] = [];
+  const tempIdMap = new Map<string, string>();
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const rawOp = queue[i];
+    const resolvedUserId =
+      rawOp.type !== 'create' ? (tempIdMap.get(rawOp.userId) ?? rawOp.userId) : undefined;
+
+    try {
+      let res: Response;
+      if (rawOp.type === 'create') {
+        res = await authedFetch('/api/admin/users', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(rawOp.payload),
+        });
+        if (res.ok) {
+          const body = (await res.json().catch(() => ({}))) as {user?: AuthUser};
+          if (body.user?.id) {
+            tempIdMap.set(rawOp.tempId, body.user.id);
+          }
+          syncedCount += 1;
+          continue;
+        }
+      } else if (rawOp.type === 'update' && resolvedUserId) {
+        res = await authedFetch(`/api/admin/users/${encodeURIComponent(resolvedUserId)}`, {
+          method: 'PATCH',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(rawOp.payload),
+        });
+        if (res.ok) {
+          syncedCount += 1;
+          continue;
+        }
+      } else if (rawOp.type === 'reset_password' && resolvedUserId) {
+        res = await authedFetch(
+          `/api/admin/users/${encodeURIComponent(resolvedUserId)}/reset-password`,
+          {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(rawOp.payload),
+          },
+        );
+        if (res.ok) {
+          syncedCount += 1;
+          continue;
+        }
+      } else if (rawOp.type === 'delete' && resolvedUserId) {
+        res = await authedFetch(`/api/admin/users/${encodeURIComponent(resolvedUserId)}`, {
+          method: 'DELETE',
+        });
+        if (res.ok || res.status === 404) {
+          syncedCount += 1;
+          continue;
+        }
+      } else {
+        continue;
+      }
+
+      // Drop unrecoverable 4xx client validation/conflict ops so they don't block the queue forever
+      const errBody = (await res.json().catch(() => ({}))) as {message?: string};
+      lastError = errBody.message || `HTTP ${res.status}`;
+      if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 429) {
+        failedCount += 1;
+        continue;
+      }
+
+      remaining.push(rawOp, ...queue.slice(i + 1));
+      break;
+    } catch {
+      remaining.push(rawOp, ...queue.slice(i + 1));
+      lastError = 'Network interrupted while syncing offline admin changes.';
+      break;
+    }
+  }
+
+  await setMetaEntries(db, [[META_ADMIN_PENDING_OPS, remaining]]);
+  return {
+    syncedCount,
+    failedCount,
+    remainingCount: remaining.length,
+    lastError,
+  };
+}
+

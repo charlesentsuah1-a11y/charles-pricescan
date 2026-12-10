@@ -40,6 +40,7 @@ const ScanHistoryList = lazy(() =>
 );
 import {
   ensureCatalogSeeded,
+  getCachedAdminUsersSnapshot,
   getDatabaseStats,
   getRememberedActiveSession,
   getTodayDateString,
@@ -48,14 +49,17 @@ import {
   markRememberedSignedOut,
   recordLocalAppUse,
   runDailyDatabaseSync,
+  saveCachedAdminUsersSnapshot,
   saveRememberedLogin,
   setCatalogAuthCallbacks,
   syncAppUsageWithServer,
+  syncPendingAdminOps,
   updateLocalSignupStatus,
   updateRememberedUserStatus,
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
 import type {
+  AppUsageStats,
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
@@ -564,31 +568,51 @@ export default function App() {
     }
   }, [currentUser?.username]);
 
-  // Load pending admin approvals badge once when signed in as online admin
+  // Keep pending admin approvals badge & offline admin cache synced whenever admin is online or offline
   useEffect(() => {
-    if (!isApprovedSession || currentUser?.role !== 'admin' || !isOnline || !authToken) {
+    if (!isApprovedSession || currentUser?.role !== 'admin') {
       return;
     }
     let active = true;
-    async function loadPendingBadge() {
+    async function syncAndCacheAdminUsers() {
+      if (!isOnline || !authToken) {
+        const cached = await getCachedAdminUsersSnapshot(currentUser);
+        if (active) {
+          setPendingAdminCount(cached.users.filter((u) => u.status === 'pending').length);
+        }
+        return;
+      }
       try {
+        await syncPendingAdminOps();
         const res = await fetch(apiUrl('/api/admin/users'), {
           headers: {Authorization: `Bearer ${authToken}`},
         });
         if (!res.ok) return;
-        const data = (await res.json()) as {users?: AuthUser[]};
+        const data = (await res.json()) as {
+          users?: AuthUser[];
+          branches?: string[];
+          appUsage?: AppUsageStats;
+          isEphemeralServerless?: boolean;
+        };
         if (active && Array.isArray(data.users)) {
           setPendingAdminCount(data.users.filter((u) => u.status === 'pending').length);
+          await saveCachedAdminUsersSnapshot({
+            users: data.users,
+            branches: Array.isArray(data.branches) ? data.branches : [],
+            appUsage: data.appUsage ?? null,
+            isEphemeralServerless: Boolean(data.isEphemeralServerless),
+            cachedAt: new Date().toISOString(),
+          });
         }
       } catch {
-        // Ignore transient network error
+        // Ignore transient network error; cached snapshot remains available offline
       }
     }
-    void loadPendingBadge();
+    void syncAndCacheAdminUsers();
     return () => {
       active = false;
     };
-  }, [isApprovedSession, currentUser?.role, isOnline, authToken]);
+  }, [isApprovedSession, currentUser, isOnline, authToken]);
 
 
   // Seed embedded catalog, record session usage, sync usage totals, and run daily sync once when approved
@@ -1251,27 +1275,21 @@ export default function App() {
               />
             </div>
           ) : activePanel === 'admin' && currentUser.role === 'admin' ? (
-            authToken ? (
-              <div className="mx-auto h-full w-full max-w-3xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
-                <AdminUsersPanel
-                  authToken={authToken}
-                  currentUser={currentUser}
-                  isOnline={isOnline}
-                  onPendingCountChange={setPendingAdminCount}
-                />
-              </div>
-            ) : (
-              <div className="mx-auto w-full max-w-xl rounded-2xl border border-amber-200 bg-amber-50 p-5 text-amber-900 shadow-xs">
-                <h2 className="font-display text-base font-bold">
-                  Online Connection Required for Admin User Control
-                </h2>
-                <p className="mt-1.5 text-sm text-amber-800">
-                  You are currently using a remembered offline session. Approving signups and managing
-                  accounts requires an active server connection. Once back online, the app will
-                  reconnect automatically.
-                </p>
-              </div>
-            )
+            <div className="mx-auto h-full w-full max-w-3xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
+              <AdminUsersPanel
+                authToken={authToken}
+                currentUser={currentUser}
+                isOnline={isOnline}
+                onPendingCountChange={setPendingAdminCount}
+                onSessionUpgraded={(token, user) => {
+                  authTokenRef.current = token;
+                  setAuthToken(token);
+                  setCurrentUser(user);
+                  setIsOfflineSession(false);
+                  void saveRememberedLogin(user);
+                }}
+              />
+            </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col justify-between gap-1.5 sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
               {/* Scanner + Query Box + Desktop Action Buttons */}

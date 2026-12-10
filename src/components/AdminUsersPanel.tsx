@@ -15,16 +15,34 @@ import {
   Trash2,
   UserCheck,
   UserPlus,
+  WifiOff,
   X,
 } from 'lucide-react';
-import type {AppUsageStats, AuthUser, UserRole, UserStatus} from '../types/melcom.ts';
+import {
+  enqueuePendingAdminOp,
+  getCachedAdminUsersSnapshot,
+  getPendingAdminOps,
+  saveCachedAdminUsersSnapshot,
+  syncPendingAdminOps,
+  updateLocalSignupStatus,
+  updateRememberedUserStatus,
+} from '../db/catalogDb.ts';
+import type {
+  AppUsageStats,
+  AuthMessageResponse,
+  AuthSessionResponse,
+  AuthUser,
+  UserRole,
+  UserStatus,
+} from '../types/melcom.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
 
 interface AdminUsersPanelProps {
-  authToken: string;
+  authToken: string | null;
   currentUser: AuthUser;
   isOnline: boolean;
   onPendingCountChange?: (count: number) => void;
+  onSessionUpgraded?: (token: string, user: AuthUser) => void;
 }
 
 async function parseJsonSafe<T>(res: Response): Promise<T | null> {
@@ -56,17 +74,23 @@ export function AdminUsersPanel({
   currentUser,
   isOnline,
   onPendingCountChange,
+  onSessionUpgraded,
 }: AdminUsersPanelProps) {
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [knownBranches, setKnownBranches] = useState<string[]>([]);
   const [appUsage, setAppUsage] = useState<AppUsageStats | null>(null);
   const [isEphemeralServerless, setIsEphemeralServerless] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [filter, setFilter] = useState<FilterTab>('all');
   const [branchFilter, setBranchFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [feedback, setFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
+
+  // Optional live-sync reconnect when online without a token
+  const [reconnectPassword, setReconnectPassword] = useState('');
+  const [isReconnecting, setIsReconnecting] = useState(false);
 
   // Add Store User inline form
   const [showAddUser, setShowAddUser] = useState(false);
@@ -99,13 +123,66 @@ export function AdminUsersPanel({
   // Delete confirmation
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const hasLiveServerAuth = Boolean(isOnline && authToken);
+
+  const persistOfflineSnapshot = useCallback(
+    async (
+      nextUsers: AuthUser[],
+      nextBranches?: string[],
+      nextUsage?: AppUsageStats | null,
+      nextEphemeral?: boolean,
+    ) => {
+      const mergedBranches = Array.from(
+        new Set([
+          ...(nextBranches ?? knownBranches),
+          ...nextUsers.map((u) => (u.storeBranch || '').trim()).filter(Boolean),
+        ]),
+      ).sort((a, b) => a.localeCompare(b));
+      setKnownBranches(mergedBranches);
+      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
+      await saveCachedAdminUsersSnapshot({
+        users: nextUsers,
+        branches: mergedBranches,
+        appUsage: nextUsage !== undefined ? nextUsage : appUsage,
+        isEphemeralServerless:
+          nextEphemeral !== undefined ? nextEphemeral : isEphemeralServerless,
+        cachedAt: new Date().toISOString(),
+      });
+    },
+    [appUsage, isEphemeralServerless, knownBranches, onPendingCountChange],
+  );
+
   const loadUsers = useCallback(async () => {
-    if (!isOnline) {
-      setIsLoading(false);
-      return;
-    }
     setIsLoading(true);
     try {
+      const [cached, pendingOps] = await Promise.all([
+        getCachedAdminUsersSnapshot(currentUser),
+        getPendingAdminOps(),
+      ]);
+      setUsers(cached.users);
+      setKnownBranches(cached.branches);
+      setAppUsage(cached.appUsage);
+      setIsEphemeralServerless(cached.isEphemeralServerless);
+      setPendingSyncCount(pendingOps.length);
+      onPendingCountChange?.(cached.users.filter((u) => u.status === 'pending').length);
+
+      if (!isOnline || !authToken) {
+        return;
+      }
+
+      if (pendingOps.length > 0) {
+        const syncOutcome = await syncPendingAdminOps();
+        setPendingSyncCount(syncOutcome.remainingCount);
+        if (syncOutcome.syncedCount > 0) {
+          setFeedback({
+            type: 'ok',
+            text: `Synced ${syncOutcome.syncedCount} offline admin change${syncOutcome.syncedCount === 1 ? '' : 's'} with the server.`,
+          });
+        } else if (syncOutcome.lastError) {
+          setFeedback({type: 'err', text: syncOutcome.lastError});
+        }
+      }
+
       const res = await fetch(apiUrl('/api/admin/users'), {
         headers: {Authorization: `Bearer ${authToken}`},
       });
@@ -124,21 +201,64 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: data.message || 'Could not load user accounts.'});
         return;
       }
+      const nextBranches = Array.isArray(data.branches) ? data.branches : [];
+      const nextUsage = data.appUsage ?? null;
+      const nextEphemeral = Boolean(data.isEphemeralServerless);
       setUsers(data.users);
-      setKnownBranches(Array.isArray(data.branches) ? data.branches : []);
-      setAppUsage(data.appUsage ?? null);
-      setIsEphemeralServerless(Boolean(data.isEphemeralServerless));
+      setKnownBranches(nextBranches);
+      setAppUsage(nextUsage);
+      setIsEphemeralServerless(nextEphemeral);
       onPendingCountChange?.(data.users.filter((u) => u.status === 'pending').length);
+      await saveCachedAdminUsersSnapshot({
+        users: data.users,
+        branches: nextBranches,
+        appUsage: nextUsage,
+        isEphemeralServerless: nextEphemeral,
+        cachedAt: new Date().toISOString(),
+      });
     } catch {
-      setFeedback({type: 'err', text: 'Network error loading user accounts.'});
+      setFeedback({
+        type: 'err',
+        text: 'Server unreachable right now — showing cached offline store records.',
+      });
     } finally {
       setIsLoading(false);
     }
-  }, [authToken, isOnline, onPendingCountChange]);
+  }, [authToken, currentUser, isOnline, onPendingCountChange]);
 
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
+
+  const handleReconnectLiveSession = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!isOnline || !reconnectPassword) return;
+    setFeedback(null);
+    setIsReconnecting(true);
+    try {
+      const res = await fetch(apiUrl('/api/auth/login'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          identifier: currentUser.username,
+          password: reconnectPassword,
+        }),
+      });
+      const data = await parseJsonSafe<Partial<AuthSessionResponse & AuthMessageResponse>>(res);
+      if (!res.ok || !data?.token || !data?.user) {
+        setFeedback({type: 'err', text: data?.message || 'Could not reconnect live session.'});
+        return;
+      }
+      setReconnectPassword('');
+      onSessionUpgraded?.(data.token, data.user);
+      setFeedback({type: 'ok', text: 'Connected to live server sync.'});
+    } catch {
+      setFeedback({type: 'err', text: 'Server unreachable right now — continuing in offline mode.'});
+    } finally {
+      setIsReconnecting(false);
+    }
+  };
 
   const handleCopySignupLink = async () => {
     if (typeof window === 'undefined') return;
@@ -176,8 +296,34 @@ export function AdminUsersPanel({
     setFeedback({type: 'ok', text: `Share signup link: ${shareUrl}`});
   };
 
+  const applyOfflineQuickStatus = async (user: AuthUser, nextStatus: UserStatus) => {
+    const now = new Date().toISOString();
+    const updatedUser: AuthUser = {...user, status: nextStatus, updatedAt: now};
+    const nextUsers = users.map((u) => (u.id === user.id ? updatedUser : u));
+    setUsers(nextUsers);
+    await persistOfflineSnapshot(nextUsers);
+    await updateRememberedUserStatus(user.username, nextStatus);
+    await updateLocalSignupStatus(user.username, nextStatus);
+    const queue = await enqueuePendingAdminOp({
+      id: `op-${Date.now()}`,
+      type: 'update',
+      userId: user.id,
+      payload: {status: nextStatus},
+      createdAt: now,
+    });
+    setPendingSyncCount(queue.length);
+    setFeedback({
+      type: 'ok',
+      text: `${user.username} marked ${nextStatus} offline (queued to sync when connected).`,
+    });
+  };
+
   const handleQuickStatus = async (user: AuthUser, nextStatus: UserStatus) => {
     setFeedback(null);
+    if (!hasLiveServerAuth) {
+      await applyOfflineQuickStatus(user, nextStatus);
+      return;
+    }
     try {
       const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}`), {
         method: 'PATCH',
@@ -196,17 +342,15 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: data.message || 'Could not update user status.'});
         return;
       }
-      setUsers((prev) => {
-        const updated = prev.map((u) => (u.id === data.user!.id ? data.user! : u));
-        onPendingCountChange?.(updated.filter((u) => u.status === 'pending').length);
-        return updated;
-      });
+      const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
+      setUsers(nextUsers);
+      await persistOfflineSnapshot(nextUsers);
       setFeedback({
         type: 'ok',
         text: `${data.user.username} is now ${data.user.status}.`,
       });
     } catch {
-      setFeedback({type: 'err', text: 'Failed to update user status.'});
+      await applyOfflineQuickStatus(user, nextStatus);
     }
   };
 
@@ -222,9 +366,61 @@ export function AdminUsersPanel({
     setConfirmDeleteId(null);
   };
 
+  const applyOfflineEdit = async (userId: string) => {
+    const cleanFullName = editFullName.trim();
+    const cleanUsername = editUsername.trim().toLowerCase();
+    const cleanEmail = editEmail.trim().toLowerCase();
+    const cleanBranch = editStoreBranch.trim();
+    if (!/^[a-zA-Z0-9._-]{3,32}$/.test(cleanUsername)) {
+      setFeedback({type: 'err', text: 'Username must be 3–32 characters.'});
+      return;
+    }
+    const now = new Date().toISOString();
+    const nextUsers = users.map((u) =>
+      u.id === userId
+        ? {
+            ...u,
+            fullName: cleanFullName,
+            username: cleanUsername,
+            email: cleanEmail,
+            storeBranch: cleanBranch,
+            role: editRole,
+            status: editStatus,
+            updatedAt: now,
+          }
+        : u,
+    );
+    setUsers(nextUsers);
+    await persistOfflineSnapshot(nextUsers);
+    const queue = await enqueuePendingAdminOp({
+      id: `op-${Date.now()}`,
+      type: 'update',
+      userId,
+      payload: {
+        fullName: cleanFullName,
+        username: cleanUsername,
+        email: cleanEmail,
+        storeBranch: cleanBranch,
+        role: editRole,
+        status: editStatus,
+      },
+      createdAt: now,
+    });
+    setPendingSyncCount(queue.length);
+    setEditingId(null);
+    setFeedback({
+      type: 'ok',
+      text: `Saved changes for ${cleanUsername} offline (queued to sync when connected).`,
+    });
+  };
+
   const handleSaveEdit = async (e: FormEvent, userId: string) => {
     e.preventDefault();
     setFeedback(null);
+    if (!hasLiveServerAuth) {
+      await applyOfflineEdit(userId);
+      return;
+    }
     try {
       const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(userId)}`), {
         method: 'PATCH',
@@ -250,16 +446,37 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: data.message || 'Could not save user changes.'});
         return;
       }
-      setUsers((prev) => {
-        const updated = prev.map((u) => (u.id === data.user!.id ? data.user! : u));
-        onPendingCountChange?.(updated.filter((u) => u.status === 'pending').length);
-        return updated;
-      });
+      const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
+      setUsers(nextUsers);
+      await persistOfflineSnapshot(nextUsers);
       setEditingId(null);
       setFeedback({type: 'ok', text: `Saved changes for ${data.user.username}.`});
     } catch {
-      setFeedback({type: 'err', text: 'Network error saving user changes.'});
+      await applyOfflineEdit(userId);
     }
+  };
+
+  const applyOfflinePasswordReset = async (user: AuthUser) => {
+    const now = new Date().toISOString();
+    const nextUsers = users.map((u) =>
+      u.id === user.id ? {...u, adminResetRequested: false, updatedAt: now} : u,
+    );
+    setUsers(nextUsers);
+    await persistOfflineSnapshot(nextUsers);
+    const queue = await enqueuePendingAdminOp({
+      id: `op-${Date.now()}`,
+      type: 'reset_password',
+      userId: user.id,
+      payload: {newPassword: resetPasswordValue},
+      createdAt: now,
+    });
+    setPendingSyncCount(queue.length);
+    setResetUserId(null);
+    setResetPasswordValue('');
+    setFeedback({
+      type: 'ok',
+      text: `Password reset for ${user.username} saved offline (queued to sync when connected).`,
+    });
   };
 
   const handleSetDirectPassword = async (e: FormEvent, user: AuthUser) => {
@@ -267,6 +484,10 @@ export function AdminUsersPanel({
     setFeedback(null);
     if (resetPasswordValue.length < 8) {
       setFeedback({type: 'err', text: 'New password must be at least 8 characters.'});
+      return;
+    }
+    if (!hasLiveServerAuth) {
+      await applyOfflinePasswordReset(user);
       return;
     }
     try {
@@ -287,17 +508,26 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: data.message || 'Could not reset password.'});
         return;
       }
-      setUsers((prev) => prev.map((u) => (u.id === data.user!.id ? data.user! : u)));
+      const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
+      setUsers(nextUsers);
+      await persistOfflineSnapshot(nextUsers);
       setResetUserId(null);
       setResetPasswordValue('');
       setFeedback({type: 'ok', text: `Password updated for ${user.username}.`});
     } catch {
-      setFeedback({type: 'err', text: 'Failed to reset user password.'});
+      await applyOfflinePasswordReset(user);
     }
   };
 
   const handleIssueRecoveryCode = async (user: AuthUser) => {
     setFeedback(null);
+    if (!hasLiveServerAuth) {
+      setFeedback({
+        type: 'err',
+        text: 'Connect to live server sync to issue a one-time recovery code, or set a direct password offline.',
+      });
+      return;
+    }
     try {
       const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`), {
         method: 'POST',
@@ -324,7 +554,9 @@ export function AdminUsersPanel({
         return;
       }
       if (data.user) {
-        setUsers((prev) => prev.map((u) => (u.id === data.user!.id ? data.user! : u)));
+        const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
+        setUsers(nextUsers);
+        await persistOfflineSnapshot(nextUsers);
       }
       setIssuedCodeInfo({username: user.username, code: data.recoveryCode});
       setResetUserId(null);
@@ -333,8 +565,31 @@ export function AdminUsersPanel({
     }
   };
 
+  const applyOfflineDeleteUser = async (user: AuthUser) => {
+    const now = new Date().toISOString();
+    const nextUsers = users.filter((u) => u.id !== user.id);
+    setUsers(nextUsers);
+    await persistOfflineSnapshot(nextUsers);
+    const queue = await enqueuePendingAdminOp({
+      id: `op-${Date.now()}`,
+      type: 'delete',
+      userId: user.id,
+      createdAt: now,
+    });
+    setPendingSyncCount(queue.length);
+    setConfirmDeleteId(null);
+    setFeedback({
+      type: 'ok',
+      text: `Deleted ${user.username} offline (queued to sync when connected).`,
+    });
+  };
+
   const handleDeleteUser = async (user: AuthUser) => {
     setFeedback(null);
+    if (!hasLiveServerAuth) {
+      await applyOfflineDeleteUser(user);
+      return;
+    }
     try {
       const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}`), {
         method: 'DELETE',
@@ -349,16 +604,81 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: data.message || 'Could not delete user.'});
         return;
       }
-      setUsers((prev) => {
-        const next = prev.filter((u) => u.id !== user.id);
-        onPendingCountChange?.(next.filter((u) => u.status === 'pending').length);
-        return next;
-      });
+      const nextUsers = users.filter((u) => u.id !== user.id);
+      setUsers(nextUsers);
+      await persistOfflineSnapshot(nextUsers);
       setConfirmDeleteId(null);
       setFeedback({type: 'ok', text: `Deleted account ${user.username}.`});
     } catch {
-      setFeedback({type: 'err', text: 'Failed to delete user account.'});
+      await applyOfflineDeleteUser(user);
     }
+  };
+
+  const applyOfflineCreateUser = async () => {
+    const cleanFullName = addFullName.trim();
+    const cleanBranch = addStoreBranch.trim();
+    const cleanUsername = addUsername.trim().toLowerCase();
+    const cleanEmail = addEmail.trim().toLowerCase();
+    if (!/^[a-zA-Z0-9._-]{3,32}$/.test(cleanUsername)) {
+      setFeedback({
+        type: 'err',
+        text: 'Username must be 3–32 characters (letters, numbers, ., _, -).',
+      });
+      return;
+    }
+    if (
+      users.some(
+        (u) =>
+          u.username.toLowerCase() === cleanUsername ||
+          (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail),
+      )
+    ) {
+      setFeedback({type: 'err', text: 'A user with that username or email already exists.'});
+      return;
+    }
+    const now = new Date().toISOString();
+    const tempId = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const newUser: AuthUser = {
+      id: tempId,
+      username: cleanUsername,
+      email: cleanEmail,
+      fullName: cleanFullName,
+      storeBranch: cleanBranch,
+      role: addRole,
+      status: addStatus,
+      createdAt: now,
+      updatedAt: now,
+      signInCount: 0,
+      useCount: 0,
+    };
+    const nextUsers = [newUser, ...users];
+    setUsers(nextUsers);
+    await persistOfflineSnapshot(nextUsers);
+    const queue = await enqueuePendingAdminOp({
+      id: `op-${Date.now()}`,
+      type: 'create',
+      tempId,
+      payload: {
+        fullName: cleanFullName,
+        storeBranch: cleanBranch,
+        username: cleanUsername,
+        email: cleanEmail,
+        password: addPassword,
+        role: addRole,
+        status: addStatus,
+      },
+      createdAt: now,
+    });
+    setPendingSyncCount(queue.length);
+    setFeedback({
+      type: 'ok',
+      text: `Added @${newUser.username} (${cleanBranch || 'Store'}) offline — queued to sync when connected.`,
+    });
+    setAddFullName('');
+    setAddUsername('');
+    setAddEmail('');
+    setAddPassword('');
+    setShowAddUser(false);
   };
 
   const handleCreateStoreUser = async (e: FormEvent) => {
@@ -369,6 +689,14 @@ export function AdminUsersPanel({
       return;
     }
     setIsCreatingUser(true);
+    if (!hasLiveServerAuth) {
+      try {
+        await applyOfflineCreateUser();
+      } finally {
+        setIsCreatingUser(false);
+      }
+      return;
+    }
     try {
       const res = await fetch(apiUrl('/api/admin/users'), {
         method: 'POST',
@@ -395,18 +723,9 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: data.message || 'Could not create store user.'});
         return;
       }
-      setUsers((prev) => {
-        const next = [data.user!, ...prev];
-        onPendingCountChange?.(next.filter((u) => u.status === 'pending').length);
-        return next;
-      });
-      if (data.user.storeBranch) {
-        setKnownBranches((prev) =>
-          prev.some((b) => b.toLowerCase() === data.user!.storeBranch!.toLowerCase())
-            ? prev
-            : [...prev, data.user!.storeBranch!],
-        );
-      }
+      const nextUsers = [data.user, ...users];
+      setUsers(nextUsers);
+      await persistOfflineSnapshot(nextUsers);
       setFeedback({
         type: 'ok',
         text: `Added @${data.user.username} (${data.user.storeBranch || 'Store'}) as ${data.user.status}.`,
@@ -417,7 +736,7 @@ export function AdminUsersPanel({
       setAddPassword('');
       setShowAddUser(false);
     } catch {
-      setFeedback({type: 'err', text: 'Network error creating store user.'});
+      await applyOfflineCreateUser();
     } finally {
       setIsCreatingUser(false);
     }
@@ -482,9 +801,8 @@ export function AdminUsersPanel({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={!isOnline}
               onClick={() => setShowAddUser((prev) => !prev)}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#C8161D] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-50 whitespace-nowrap"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#C8161D] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#a91218] whitespace-nowrap"
             >
               <UserPlus className="h-3.5 w-3.5" />
               <span>{showAddUser ? 'Close Form' : 'Add Store User'}</span>
@@ -510,12 +828,12 @@ export function AdminUsersPanel({
 
             <button
               type="button"
-              disabled={!isOnline || isLoading}
+              disabled={isLoading}
               onClick={() => void loadUsers()}
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#040D1E] px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
+              <span>{hasLiveServerAuth ? 'Refresh' : 'Reload Cache'}</span>
             </button>
           </div>
         </div>
@@ -546,6 +864,51 @@ export function AdminUsersPanel({
           </div>
         </div>
       </section>
+
+      {!hasLiveServerAuth && (
+        <div className="space-y-2.5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div>
+              <p className="font-bold">
+                {isOnline
+                  ? 'Offline Admin Mode (Cached Store Records)'
+                  : 'Offline Admin Mode Active'}
+              </p>
+              <p className="mt-0.5 leading-relaxed text-amber-900">
+                You can view, add, approve, edit, reset passwords, or delete store user records
+                offline.
+                {pendingSyncCount > 0
+                  ? ` ${pendingSyncCount} offline change${pendingSyncCount === 1 ? '' : 's'} queued to sync automatically.`
+                  : ' Any changes made offline will sync automatically once connected.'}
+              </p>
+            </div>
+          </div>
+
+          {isOnline && !authToken && onSessionUpgraded && (
+            <form
+              onSubmit={(e) => void handleReconnectLiveSession(e)}
+              className="flex flex-wrap items-center gap-2 border-t border-amber-200/80 pt-2.5"
+            >
+              <input
+                type="password"
+                value={reconnectPassword}
+                onChange={(e) => setReconnectPassword(e.target.value)}
+                placeholder={`Enter password for @${currentUser.username} to sync live`}
+                className="h-9 min-w-[200px] flex-1 rounded-xl border border-amber-300 bg-white px-3 text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={isReconnecting || !reconnectPassword}
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#040D1E] px-3 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isReconnecting ? 'animate-spin' : ''}`} />
+                <span>{isReconnecting ? 'Syncing...' : 'Sync Live Now'}</span>
+              </button>
+            </form>
+          )}
+        </div>
+      )}
 
       {isEphemeralServerless && (
         <div className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
@@ -763,11 +1126,7 @@ export function AdminUsersPanel({
           />
         </div>
 
-        {!isOnline ? (
-          <p className="mt-4 text-xs text-amber-700">
-            Connect to the internet to manage user accounts and approvals.
-          </p>
-        ) : isLoading ? (
+        {isLoading ? (
           <p className="mt-4 text-xs text-slate-500">Loading store user records...</p>
         ) : filteredUsers.length === 0 ? (
           <p className="mt-4 text-xs text-slate-500">No store user records match this view.</p>
