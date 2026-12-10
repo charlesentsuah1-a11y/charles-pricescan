@@ -9,6 +9,7 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Send,
   Share2,
   ShieldCheck,
   UserCheck,
@@ -141,6 +142,14 @@ export function AuthGate({
   const [rememberedSummary, setRememberedSummary] = useState<RememberedAuthSummary | null>(null);
   const [localSignupRecord, setLocalSignupRecord] = useState<LocalSignupRecord | null>(null);
   const [checkingSignupStatus, setCheckingSignupStatus] = useState(false);
+  const [pendingAlertIdentifier, setPendingAlertIdentifier] = useState<string | null>(null);
+  const [reminderNote, setReminderNote] = useState('');
+  const [isSendingReminder, setIsSendingReminder] = useState(false);
+  const [reminderFeedback, setReminderFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(
+    null,
+  );
+  const [reminderCooldownUntil, setReminderCooldownUntil] = useState<number | null>(null);
+  const [reminderCooldownSecs, setReminderCooldownSecs] = useState(0);
 
   const {isInstallable, isInstalled, isIOS, isWindows, install} = usePWAInstall();
   const [installPromptMessage, setInstallPromptMessage] = useState<string | null>(null);
@@ -186,6 +195,25 @@ export function AuthGate({
     }
   }, [externalNotice]);
 
+  useEffect(() => {
+    if (!reminderCooldownUntil) {
+      setReminderCooldownSecs(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const remaining = Math.ceil((reminderCooldownUntil - Date.now()) / 1000);
+      if (remaining <= 0) {
+        setReminderCooldownUntil(null);
+        setReminderCooldownSecs(0);
+      } else {
+        setReminderCooldownSecs(remaining);
+      }
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(timer);
+  }, [reminderCooldownUntil]);
+
   const notifySignupApproved = useCallback((username: string, message?: string) => {
     const cleanText =
       message ||
@@ -195,6 +223,8 @@ export function AuthGate({
     setApprovalBanner(cleanText);
     setInfoMsg(null);
     setErrorMsg(null);
+    setPendingAlertIdentifier(null);
+    setReminderFeedback(null);
     setSignupPendingDone(false);
     setLoginIdentifier((prev) => prev || username);
     setMode('login');
@@ -385,6 +415,8 @@ export function AuthGate({
     setMode(nextMode);
     setErrorMsg(null);
     setInfoMsg(null);
+    setPendingAlertIdentifier(null);
+    setReminderFeedback(null);
     setSignupPendingDone(false);
   };
 
@@ -502,8 +534,10 @@ export function AuthGate({
           void updateLocalSignupStatus(loginIdentifier.trim(), data.status);
         }
         if (data.status === 'pending') {
+          setPendingAlertIdentifier(loginIdentifier.trim());
           setInfoMsg(data.message || 'Your account is awaiting admin approval.');
         } else {
+          setPendingAlertIdentifier(null);
           setErrorMsg(data.message || 'Sign in failed.');
         }
         return;
@@ -707,6 +741,106 @@ export function AuthGate({
       setErrorMsg('Cannot check signup status while offline.');
     } finally {
       setCheckingSignupStatus(false);
+    }
+  };
+
+  const handlePushApprovalReminder = async (identifier: string, noteOverride?: string) => {
+    const clean = identifier.trim();
+    if (!clean) return;
+    if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      setReminderFeedback({
+        type: 'err',
+        text: 'Connect to the internet briefly to push an approval reminder to the admin.',
+      });
+      return;
+    }
+
+    setReminderFeedback(null);
+    setErrorMsg(null);
+    setIsSendingReminder(true);
+    try {
+      const noteToSend = (noteOverride ?? reminderNote).trim().slice(0, 140);
+      const res = await fetchAuthWithTimeout(
+        '/api/auth/signup-reminder',
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            identifier: clean,
+            note: noteToSend,
+          }),
+        },
+        7000,
+      );
+      const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
+      if (nonJson || !data) {
+        setReminderFeedback({
+          type: 'err',
+          text: `Server reminder endpoint returned HTTP ${res.status}.`,
+        });
+        return;
+      }
+
+      if (data.status === 'approved') {
+        await Promise.all([
+          updateLocalSignupStatus(clean, 'approved'),
+          updateRememberedUserStatus(clean, 'approved'),
+        ]);
+        setLocalSignupRecord((prev) =>
+          prev ? {...prev, status: 'approved', updatedAt: new Date().toISOString()} : prev,
+        );
+        notifySignupApproved(clean, data.message);
+        return;
+      }
+
+      if (data.status === 'rejected' || data.status === 'suspended') {
+        await Promise.all([
+          updateLocalSignupStatus(clean, data.status),
+          updateRememberedUserStatus(clean, data.status),
+        ]);
+        setLocalSignupRecord((prev) =>
+          prev ? {...prev, status: data.status!, updatedAt: new Date().toISOString()} : prev,
+        );
+        setSignupPendingDone(false);
+        setPendingAlertIdentifier(null);
+        setErrorMsg(data.message);
+        return;
+      }
+
+      if (res.status === 429) {
+        const waitSecs = Math.max(5, data.retryAfterSeconds ?? 60);
+        setReminderCooldownUntil(Date.now() + waitSecs * 1000);
+        setReminderFeedback({
+          type: 'err',
+          text: data.message || `Please wait ${waitSecs}s before sending another reminder.`,
+        });
+        return;
+      }
+
+      if (!res.ok) {
+        setReminderFeedback({
+          type: 'err',
+          text: data.message || 'Could not push approval reminder right now.',
+        });
+        return;
+      }
+
+      setReminderCooldownUntil(Date.now() + 60 * 1000);
+      setReminderNote('');
+      setReminderFeedback({
+        type: 'ok',
+        text:
+          data.message ||
+          `Approval reminder #${data.reminderCount ?? 1} pushed to the administrator!`,
+      });
+      executeScanFeedback();
+    } catch {
+      setReminderFeedback({
+        type: 'err',
+        text: 'Unable to reach the server to push reminder right now.',
+      });
+    } finally {
+      setIsSendingReminder(false);
     }
   };
 
@@ -1006,9 +1140,33 @@ export function AuthGate({
               )}
 
               {infoMsg && (
-                <div className="mb-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
-                  <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-                  <span>{infoMsg}</span>
+                <div className="mb-4 space-y-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
+                  <div className="flex items-start gap-2">
+                    <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                    <span>{infoMsg}</span>
+                  </div>
+                  {pendingAlertIdentifier &&
+                    (!localSignupRecord ||
+                      localSignupRecord.status !== 'pending' ||
+                      Boolean(rememberedSummary)) && (
+                      <div className="flex flex-wrap items-center gap-2 pl-6">
+                        <button
+                          type="button"
+                          disabled={isSendingReminder || reminderCooldownSecs > 0 || !isOnline}
+                          onClick={() => void handlePushApprovalReminder(pendingAlertIdentifier)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#C8161D] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#a91218] disabled:opacity-50"
+                        >
+                          <Send className="h-3 w-3" />
+                          <span>
+                            {isSendingReminder
+                              ? 'Pushing...'
+                              : reminderCooldownSecs > 0
+                                ? `Reminder Sent (${reminderCooldownSecs}s)`
+                                : 'Push Reminder to Admin'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
                 </div>
               )}
 
@@ -1031,23 +1189,65 @@ export function AuthGate({
                       </p>
                     )}
                     {!rememberedSummary && localSignupRecord?.status === 'pending' && (
-                      <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
-                        <span>
-                          Pending signup:{' '}
-                          <span className="font-mono font-bold">@{localSignupRecord.username}</span>
-                        </span>
-                        <button
-                          type="button"
-                          disabled={checkingSignupStatus || !isOnline}
-                          onClick={() =>
-                            void handleCheckSignupStatus(localSignupRecord.username)
-                          }
-                          className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
-                        >
-                          {checkingSignupStatus ? 'Checking...' : 'Check Status'}
-                        </button>
+                      <div className="mt-1.5 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-900">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            Pending signup:{' '}
+                            <span className="font-mono font-bold">@{localSignupRecord.username}</span>
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isSendingReminder || reminderCooldownSecs > 0 || !isOnline}
+                              onClick={() =>
+                                void handlePushApprovalReminder(localSignupRecord.username)
+                              }
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#C8161D] px-2 py-0.5 font-bold text-white hover:bg-[#a91218] disabled:opacity-50"
+                            >
+                              <Send className="h-3 w-3" />
+                              <span>
+                                {isSendingReminder
+                                  ? 'Pushing...'
+                                  : reminderCooldownSecs > 0
+                                    ? `Wait ${reminderCooldownSecs}s`
+                                    : 'Push Reminder'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={checkingSignupStatus || !isOnline}
+                              onClick={() =>
+                                void handleCheckSignupStatus(localSignupRecord.username)
+                              }
+                              className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                            >
+                              {checkingSignupStatus ? 'Checking...' : 'Check Status'}
+                            </button>
+                          </div>
+                        </div>
+                        {reminderFeedback && (
+                          <p
+                            className={`font-semibold ${
+                              reminderFeedback.type === 'ok' ? 'text-emerald-800' : 'text-red-700'
+                            }`}
+                          >
+                            {reminderFeedback.text}
+                          </p>
+                        )}
                       </div>
                     )}
+                    {reminderFeedback &&
+                      (!localSignupRecord || localSignupRecord.status !== 'pending') && (
+                        <p
+                          className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold ${
+                            reminderFeedback.type === 'ok'
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                              : 'border-red-200 bg-red-50 text-red-700'
+                          }`}
+                        >
+                          {reminderFeedback.text}
+                        </p>
+                      )}
                   </div>
 
                   <div>
@@ -1194,6 +1394,71 @@ export function AuthGate({
                         )}
                       </div>
 
+                      {/* Push Approval Reminder to Admin */}
+                      {localSignupRecord?.status === 'pending' && (
+                        <div className="space-y-2.5 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-left">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs font-bold text-amber-950">
+                              Need Faster Approval?
+                            </p>
+                            <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900 uppercase">
+                              @{localSignupRecord.username}
+                            </span>
+                          </div>
+                          <p className="text-[11px] leading-relaxed text-amber-900">
+                            Push an instant approval reminder to the administrator&apos;s dashboard.
+                          </p>
+                          <input
+                            type="text"
+                            maxLength={140}
+                            value={reminderNote}
+                            onChange={(e) => setReminderNote(e.target.value)}
+                            placeholder="Optional short note (e.g. Opening shift at East Legon)"
+                            className="h-9 w-full rounded-xl border border-amber-300 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:outline-none"
+                          />
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={isSendingReminder || reminderCooldownSecs > 0 || !isOnline}
+                              onClick={() =>
+                                void handlePushApprovalReminder(localSignupRecord.username)
+                              }
+                              className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#C8161D] px-3 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-50"
+                            >
+                              <Send className="h-3.5 w-3.5" />
+                              <span>
+                                {isSendingReminder
+                                  ? 'Pushing Reminder...'
+                                  : reminderCooldownSecs > 0
+                                    ? `Reminder Sent (Wait ${reminderCooldownSecs}s)`
+                                    : 'Push Reminder to Admin'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={checkingSignupStatus || !isOnline}
+                              onClick={() =>
+                                void handleCheckSignupStatus(localSignupRecord.username)
+                              }
+                              className="inline-flex h-10 items-center justify-center rounded-xl border border-amber-300 bg-white px-3 text-xs font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-50"
+                            >
+                              {checkingSignupStatus ? 'Checking...' : 'Check Status'}
+                            </button>
+                          </div>
+                          {reminderFeedback && (
+                            <p
+                              className={`text-[11px] font-semibold ${
+                                reminderFeedback.type === 'ok'
+                                  ? 'text-emerald-800'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {reminderFeedback.text}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
                       {notificationPermission === 'default' && (
                         <button
                           type="button"
@@ -1288,18 +1553,52 @@ export function AuthGate({
                                 Go to Sign In
                               </button>
                             ) : (
-                              <button
-                                type="button"
-                                disabled={checkingSignupStatus || !isOnline}
-                                onClick={() =>
-                                  void handleCheckSignupStatus(localSignupRecord.username)
-                                }
-                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-                              >
-                                {checkingSignupStatus ? 'Checking...' : 'Check Approval Status'}
-                              </button>
+                              <>
+                                {localSignupRecord.status === 'pending' && (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      isSendingReminder || reminderCooldownSecs > 0 || !isOnline
+                                    }
+                                    onClick={() =>
+                                      void handlePushApprovalReminder(localSignupRecord.username)
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-lg bg-[#C8161D] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#a91218] disabled:opacity-50"
+                                  >
+                                    <Send className="h-3 w-3" />
+                                    <span>
+                                      {isSendingReminder
+                                        ? 'Pushing...'
+                                        : reminderCooldownSecs > 0
+                                          ? `Reminder Sent (${reminderCooldownSecs}s)`
+                                          : 'Push Reminder to Admin'}
+                                    </span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={checkingSignupStatus || !isOnline}
+                                  onClick={() =>
+                                    void handleCheckSignupStatus(localSignupRecord.username)
+                                  }
+                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                                >
+                                  {checkingSignupStatus ? 'Checking...' : 'Check Approval Status'}
+                                </button>
+                              </>
                             )}
                           </div>
+                          {reminderFeedback && localSignupRecord.status === 'pending' && (
+                            <p
+                              className={`mt-1.5 text-[11px] font-semibold ${
+                                reminderFeedback.type === 'ok'
+                                  ? 'text-emerald-800'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {reminderFeedback.text}
+                            </p>
+                          )}
                         </div>
                       )}
 

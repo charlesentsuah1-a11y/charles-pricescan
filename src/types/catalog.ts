@@ -177,6 +177,9 @@ export interface AuthUser {
   adminResetRequested?: boolean;
   adminResetRequestedAt?: string;
   resetRequestNote?: string;
+  reminderCount?: number;
+  lastReminderAt?: string;
+  reminderNote?: string;
 }
 
 export interface AuthStatusResponse {
@@ -201,12 +204,17 @@ export interface AuthMessageResponse {
   existingAccount?: boolean;
   emailSent?: boolean;
   adminResetRequested?: boolean;
+  reminderCount?: number;
+  lastReminderAt?: string;
+  retryAfterSeconds?: number;
 }
 
 export interface AuthHistoryCheckResponse {
   found: boolean;
   status?: UserStatus;
   hasSignedInBefore?: boolean;
+  reminderCount?: number;
+  lastReminderAt?: string;
   message: string;
 }
 

@@ -72,6 +72,9 @@ export interface StoredUserRecord {
   resetRequestNote?: string;
   recoveryCodeHash?: string;
   recoveryCodeExpiresAt?: string;
+  reminderCount?: number;
+  lastReminderAt?: string;
+  reminderNote?: string;
 }
 
 export interface ConnectedDeviceRecord {
@@ -1037,6 +1040,9 @@ function toPublicUser(user: StoredUserRecord): AuthUser {
     adminResetRequested: Boolean(user.adminResetRequested),
     adminResetRequestedAt: user.adminResetRequestedAt,
     resetRequestNote: user.resetRequestNote,
+    reminderCount: user.reminderCount ?? 0,
+    lastReminderAt: user.lastReminderAt,
+    reminderNote: user.reminderNote,
   };
 }
 
@@ -1160,6 +1166,41 @@ async function sendRecoveryEmailIfConfigured(
         text: `Hello ${username},\n\nYour Demaadi account recovery code is: ${code}\n\nThis code expires in 30 minutes. If you did not request this, contact your administrator.`,
       }),
       signal: AbortSignal.timeout(5000),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function sendAdminReminderEmailIfConfigured(
+  pendingUser: StoredUserRecord,
+  adminEmails: string[],
+  note: string,
+): Promise<boolean> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const from = process.env.EMAIL_FROM?.trim();
+  const recipients = adminEmails.filter((email) => EMAIL_PATTERN.test(email));
+  if (!apiKey || !from || recipients.length === 0) {
+    return false;
+  }
+
+  try {
+    const branchLabel = pendingUser.storeBranch || 'Unspecified branch';
+    const noteLine = note ? `\nNote from applicant: ${note}\n` : '';
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from,
+        to: recipients,
+        subject: `Demaadi Approval Reminder: ${pendingUser.fullName || pendingUser.username} (${branchLabel})`,
+        text: `Hello Administrator,\n\n${pendingUser.fullName || pendingUser.username} (@${pendingUser.username}) from ${branchLabel} pushed a reminder requesting approval for their Demaadi signup.${noteLine}\nOpen Admin User Control in Demaadi to approve or cancel this registration.`,
+      }),
+      signal: AbortSignal.timeout(3000),
     });
     return response.ok;
   } catch {
@@ -1525,6 +1566,9 @@ export function createAuthRouter(): express.Router {
       rejectedResubmission.status = 'pending';
       rejectedResubmission.passwordHash = hashPassword(password);
       rejectedResubmission.tokenVersion += 1;
+      rejectedResubmission.reminderCount = 0;
+      rejectedResubmission.lastReminderAt = undefined;
+      rejectedResubmission.reminderNote = undefined;
       rejectedResubmission.updatedAt = now;
       activeRecord = rejectedResubmission;
     } else {
@@ -1620,8 +1664,120 @@ export function createAuthRouter(): express.Router {
         found: true,
         status: 'pending',
         hasSignedInBefore: false,
+        reminderCount: existing.reminderCount ?? 0,
+        lastReminderAt: existing.lastReminderAt,
         message: 'Your signup is still awaiting administrator approval.',
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/signup-reminder', async (req, res, next) => {
+    try {
+      if (!checkRateLimit(req, res, 'signup-reminder', 20)) return;
+      await ensureAuthStoreLoadedAsync(true);
+
+      const body = req.body as {identifier?: unknown; note?: unknown};
+      const identifier =
+        typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+      const rawNote = typeof body.note === 'string' ? body.note : '';
+      const cleanNote = rawNote
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140);
+
+      if (!identifier) {
+        res.status(400).json({
+          ok: false,
+          message: 'Enter your username or email to send an approval reminder.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      const existing = findUserByIdentifier(identifier);
+      if (!existing) {
+        res.status(404).json({
+          ok: false,
+          message: 'No signup record found for those details.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      if (existing.status === 'approved') {
+        res.json({
+          ok: true,
+          status: 'approved',
+          message: 'Your account is already approved! You can sign in now.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      if (existing.status === 'suspended') {
+        res.status(403).json({
+          ok: false,
+          status: 'suspended',
+          message: 'Your account is currently suspended. Contact your administrator.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      if (existing.status === 'rejected') {
+        res.status(403).json({
+          ok: false,
+          status: 'rejected',
+          message:
+            'Your signup request was cancelled by the administrator. Please submit a new signup.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      const REMINDER_COOLDOWN_MS = 60 * 1000;
+      if (existing.lastReminderAt) {
+        const elapsed = Date.now() - new Date(existing.lastReminderAt).getTime();
+        if (elapsed >= 0 && elapsed < REMINDER_COOLDOWN_MS) {
+          const retryAfterSeconds = Math.max(
+            1,
+            Math.ceil((REMINDER_COOLDOWN_MS - elapsed) / 1000),
+          );
+          res.status(429).json({
+            ok: false,
+            status: 'pending',
+            retryAfterSeconds,
+            reminderCount: existing.reminderCount ?? 0,
+            lastReminderAt: existing.lastReminderAt,
+            message: `Reminder already pushed. Please wait ${retryAfterSeconds}s before sending another.`,
+          } satisfies AuthMessageResponse);
+          return;
+        }
+      }
+
+      const now = new Date().toISOString();
+      existing.reminderCount = (existing.reminderCount ?? 0) + 1;
+      existing.lastReminderAt = now;
+      if (cleanNote) {
+        existing.reminderNote = cleanNote;
+      }
+      existing.updatedAt = now;
+      await persistAuthStoreAsync();
+
+      const adminEmails = usersList
+        .filter((u) => u.role === 'admin' && u.status === 'approved' && Boolean(u.email))
+        .map((u) => u.email);
+      const emailSent =
+        adminEmails.length > 0
+          ? await sendAdminReminderEmailIfConfigured(existing, adminEmails, cleanNote)
+          : false;
+
+      res.json({
+        ok: true,
+        status: 'pending',
+        emailSent,
+        reminderCount: existing.reminderCount,
+        lastReminderAt: now,
+        message: 'Approval reminder pushed to the administrator!',
+      } satisfies AuthMessageResponse);
     } catch (err) {
       next(err);
     }
@@ -2104,6 +2260,13 @@ export function createAuthRouter(): express.Router {
       const sorted = [...usersList].sort((a, b) => {
         if (a.status === 'pending' && b.status !== 'pending') return -1;
         if (b.status === 'pending' && a.status !== 'pending') return 1;
+        if (a.status === 'pending' && b.status === 'pending') {
+          const aHasReminder = Boolean(a.lastReminderAt || (a.reminderCount ?? 0) > 0);
+          const bHasReminder = Boolean(b.lastReminderAt || (b.reminderCount ?? 0) > 0);
+          if (aHasReminder && !bHasReminder) return -1;
+          if (bHasReminder && !aHasReminder) return 1;
+          return (b.lastReminderAt || b.createdAt).localeCompare(a.lastReminderAt || a.createdAt);
+        }
         if (a.adminResetRequested && !b.adminResetRequested) return -1;
         if (b.adminResetRequested && !a.adminResetRequested) return 1;
         return b.createdAt.localeCompare(a.createdAt);
@@ -2330,6 +2493,9 @@ export function createAuthRouter(): express.Router {
       target.storeBranch = nextBranch;
       target.role = nextRole;
       target.status = nextStatus;
+      if (nextStatus !== 'pending') {
+        target.reminderNote = undefined;
+      }
       if (revokeExistingSession) {
         target.tokenVersion += 1;
       }

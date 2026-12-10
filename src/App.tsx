@@ -226,6 +226,7 @@ export default function App() {
   const hasRecordedSessionUseRef = useRef(false);
   const prevOnlineRef = useRef(isOnline);
   const lastPendingCountRef = useRef<number | null>(null);
+  const lastReminderStampRef = useRef<string | null>(null);
   const feedbackModeRef = useRef<ScanFeedbackMode>(feedbackMode);
   feedbackModeRef.current = feedbackMode;
 
@@ -700,9 +701,11 @@ export default function App() {
     handleLogout();
   }, [handleLogout]);
 
-  // Keep pending admin approvals badge, notifications & offline admin cache synced whenever admin is online or offline
+  // Keep pending admin approvals badge, reminders, notifications & offline admin cache synced whenever admin is online or offline
   useEffect(() => {
     if (!isApprovedSession || currentUser?.role !== 'admin') {
+      lastPendingCountRef.current = null;
+      lastReminderStampRef.current = null;
       return;
     }
     let active = true;
@@ -738,17 +741,53 @@ export default function App() {
           setPendingAdminCount(nextPending);
           lastPendingCountRef.current = nextPending;
 
+          const remindedPending = pendingUsers
+            .filter((u) => (u.reminderCount ?? 0) > 0 || Boolean(u.lastReminderAt))
+            .sort((a, b) =>
+              (b.lastReminderAt || b.updatedAt || b.createdAt).localeCompare(
+                a.lastReminderAt || a.updatedAt || a.createdAt,
+              ),
+            );
+          const totalPendingReminders = remindedPending.reduce(
+            (sum, u) => sum + Math.max(1, u.reminderCount ?? 0),
+            0,
+          );
+          const latestReminderAt = remindedPending[0]?.lastReminderAt || '';
+          const nextReminderStamp = `${totalPendingReminders}|${latestReminderAt}`;
+          const prevReminderStamp = lastReminderStampRef.current;
+          const hasNewReminder =
+            prevReminderStamp !== null &&
+            totalPendingReminders > 0 &&
+            nextReminderStamp !== prevReminderStamp;
+          lastReminderStampRef.current = nextReminderStamp;
+
           if (
             nextPending > 0 &&
-            (prevPending === null || nextPending > prevPending)
+            (prevPending === null || nextPending > prevPending || hasNewReminder)
           ) {
-            const latest = pendingUsers[0];
-            const alertText =
-              nextPending === 1 && latest
-                ? `New signup awaiting approval: ${latest.fullName || latest.username}${latest.storeBranch ? ` (${latest.storeBranch})` : ''}`
-                : `${nextPending} staff signups awaiting admin approval.`;
+            let alertText: string;
+            if (remindedPending.length > 0 && (hasNewReminder || prevPending === null)) {
+              const latestReminded = remindedPending[0];
+              const who = latestReminded.fullName || `@${latestReminded.username}`;
+              const branch = latestReminded.storeBranch ? ` (${latestReminded.storeBranch})` : '';
+              const countTag =
+                (latestReminded.reminderCount ?? 0) > 1
+                  ? ` ×${latestReminded.reminderCount}`
+                  : '';
+              const noteText = latestReminded.reminderNote
+                ? ` — "${latestReminded.reminderNote}"`
+                : '';
+              alertText = `Approval reminder${countTag} from ${who}${branch}${noteText}`;
+            } else {
+              const latest = pendingUsers[0];
+              alertText =
+                nextPending === 1 && latest
+                  ? `New signup awaiting approval: ${latest.fullName || latest.username}${latest.storeBranch ? ` (${latest.storeBranch})` : ''}`
+                  : `${nextPending} staff signups awaiting admin approval.`;
+            }
+
             setAdminApprovalAlert(alertText);
-            if (prevPending !== null && nextPending > prevPending) {
+            if (hasNewReminder || (prevPending !== null && nextPending > prevPending)) {
               executeScanFeedback(feedbackModeRef.current);
               if (
                 typeof window !== 'undefined' &&
@@ -756,9 +795,14 @@ export default function App() {
                 Notification.permission === 'granted'
               ) {
                 try {
-                  new Notification('Demaadi — Signup Approval Needed', {
-                    body: alertText,
-                  });
+                  new Notification(
+                    hasNewReminder
+                      ? 'Demaadi — Approval Reminder'
+                      : 'Demaadi — Signup Approval Needed',
+                    {
+                      body: alertText,
+                    },
+                  );
                 } catch {
                   // Ignore notification errors
                 }
@@ -789,7 +833,7 @@ export default function App() {
       isOnline && authToken
         ? window.setInterval(() => {
             void syncAndCacheAdminUsers();
-          }, 30000)
+          }, 12000)
         : null;
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
