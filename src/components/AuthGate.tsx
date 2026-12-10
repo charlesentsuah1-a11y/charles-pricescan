@@ -24,6 +24,7 @@ import {
   getOrCreateClientDeviceId,
   getRememberedAuthSummary,
   saveLocalSignupRecord,
+  saveSignedUpUserCredentials,
   updateLocalSignupStatus,
   updateRememberedUserStatus,
   verifyRememberedOfflineLogin,
@@ -189,6 +190,8 @@ export function AuthGate({
     const cleanText =
       message ||
       `Approved! Your account @${username} has been approved by the administrator. Sign in below.`;
+    void updateRememberedUserStatus(username, 'approved');
+    void updateLocalSignupStatus(username, 'approved');
     setApprovalBanner(cleanText);
     setInfoMsg(null);
     setErrorMsg(null);
@@ -240,7 +243,10 @@ export function AuthGate({
             );
             const {data} = await parseJsonResponse<AuthHistoryCheckResponse>(res);
             if (active && data?.found && data.status && data.status !== signupRec.status) {
-              await updateLocalSignupStatus(signupRec.username, data.status);
+              await Promise.all([
+                updateLocalSignupStatus(signupRec.username, data.status),
+                updateRememberedUserStatus(signupRec.username, data.status),
+              ]);
               setLocalSignupRecord({
                 ...signupRec,
                 status: data.status,
@@ -285,7 +291,10 @@ export function AuthGate({
         const {data} = await parseJsonResponse<AuthHistoryCheckResponse>(res);
         if (!active || !data?.found || !data.status) return;
         if (data.status !== 'pending') {
-          await updateLocalSignupStatus(pendingUsername, data.status);
+          await Promise.all([
+            updateLocalSignupStatus(pendingUsername, data.status),
+            updateRememberedUserStatus(pendingUsername, data.status),
+          ]);
           setLocalSignupRecord((prev) =>
             prev ? {...prev, status: data.status!, updatedAt: new Date().toISOString()} : prev,
           );
@@ -549,14 +558,7 @@ export function AuthGate({
       if (!res.ok) {
         if (data.existingAccount && data.status) {
           const cleanUser = signupUsername.trim().toLowerCase() || signupEmail.trim().toLowerCase();
-          await saveLocalSignupRecord({
-            username: signupUsername.trim() || cleanUser,
-            email: signupEmail.trim(),
-            fullName: signupFullName.trim(),
-            storeBranch: resolvedSignupBranch,
-            status: data.status,
-          });
-          setLocalSignupRecord({
+          const existingRecord: LocalSignupRecord = {
             username: (signupUsername.trim() || cleanUser).toLowerCase(),
             email: signupEmail.trim().toLowerCase(),
             fullName: signupFullName.trim(),
@@ -564,7 +566,25 @@ export function AuthGate({
             status: data.status,
             submittedAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
-          });
+          };
+          await saveLocalSignupRecord(existingRecord);
+          if (data.status === 'pending' && signupPassword) {
+            await saveSignedUpUserCredentials(
+              {
+                username: existingRecord.username,
+                email: existingRecord.email,
+                fullName: existingRecord.fullName,
+                storeBranch: existingRecord.storeBranch,
+                role: 'user',
+                status: 'pending',
+                createdAt: existingRecord.submittedAt,
+              },
+              signupPassword,
+            );
+          } else {
+            await updateRememberedUserStatus(existingRecord.username, data.status);
+          }
+          setLocalSignupRecord(existingRecord);
           if (data.status === 'approved') {
             setLoginIdentifier(signupUsername.trim() || signupEmail.trim());
             setMode('login');
@@ -589,7 +609,21 @@ export function AuthGate({
         submittedAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
-      await saveLocalSignupRecord(nextSignup);
+      await Promise.all([
+        saveLocalSignupRecord(nextSignup),
+        saveSignedUpUserCredentials(
+          {
+            username: nextSignup.username,
+            email: nextSignup.email,
+            fullName: nextSignup.fullName,
+            storeBranch: nextSignup.storeBranch,
+            role: 'user',
+            status: 'pending',
+            createdAt: nextSignup.submittedAt,
+          },
+          signupPassword,
+        ),
+      ]);
       setLocalSignupRecord(nextSignup);
       setSignupBranchSelection('');
       setSignupCustomBranch('');
@@ -597,12 +631,14 @@ export function AuthGate({
       setSignupPendingDone(true);
       setInfoMsg(
         data.message ||
-          'Account registered for admin approval. You can sign in once approved.',
+          'Account registered for admin approval. Your credentials are saved for offline login once approved.',
       );
       setSignupPassword('');
       setSignupConfirmPassword('');
     } catch {
-      setErrorMsg('Unable to reach server to submit signup.');
+      setErrorMsg(
+        'Connect to the internet briefly to submit your signup to the administrator for approval.',
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -630,7 +666,10 @@ export function AuthGate({
         return;
       }
       if (data.found && data.status) {
-        await updateLocalSignupStatus(clean, data.status);
+        await Promise.all([
+          updateLocalSignupStatus(clean, data.status),
+          updateRememberedUserStatus(clean, data.status),
+        ]);
         setLocalSignupRecord((prev) =>
           prev ? {...prev, status: data.status!, updatedAt: new Date().toISOString()} : prev,
         );
@@ -750,9 +789,9 @@ export function AuthGate({
   const bootstrapRequired = Boolean(authStatus?.bootstrapRequired);
 
   return (
-    <div className="min-h-screen-safe flex w-full flex-col bg-[#F6F7F9] text-[#0B1220]">
+    <div className="h-screen-safe flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220]">
       {/* Brand Header */}
-      <header className="bg-[#C8161D] px-4 py-3 text-white shadow-sm sm:px-6">
+      <header className="shrink-0 bg-[#C8161D] px-4 py-3 text-white shadow-sm sm:px-6">
         <div className="mx-auto flex max-w-md items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <img
@@ -780,9 +819,10 @@ export function AuthGate({
         </div>
       </header>
 
-      {/* Main Centered Auth Card */}
-      <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center px-4 py-6">
-        <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
+      {/* Main Scrollable Auth Card */}
+      <main className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain touch-pan-y px-4 pt-5 pb-14 sm:pt-8">
+        <div className="mx-auto flex min-h-full w-full max-w-md flex-col">
+          <div className="my-auto w-full rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
           <div className="mb-5 flex flex-col items-center text-center">
             <img
               src="/demaadi-logo.png"
@@ -1528,6 +1568,7 @@ export function AuthGate({
               )}
             </>
           )}
+          </div>
         </div>
       </main>
     </div>

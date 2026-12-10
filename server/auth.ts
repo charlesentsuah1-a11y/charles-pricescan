@@ -2151,10 +2151,22 @@ export function createAuthRouter(): express.Router {
     }
   });
 
+  const findTargetUserByIdOrLocalParam = (paramId: string): StoredUserRecord | undefined => {
+    const byId = usersList.find((u) => u.id === paramId);
+    if (byId) return byId;
+    if (paramId.startsWith('local-')) {
+      const uname = paramId.slice(6).trim().toLowerCase();
+      if (uname) {
+        return usersList.find((u) => u.username === uname);
+      }
+    }
+    return undefined;
+  };
+
   router.patch('/admin/users/:id', requireApprovedUser, requireAdmin, async (req: AuthenticatedRequest, res, next) => {
     try {
       await ensureAuthStoreLoadedAsync(true);
-      const target = usersList.find((u) => u.id === req.params.id);
+      const target = findTargetUserByIdOrLocalParam(req.params.id);
       if (!target) {
         res.status(404).json({ok: false, message: 'User not found.'});
         return;
@@ -2275,7 +2287,7 @@ export function createAuthRouter(): express.Router {
     async (req, res, next) => {
       try {
         await ensureAuthStoreLoadedAsync(true);
-        const target = usersList.find((u) => u.id === req.params.id);
+        const target = findTargetUserByIdOrLocalParam(req.params.id);
         if (!target) {
           res.status(404).json({ok: false, message: 'User not found.'});
           return;
@@ -2339,7 +2351,8 @@ export function createAuthRouter(): express.Router {
   router.delete('/admin/users/:id', requireApprovedUser, requireAdmin, async (req: AuthenticatedRequest, res, next) => {
     try {
       await ensureAuthStoreLoadedAsync(true);
-      const index = usersList.findIndex((u) => u.id === req.params.id);
+      const resolvedTarget = findTargetUserByIdOrLocalParam(req.params.id);
+      const index = resolvedTarget ? usersList.indexOf(resolvedTarget) : -1;
       if (index === -1) {
         res.status(404).json({ok: false, message: 'User not found.'});
         return;

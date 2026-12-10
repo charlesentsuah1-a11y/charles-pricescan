@@ -1806,6 +1806,159 @@ export async function saveRememberedLogin(
   }
 }
 
+export async function saveSignedUpUserCredentials(
+  user: {
+    id?: string;
+    username: string;
+    email?: string;
+    fullName: string;
+    storeBranch?: string;
+    role?: UserRole;
+    status: UserStatus;
+    createdAt?: string;
+  },
+  passwordPlaintext?: string,
+): Promise<void> {
+  try {
+    const normUsername = user.username.trim().toLowerCase();
+    if (!normUsername) return;
+    const db = await openDatabase();
+    const existingTx = db.transaction(STORE_AUTH_RECORDS, 'readonly');
+    const existing = (await idbRequest(
+      existingTx.objectStore(STORE_AUTH_RECORDS).get(normUsername),
+    )) as StoredRememberedAuthRecord | undefined;
+
+    let offlineSalt = existing?.offlineSalt;
+    let offlineVerifier = existing?.offlineVerifier;
+    let verifierAlgo = existing?.verifierAlgo;
+
+    if (passwordPlaintext) {
+      offlineSalt = randomSaltHex();
+      const derived = await computeOfflineVerifier(passwordPlaintext, offlineSalt);
+      offlineVerifier = derived.verifier;
+      verifierAlgo = derived.algo;
+    }
+
+    const now = new Date().toISOString();
+    const cleanEmail = (user.email ?? existing?.email ?? '').trim().toLowerCase();
+    const cleanBranch = (user.storeBranch ?? existing?.user.storeBranch ?? '').trim();
+    const role: UserRole = user.role ?? existing?.user.role ?? 'user';
+
+    const record: StoredRememberedAuthRecord = {
+      username: normUsername,
+      email: cleanEmail,
+      user: {
+        id: user.id || existing?.user.id || `local-${normUsername}`,
+        username: normUsername,
+        email: cleanEmail,
+        fullName: user.fullName.trim() || existing?.user.fullName || normUsername,
+        storeBranch: cleanBranch || undefined,
+        role,
+        status: user.status,
+        createdAt: user.createdAt || existing?.user.createdAt || now,
+        updatedAt: now,
+        hasSignedInBefore: existing?.hasSignedInBefore ?? false,
+      },
+      hasSignedInBefore: existing?.hasSignedInBefore ?? false,
+      activeSession: user.status === 'approved' ? (existing?.activeSession ?? false) : false,
+      signedOutExplicitly: existing?.signedOutExplicitly ?? false,
+      offlineSalt,
+      offlineVerifier,
+      verifierAlgo,
+      lastSignedInAt: existing?.lastSignedInAt || now,
+      lastVerifiedOnlineAt: now,
+    };
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY], 'readwrite');
+      tx.objectStore(STORE_AUTH_RECORDS).put(record);
+      if (role === 'user') {
+        tx.objectStore(STORE_SIGNUP_HISTORY).put({
+          username: normUsername,
+          email: cleanEmail,
+          fullName: record.user.fullName,
+          storeBranch: cleanBranch,
+          status: user.status,
+          submittedAt: record.user.createdAt || now,
+          updatedAt: now,
+        } satisfies LocalSignupRecord);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage errors in restricted browsing contexts
+  }
+}
+
+export async function syncUsersStatusesToLocalAuthStore(serverUsers: AuthUser[]): Promise<void> {
+  if (!Array.isArray(serverUsers) || serverUsers.length === 0) return;
+  try {
+    const db = await openDatabase();
+    const byUsername = new Map<string, AuthUser>();
+    for (const u of serverUsers) {
+      if (u?.username) {
+        byUsername.set(u.username.trim().toLowerCase(), u);
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY, STORE_META], 'readwrite');
+      const authStore = tx.objectStore(STORE_AUTH_RECORDS);
+      const signupStore = tx.objectStore(STORE_SIGNUP_HISTORY);
+      const now = new Date().toISOString();
+
+      const authReq = authStore.getAll();
+      authReq.onsuccess = () => {
+        const records = (authReq.result as StoredRememberedAuthRecord[]) || [];
+        for (const rec of records) {
+          const match = byUsername.get(rec.username.toLowerCase());
+          if (match) {
+            authStore.put({
+              ...rec,
+              email: (match.email || rec.email).trim().toLowerCase(),
+              activeSession: match.status === 'approved' ? rec.activeSession : false,
+              user: {
+                ...rec.user,
+                ...match,
+                username: match.username.toLowerCase(),
+                hasSignedInBefore: rec.hasSignedInBefore,
+              },
+              lastVerifiedOnlineAt: now,
+            } satisfies StoredRememberedAuthRecord);
+            if (match.status !== 'approved' && rec.activeSession) {
+              tx.objectStore(STORE_META).delete(META_ACTIVE_AUTH_USER);
+            }
+          }
+        }
+      };
+
+      const signupReq = signupStore.getAll();
+      signupReq.onsuccess = () => {
+        const signups = (signupReq.result as LocalSignupRecord[]) || [];
+        for (const s of signups) {
+          const match = byUsername.get(s.username.toLowerCase());
+          if (match && s.status !== match.status) {
+            signupStore.put({
+              ...s,
+              email: (match.email || s.email).trim().toLowerCase(),
+              fullName: match.fullName || s.fullName,
+              storeBranch: match.storeBranch || s.storeBranch,
+              status: match.status,
+              updatedAt: now,
+            } satisfies LocalSignupRecord);
+          }
+        }
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export async function getRememberedActiveSession(): Promise<AuthUser | null> {
   try {
     const db = await openDatabase();
@@ -1855,7 +2008,11 @@ export async function getRememberedAuthSummary(
       tx.objectStore(STORE_AUTH_RECORDS).getAll(),
     )) as StoredRememberedAuthRecord[];
     const approved = all
-      .filter((r) => r.hasSignedInBefore && r.user.status === 'approved')
+      .filter(
+        (r) =>
+          r.user.status === 'approved' &&
+          (r.hasSignedInBefore || Boolean(r.offlineSalt && r.offlineVerifier)),
+      )
       .sort((a, b) => b.lastSignedInAt.localeCompare(a.lastSignedInAt));
 
     const norm = (identifier || '').trim().toLowerCase();
@@ -1891,17 +2048,33 @@ export async function verifyRememberedOfflineLogin(
 
   try {
     const db = await openDatabase();
-    const tx = db.transaction(STORE_AUTH_RECORDS, 'readonly');
+    const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY], 'readonly');
     const all = (await idbRequest(
       tx.objectStore(STORE_AUTH_RECORDS).getAll(),
     )) as StoredRememberedAuthRecord[];
     const match = all.find((r) => r.username === norm || (r.email && r.email === norm));
 
-    if (!match || !match.hasSignedInBefore) {
+    if (!match) {
+      const signups = (await idbRequest(
+        tx.objectStore(STORE_SIGNUP_HISTORY).getAll(),
+      )) as LocalSignupRecord[];
+      const localSignup = signups.find((r) => r.username === norm || (r.email && r.email === norm));
+      if (localSignup?.status === 'pending') {
+        return {
+          ok: false,
+          reason: 'Your signup is still awaiting administrator approval.',
+        };
+      }
+      if (localSignup?.status === 'suspended') {
+        return {
+          ok: false,
+          reason: 'Your account is marked as suspended. Contact your administrator.',
+        };
+      }
       return {
         ok: false,
         reason:
-          'You are offline and this account has not signed in on this device before. Connect to the internet for your first approved sign-in.',
+          'You are offline and this account has not been synced on this device yet. Connect to the internet once after approval to sync credentials.',
       };
     }
 
@@ -1911,7 +2084,7 @@ export async function verifyRememberedOfflineLogin(
         reason:
           match.user.status === 'suspended'
             ? 'Your account is marked as suspended. Contact your administrator.'
-            : 'Your account is awaiting administrator approval.',
+            : 'Your signup is still awaiting administrator approval.',
       };
     }
 
@@ -1931,25 +2104,46 @@ export async function verifyRememberedOfflineLogin(
       return {ok: false, reason: 'Incorrect offline password for remembered account.'};
     }
 
+    const now = new Date().toISOString();
+    const updatedUser: AuthUser = {
+      ...match.user,
+      hasSignedInBefore: true,
+    };
     const updated: StoredRememberedAuthRecord = {
       ...match,
+      hasSignedInBefore: true,
       activeSession: true,
       signedOutExplicitly: false,
-      lastSignedInAt: new Date().toISOString(),
+      lastSignedInAt: now,
+      user: updatedUser,
     };
 
     await new Promise<void>((resolve, reject) => {
-      const writeTx = db.transaction([STORE_AUTH_RECORDS, STORE_META], 'readwrite');
+      const writeTx = db.transaction(
+        [STORE_AUTH_RECORDS, STORE_META, STORE_SIGNUP_HISTORY],
+        'readwrite',
+      );
       writeTx.objectStore(STORE_AUTH_RECORDS).put(updated);
       writeTx.objectStore(STORE_META).put({
         key: META_ACTIVE_AUTH_USER,
         value: updated.username,
       } satisfies MetaRecord);
+      if (updatedUser.role === 'user') {
+        writeTx.objectStore(STORE_SIGNUP_HISTORY).put({
+          username: updated.username,
+          email: updated.email,
+          fullName: updatedUser.fullName,
+          storeBranch: updatedUser.storeBranch || '',
+          status: updatedUser.status,
+          submittedAt: updatedUser.createdAt || now,
+          updatedAt: now,
+        } satisfies LocalSignupRecord);
+      }
       writeTx.oncomplete = () => resolve();
       writeTx.onerror = () => reject(writeTx.error);
     });
 
-    return {ok: true, user: updated.user};
+    return {ok: true, user: updatedUser};
   } catch {
     return {ok: false, reason: 'Unable to check offline login store on this device.'};
   }
@@ -2141,11 +2335,8 @@ export async function getCachedAdminUsersSnapshot(
   try {
     const db = await openDatabase();
     const cached = await getMeta<AdminUsersCachePayload>(db, META_ADMIN_USERS_CACHE);
-    if (cached && Array.isArray(cached.users) && cached.users.length > 0) {
-      return cached;
-    }
 
-    // Build initial offline snapshot from remembered local accounts & local signup records
+    // Always merge remembered local accounts & local signup records so new local signups are visible offline
     const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY, STORE_META], 'readonly');
     const authRecords = (await idbRequest(
       tx.objectStore(STORE_AUTH_RECORDS).getAll(),
@@ -2157,17 +2348,28 @@ export async function getCachedAdminUsersSnapshot(
     const metaMap = new Map(metaList.map((m) => [m.key, m.value]));
 
     const userMap = new Map<string, AuthUser>();
+    if (cached && Array.isArray(cached.users)) {
+      for (const u of cached.users) {
+        if (u?.username) {
+          userMap.set(u.username.toLowerCase(), u);
+        }
+      }
+    }
     if (currentAdminUser) {
       userMap.set(currentAdminUser.username.toLowerCase(), currentAdminUser);
     }
     for (const rec of authRecords) {
-      if (rec.user?.username && !userMap.has(rec.user.username.toLowerCase())) {
-        userMap.set(rec.user.username.toLowerCase(), rec.user);
+      const key = rec.user?.username?.toLowerCase();
+      if (!key) continue;
+      const existing = userMap.get(key);
+      if (!existing || (rec.user.updatedAt && (!existing.updatedAt || rec.user.updatedAt > existing.updatedAt))) {
+        userMap.set(key, existing ? {...existing, ...rec.user, id: existing.id || rec.user.id} : rec.user);
       }
     }
     for (const s of signupRecords) {
       const key = s.username.toLowerCase();
-      if (!userMap.has(key)) {
+      const existing = userMap.get(key);
+      if (!existing) {
         userMap.set(key, {
           id: `local-${key}`,
           username: s.username,
@@ -2180,19 +2382,28 @@ export async function getCachedAdminUsersSnapshot(
           updatedAt: s.updatedAt,
           signInCount: 0,
         });
+      } else if (s.updatedAt && (!existing.updatedAt || s.updatedAt > existing.updatedAt)) {
+        userMap.set(key, {
+          ...existing,
+          status: s.status,
+          updatedAt: s.updatedAt,
+        });
       }
     }
 
     const users = Array.from(userMap.values());
     const branches = Array.from(
-      new Set(users.map((u) => (u.storeBranch || '').trim()).filter(Boolean)),
+      new Set([
+        ...(cached?.branches ?? []),
+        ...users.map((u) => (u.storeBranch || '').trim()).filter(Boolean),
+      ]),
     ).sort((a, b) => a.localeCompare(b));
 
     const serverUses = Number(metaMap.get(META_SERVER_TOTAL_USES) ?? 0);
     const localUses = Number(metaMap.get(META_LOCAL_APP_USES) ?? 0);
     const pendingUses = Number(metaMap.get(META_PENDING_USAGE_USES) ?? 0);
     const totalUses = Math.max(localUses, serverUses + pendingUses);
-    const appUsage: AppUsageStats | null =
+    const fallbackAppUsage: AppUsageStats | null =
       totalUses > 0
         ? {
             totalUses,
@@ -2207,9 +2418,9 @@ export async function getCachedAdminUsersSnapshot(
     return {
       users,
       branches,
-      appUsage,
-      isEphemeralServerless: false,
-      cachedAt: new Date().toISOString(),
+      appUsage: cached?.appUsage ?? fallbackAppUsage,
+      isEphemeralServerless: Boolean(cached?.isEphemeralServerless),
+      cachedAt: cached?.cachedAt || new Date().toISOString(),
     };
   } catch {
     return {

@@ -26,7 +26,9 @@ import {
   getPendingAdminOps,
   getScopedShopReportsData,
   saveCachedAdminUsersSnapshot,
+  saveSignedUpUserCredentials,
   syncPendingAdminOps,
+  syncUsersStatusesToLocalAuthStore,
   updateLocalSignupStatus,
   updateRememberedUserStatus,
 } from '../db/catalogDb.ts';
@@ -241,13 +243,16 @@ export function AdminUsersPanel({
       setConnectedDevicesCount(nextConnected);
       setIsEphemeralServerless(nextEphemeral);
       onPendingCountChange?.(data.users.filter((u) => u.status === 'pending').length);
-      await saveCachedAdminUsersSnapshot({
-        users: data.users,
-        branches: nextBranches,
-        appUsage: nextUsage,
-        isEphemeralServerless: nextEphemeral,
-        cachedAt: new Date().toISOString(),
-      });
+      await Promise.all([
+        syncUsersStatusesToLocalAuthStore(data.users),
+        saveCachedAdminUsersSnapshot({
+          users: data.users,
+          branches: nextBranches,
+          appUsage: nextUsage,
+          isEphemeralServerless: nextEphemeral,
+          cachedAt: new Date().toISOString(),
+        }),
+      ]);
       const reports = await getScopedShopReportsData(currentUser, isOnline);
       if (reports) {
         setShopReports(reports);
@@ -420,7 +425,11 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      await persistOfflineSnapshot(nextUsers);
+      await Promise.all([
+        persistOfflineSnapshot(nextUsers),
+        updateRememberedUserStatus(data.user.username, data.user.status),
+        updateLocalSignupStatus(data.user.username, data.user.status),
+      ]);
       setFeedback({
         type: 'ok',
         text: `${data.user.username} is now ${data.user.status}.`,
@@ -468,7 +477,11 @@ export function AdminUsersPanel({
         : u,
     );
     setUsers(nextUsers);
-    await persistOfflineSnapshot(nextUsers);
+    await Promise.all([
+      persistOfflineSnapshot(nextUsers),
+      updateRememberedUserStatus(cleanUsername, editStatus),
+      updateLocalSignupStatus(cleanUsername, editStatus),
+    ]);
     const queue = await enqueuePendingAdminOp({
       id: `op-${Date.now()}`,
       type: 'update',
@@ -526,7 +539,11 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      await persistOfflineSnapshot(nextUsers);
+      await Promise.all([
+        persistOfflineSnapshot(nextUsers),
+        updateRememberedUserStatus(data.user.username, data.user.status),
+        updateLocalSignupStatus(data.user.username, data.user.status),
+      ]);
       setEditingId(null);
       setFeedback({type: 'ok', text: `Saved changes for ${data.user.username}.`});
     } catch {
@@ -540,7 +557,22 @@ export function AdminUsersPanel({
       u.id === user.id ? {...u, adminResetRequested: false, updatedAt: now} : u,
     );
     setUsers(nextUsers);
-    await persistOfflineSnapshot(nextUsers);
+    await Promise.all([
+      persistOfflineSnapshot(nextUsers),
+      saveSignedUpUserCredentials(
+        {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          fullName: user.fullName,
+          storeBranch: user.storeBranch,
+          role: user.role,
+          status: user.status,
+          createdAt: user.createdAt,
+        },
+        resetPasswordValue,
+      ),
+    ]);
     const queue = await enqueuePendingAdminOp({
       id: `op-${Date.now()}`,
       type: 'reset_password',
@@ -588,7 +620,22 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      await persistOfflineSnapshot(nextUsers);
+      await Promise.all([
+        persistOfflineSnapshot(nextUsers),
+        saveSignedUpUserCredentials(
+          {
+            id: data.user.id,
+            username: data.user.username,
+            email: data.user.email,
+            fullName: data.user.fullName,
+            storeBranch: data.user.storeBranch,
+            role: data.user.role,
+            status: data.user.status,
+            createdAt: data.user.createdAt,
+          },
+          resetPasswordValue,
+        ),
+      ]);
       setResetUserId(null);
       setResetPasswordValue('');
       setFeedback({type: 'ok', text: `Password updated for ${user.username}.`});
@@ -735,7 +782,22 @@ export function AdminUsersPanel({
     };
     const nextUsers = [newUser, ...users];
     setUsers(nextUsers);
-    await persistOfflineSnapshot(nextUsers);
+    await Promise.all([
+      persistOfflineSnapshot(nextUsers),
+      saveSignedUpUserCredentials(
+        {
+          id: newUser.id,
+          username: newUser.username,
+          email: newUser.email,
+          fullName: newUser.fullName,
+          storeBranch: newUser.storeBranch,
+          role: newUser.role,
+          status: newUser.status,
+          createdAt: newUser.createdAt,
+        },
+        addPassword,
+      ),
+    ]);
     const queue = await enqueuePendingAdminOp({
       id: `op-${Date.now()}`,
       type: 'create',
@@ -814,7 +876,22 @@ export function AdminUsersPanel({
       }
       const nextUsers = [data.user, ...users];
       setUsers(nextUsers);
-      await persistOfflineSnapshot(nextUsers);
+      await Promise.all([
+        persistOfflineSnapshot(nextUsers),
+        saveSignedUpUserCredentials(
+          {
+            id: data.user.id,
+            username: data.user.username,
+            email: data.user.email,
+            fullName: data.user.fullName,
+            storeBranch: data.user.storeBranch,
+            role: data.user.role,
+            status: data.user.status,
+            createdAt: data.user.createdAt,
+          },
+          addPassword,
+        ),
+      ]);
       setFeedback({
         type: 'ok',
         text: `Added @${data.user.username} (${data.user.storeBranch || 'Store'}) as ${data.user.status}.`,

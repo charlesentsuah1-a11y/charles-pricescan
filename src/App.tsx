@@ -65,6 +65,7 @@ import {
   syncAppUsageWithServer,
   syncBarcodesSnapshot,
   syncPendingAdminOps,
+  syncUsersStatusesToLocalAuthStore,
   updateLocalSignupStatus,
   updateRememberedUserStatus,
 } from './db/catalogDb.ts';
@@ -754,13 +755,16 @@ export default function App() {
             setAdminApprovalAlert(null);
           }
 
-          await saveCachedAdminUsersSnapshot({
-            users: data.users,
-            branches: Array.isArray(data.branches) ? data.branches : [],
-            appUsage: data.appUsage ?? null,
-            isEphemeralServerless: Boolean(data.isEphemeralServerless),
-            cachedAt: new Date().toISOString(),
-          });
+          await Promise.all([
+            syncUsersStatusesToLocalAuthStore(data.users),
+            saveCachedAdminUsersSnapshot({
+              users: data.users,
+              branches: Array.isArray(data.branches) ? data.branches : [],
+              appUsage: data.appUsage ?? null,
+              isEphemeralServerless: Boolean(data.isEphemeralServerless),
+              cachedAt: new Date().toISOString(),
+            }),
+          ]);
         }
       } catch {
         // Ignore transient network error; cached snapshot remains available offline
