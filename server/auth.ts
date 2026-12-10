@@ -10,15 +10,23 @@ import {
   writeLocalOrTmpJson,
   writeRemoteJson,
 } from './remoteStore.ts';
+import {
+  DEFAULT_STORE_BRANCHES,
+  resolveKnownOrCustomBranch,
+} from '../src/constants/storeBranches.ts';
 import type {
   AppUsageStats,
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
+  LookupDataSource,
+  ShopLookupEntry,
+  ShopReportSummary,
+  ShopReportsResponse,
   UserRole,
   UserStatus,
-} from '../src/types/melcom.ts';
+} from '../src/types/catalog.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,17 +35,21 @@ const AUTH_STORE_OPTIONS = {
   primaryFilePath: AUTH_STORE_PATH,
   bundledSeedPaths: [path.resolve(process.cwd(), 'data/auth_store.json')],
   tmpFileName: 'auth_store.json',
-  kvKey: 'cake_stock_query:auth_store',
+  kvKey: 'demaadi:auth_store',
   githubDefaultPath: process.env.GITHUB_AUTH_PATH?.trim() || 'data/auth_store.json',
 };
 
 const ENV_SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
-const SESSION_COOKIE_NAME = 'cake_stock_session';
+const SESSION_COOKIE_NAME = 'demaadi_session';
 const TOKEN_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const RECOVERY_TTL_MS = 30 * 60 * 1000;
+const MAX_SHOP_RECENT_LOOKUPS = 40;
+const MAX_CONNECTED_DEVICES = 5000;
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,32}$/;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAC_ADDRESS_PATTERN = /^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/;
+const DEVICE_ID_PATTERN = /^[a-zA-Z0-9._:-]{6,80}$/;
 
 export interface StoredUserRecord {
   id: string;
@@ -62,6 +74,24 @@ export interface StoredUserRecord {
   recoveryCodeExpiresAt?: string;
 }
 
+export interface ConnectedDeviceRecord {
+  id: string;
+  macAddress?: string;
+  deviceType: 'mac' | 'device_id';
+  firstSeenAt: string;
+  lastSeenAt: string;
+  lastUsername?: string;
+  storeBranch?: string;
+}
+
+interface StoredShopReport {
+  storeBranch: string;
+  totalLookups: number;
+  totalBarcodesLinked: number;
+  lastActivityAt: string;
+  recentLookups: ShopLookupEntry[];
+}
+
 interface PersistedAuthStore {
   version: number;
   users: StoredUserRecord[];
@@ -70,6 +100,8 @@ interface PersistedAuthStore {
   envAdminDigest?: string;
   sessionSecret?: string;
   appUsage?: AppUsageStats;
+  shopReports?: Record<string, StoredShopReport>;
+  connectedDevices?: Record<string, ConnectedDeviceRecord>;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -82,16 +114,24 @@ interface TokenPayload {
   ver: number;
   jti: string;
   exp: number;
+  uname?: string;
+  role?: UserRole;
+  status?: UserStatus;
+  branch?: string;
+  fname?: string;
+  email?: string;
 }
 
 let storeLoaded = false;
 let lastRemoteSyncAt = 0;
 let remoteLoadInFlight: Promise<void> | null = null;
 let usersList: StoredUserRecord[] = [];
-let knownBranches: string[] = [];
+let knownBranches: string[] = [...DEFAULT_STORE_BRANCHES];
 let lastSignupBranch = '';
 let envAdminDigest = '';
 let fallbackSessionSecret = '';
+let shopReportsMap: Record<string, StoredShopReport> = {};
+let connectedDevicesMap: Record<string, ConnectedDeviceRecord> = {};
 let appUsageState: AppUsageStats = {
   totalUses: 0,
   totalLookups: 0,
@@ -102,15 +142,21 @@ let remoteUsageSyncTimer: ReturnType<typeof setTimeout> | null = null;
 const revokedJtis = new Set<string>();
 const rateBuckets = new Map<string, {count: number; resetAt: number}>();
 
+function getDeterministicSessionFallback(): string {
+  const seed =
+    process.env.VERCEL_PROJECT_ID?.trim() ||
+    process.env.APP_URL?.trim() ||
+    process.env.ADMIN_USERNAME?.trim() ||
+    'demaadi-stock-query-session-v1';
+  return crypto.createHash('sha256').update(`demaadi:${seed}`).digest('hex');
+}
+
 function getSessionSecret(): string {
   if (ENV_SESSION_SECRET) {
     return ENV_SESSION_SECRET;
   }
   if (!fallbackSessionSecret) {
-    fallbackSessionSecret = crypto.randomBytes(32).toString('hex');
-    if (storeLoaded) {
-      persistAuthStore();
-    }
+    fallbackSessionSecret = getDeterministicSessionFallback();
   }
   return fallbackSessionSecret;
 }
@@ -174,6 +220,12 @@ function signToken(user: StoredUserRecord): {token: string; expiresAt: string} {
     ver: user.tokenVersion,
     jti: crypto.randomBytes(16).toString('hex'),
     exp,
+    uname: user.username,
+    role: user.role,
+    status: user.status,
+    branch: user.storeBranch,
+    fname: user.fullName,
+    email: user.email,
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
@@ -346,8 +398,15 @@ function verifyCookieMutationOrigin(req: Request): boolean {
 }
 
 function normalizeBranchName(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  return raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+  return resolveKnownOrCustomBranch(raw);
+}
+
+function seedDefaultBranches(): void {
+  for (const branch of DEFAULT_STORE_BRANCHES) {
+    if (!knownBranches.some((b) => b.toLowerCase() === branch.toLowerCase())) {
+      knownBranches.push(branch);
+    }
+  }
 }
 
 function registerKnownBranch(branchName: string, markAsLatest = true): string {
@@ -364,6 +423,130 @@ function registerKnownBranch(branchName: string, markAsLatest = true): string {
   return canonical;
 }
 
+function extractClientDeviceInfo(req: Request): {
+  id: string;
+  macAddress?: string;
+  deviceType: 'mac' | 'device_id';
+} | null {
+  const rawMac = typeof req.headers['x-client-mac'] === 'string' ? req.headers['x-client-mac'].trim() : '';
+  if (rawMac && MAC_ADDRESS_PATTERN.test(rawMac)) {
+    const normalizedMac = rawMac.replace(/-/g, ':').toUpperCase();
+    return {
+      id: `mac:${normalizedMac}`,
+      macAddress: normalizedMac,
+      deviceType: 'mac',
+    };
+  }
+
+  const headerDeviceId =
+    typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : '';
+  const bodyDeviceId =
+    req.body && typeof req.body === 'object' && typeof (req.body as {deviceId?: unknown}).deviceId === 'string'
+      ? String((req.body as {deviceId: string}).deviceId).trim()
+      : '';
+  const rawDeviceId = headerDeviceId || bodyDeviceId;
+  if (rawDeviceId && DEVICE_ID_PATTERN.test(rawDeviceId)) {
+    return {
+      id: rawDeviceId,
+      deviceType: 'device_id',
+    };
+  }
+  return null;
+}
+
+function recordConnectedDevice(
+  req: Request,
+  user?: Pick<StoredUserRecord, 'username' | 'storeBranch'>,
+): boolean {
+  ensureAuthStoreLoaded();
+  const info = extractClientDeviceInfo(req);
+  if (!info) {
+    return false;
+  }
+
+  const now = new Date().toISOString();
+  const existing = connectedDevicesMap[info.id];
+  const branch = user?.storeBranch ? normalizeBranchName(user.storeBranch) : existing?.storeBranch;
+  const username = user?.username || existing?.lastUsername;
+
+  if (existing) {
+    const prevMs = new Date(existing.lastSeenAt).getTime();
+    const metadataChanged =
+      (username && existing.lastUsername !== username) ||
+      (branch && existing.storeBranch !== branch) ||
+      (info.macAddress && existing.macAddress !== info.macAddress);
+
+    if (!metadataChanged && !Number.isNaN(prevMs) && Date.now() - prevMs < 60_000) {
+      return false;
+    }
+
+    connectedDevicesMap[info.id] = {
+      ...existing,
+      macAddress: info.macAddress ?? existing.macAddress,
+      deviceType: info.macAddress ? 'mac' : existing.deviceType,
+      lastSeenAt: now,
+      lastUsername: username,
+      storeBranch: branch,
+    };
+    return true;
+  }
+
+  const keys = Object.keys(connectedDevicesMap);
+  if (keys.length >= MAX_CONNECTED_DEVICES) {
+    let oldestKey = keys[0];
+    let oldestTime = connectedDevicesMap[oldestKey]?.lastSeenAt || '';
+    for (const k of keys) {
+      const t = connectedDevicesMap[k]?.lastSeenAt || '';
+      if (t < oldestTime) {
+        oldestTime = t;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey) {
+      delete connectedDevicesMap[oldestKey];
+    }
+  }
+
+  connectedDevicesMap[info.id] = {
+    id: info.id,
+    macAddress: info.macAddress,
+    deviceType: info.deviceType,
+    firstSeenAt: now,
+    lastSeenAt: now,
+    lastUsername: username,
+    storeBranch: branch,
+  };
+  return true;
+}
+
+function getConnectedDevicesCount(): number {
+  ensureAuthStoreLoaded();
+  return Object.keys(connectedDevicesMap).length;
+}
+
+function shopKeyForBranch(branchName: string): string {
+  return normalizeBranchName(branchName).toLowerCase();
+}
+
+function getOrCreateShopReport(branchName: string): StoredShopReport | null {
+  const canonical = normalizeBranchName(branchName);
+  if (!canonical) return null;
+  const key = canonical.toLowerCase();
+  const existing = shopReportsMap[key];
+  if (existing) {
+    return existing;
+  }
+  const created: StoredShopReport = {
+    storeBranch: canonical,
+    totalLookups: 0,
+    totalBarcodesLinked: 0,
+    lastActivityAt: '',
+    recentLookups: [],
+  };
+  shopReportsMap[key] = created;
+  return created;
+}
+
 function applyLoadedAuthStoreJson(raw: string | null): void {
   if (!raw) {
     return;
@@ -376,6 +559,7 @@ function applyLoadedAuthStoreJson(raw: string | null): void {
           Boolean(u && typeof u.id === 'string' && typeof u.username === 'string'),
       );
     }
+    seedDefaultBranches();
     if (Array.isArray(parsed.knownBranches)) {
       for (const b of parsed.knownBranches) {
         registerKnownBranch(b, false);
@@ -383,7 +567,7 @@ function applyLoadedAuthStoreJson(raw: string | null): void {
     }
     for (const u of usersList) {
       if (u.storeBranch) {
-        registerKnownBranch(u.storeBranch, false);
+        u.storeBranch = registerKnownBranch(u.storeBranch, false) || u.storeBranch;
       }
     }
     if (typeof parsed.lastSignupBranch === 'string' && parsed.lastSignupBranch.trim()) {
@@ -394,6 +578,72 @@ function applyLoadedAuthStoreJson(raw: string | null): void {
     }
     if (typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32) {
       fallbackSessionSecret = parsed.sessionSecret;
+    }
+    if (parsed.shopReports && typeof parsed.shopReports === 'object') {
+      for (const report of Object.values(parsed.shopReports)) {
+        if (!report || typeof report.storeBranch !== 'string') continue;
+        const canonical = registerKnownBranch(report.storeBranch, false);
+        const key = canonical.toLowerCase();
+        if (!key) continue;
+        const existing = shopReportsMap[key];
+        const incomingLookups = Array.isArray(report.recentLookups)
+          ? report.recentLookups.filter(
+              (entry): entry is ShopLookupEntry =>
+                Boolean(entry && typeof entry.id === 'string' && typeof entry.itemCode === 'string'),
+            )
+          : [];
+        if (!existing) {
+          shopReportsMap[key] = {
+            storeBranch: canonical,
+            totalLookups: Math.max(0, Number(report.totalLookups) || 0),
+            totalBarcodesLinked: Math.max(0, Number(report.totalBarcodesLinked) || 0),
+            lastActivityAt: typeof report.lastActivityAt === 'string' ? report.lastActivityAt : '',
+            recentLookups: incomingLookups.slice(0, MAX_SHOP_RECENT_LOOKUPS),
+          };
+        } else {
+          const seenIds = new Set(existing.recentLookups.map((l) => l.id));
+          const mergedLookups = [...existing.recentLookups];
+          for (const item of incomingLookups) {
+            if (!seenIds.has(item.id)) {
+              seenIds.add(item.id);
+              mergedLookups.push(item);
+            }
+          }
+          mergedLookups.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
+          existing.totalLookups = Math.max(
+            existing.totalLookups,
+            Number(report.totalLookups) || 0,
+          );
+          existing.totalBarcodesLinked = Math.max(
+            existing.totalBarcodesLinked,
+            Number(report.totalBarcodesLinked) || 0,
+          );
+          if (report.lastActivityAt && report.lastActivityAt > existing.lastActivityAt) {
+            existing.lastActivityAt = report.lastActivityAt;
+          }
+          existing.recentLookups = mergedLookups.slice(0, MAX_SHOP_RECENT_LOOKUPS);
+        }
+      }
+    }
+    if (parsed.connectedDevices && typeof parsed.connectedDevices === 'object') {
+      for (const [id, rec] of Object.entries(parsed.connectedDevices)) {
+        if (!rec || typeof rec.id !== 'string' || typeof rec.lastSeenAt !== 'string') continue;
+        const existing = connectedDevicesMap[id];
+        if (!existing || rec.lastSeenAt > existing.lastSeenAt) {
+          connectedDevicesMap[id] = {
+            id: rec.id,
+            macAddress: typeof rec.macAddress === 'string' ? rec.macAddress : existing?.macAddress,
+            deviceType: rec.deviceType === 'mac' ? 'mac' : 'device_id',
+            firstSeenAt:
+              existing && existing.firstSeenAt < rec.firstSeenAt
+                ? existing.firstSeenAt
+                : rec.firstSeenAt || rec.lastSeenAt,
+            lastSeenAt: rec.lastSeenAt,
+            lastUsername: rec.lastUsername || existing?.lastUsername,
+            storeBranch: rec.storeBranch || existing?.storeBranch,
+          };
+        }
+      }
     }
     if (parsed.appUsage && typeof parsed.appUsage === 'object') {
       const nextUses = Math.max(appUsageState.totalUses, Number(parsed.appUsage.totalUses) || 0);
@@ -432,22 +682,24 @@ function ensureAuthStoreLoaded(): void {
     return;
   }
   storeLoaded = true;
+  knownBranches = [...DEFAULT_STORE_BRANCHES];
   try {
     const raw = readLocalOrTmpJson(AUTH_STORE_OPTIONS);
     applyLoadedAuthStoreJson(raw);
   } catch {
     usersList = [];
-    knownBranches = [];
+    knownBranches = [...DEFAULT_STORE_BRANCHES];
     lastSignupBranch = '';
     envAdminDigest = '';
   }
+  seedDefaultBranches();
   if (!ENV_SESSION_SECRET && !fallbackSessionSecret) {
-    fallbackSessionSecret = crypto.randomBytes(32).toString('hex');
+    fallbackSessionSecret = getDeterministicSessionFallback();
   }
   syncEnvAdminOverride();
 }
 
-async function ensureAuthStoreLoadedAsync(forceRefresh = false): Promise<void> {
+export async function ensureAuthStoreLoadedAsync(forceRefresh = false): Promise<void> {
   ensureAuthStoreLoaded();
   const mode = getActivePersistenceMode(AUTH_STORE_OPTIONS.githubDefaultPath);
   if (mode === 'file' && lastRemoteSyncAt > 0 && !forceRefresh) {
@@ -488,6 +740,8 @@ function serializeAuthStore(): string {
     envAdminDigest: envAdminDigest || undefined,
     sessionSecret: fallbackSessionSecret || undefined,
     appUsage: appUsageState,
+    shopReports: shopReportsMap,
+    connectedDevices: connectedDevicesMap,
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -532,6 +786,7 @@ export function getAppUsageSummary(userId?: string): AppUsageStats {
     totalUses: appUsageState.totalUses,
     totalLookups: appUsageState.totalLookups,
     totalSignIns: appUsageState.totalSignIns,
+    connectedDevicesCount: getConnectedDevicesCount(),
     userUses: user ? (user.useCount ?? user.signInCount ?? 0) : undefined,
     updatedAt: appUsageState.updatedAt,
   };
@@ -575,6 +830,189 @@ export async function recordAppUsageEvent(
   }
 
   return getAppUsageSummary(userId);
+}
+
+export function recordShopLookupDetail(params: {
+  storeBranch?: string;
+  itemCode: string;
+  itemName: string;
+  barcode?: string;
+  sellingPrice: string;
+  shopQty: string;
+  dataSource: LookupDataSource;
+  username: string;
+}): void {
+  ensureAuthStoreLoaded();
+  const branch = normalizeBranchName(params.storeBranch || '');
+  if (!branch) return;
+
+  const canonical = registerKnownBranch(branch, false);
+  const report = getOrCreateShopReport(canonical);
+  if (!report) return;
+
+  const now = new Date().toISOString();
+  const entry: ShopLookupEntry = {
+    id: `${params.itemCode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    storeBranch: canonical,
+    itemCode: params.itemCode,
+    itemName: params.itemName || params.itemCode,
+    barcode: params.barcode,
+    sellingPrice: params.sellingPrice || '',
+    shopQty: params.shopQty || '0',
+    dataSource: params.dataSource,
+    username: params.username || 'staff',
+    checkedAt: now,
+  };
+
+  report.totalLookups += 1;
+  report.lastActivityAt = now;
+  report.recentLookups = [
+    entry,
+    ...report.recentLookups.filter(
+      (prev) => !(prev.itemCode === entry.itemCode && prev.username === entry.username),
+    ),
+  ].slice(0, MAX_SHOP_RECENT_LOOKUPS);
+
+  persistAuthStore();
+  scheduleRemoteUsagePersist();
+}
+
+export function recordShopBarcodeLinkEvent(storeBranch: string | undefined, count = 1): void {
+  ensureAuthStoreLoaded();
+  const branch = normalizeBranchName(storeBranch || '');
+  if (!branch) return;
+  const canonical = registerKnownBranch(branch, false);
+  const report = getOrCreateShopReport(canonical);
+  if (!report) return;
+
+  const safeCount = Math.max(1, Math.min(500, Math.floor(count)));
+  report.totalBarcodesLinked += safeCount;
+  report.lastActivityAt = new Date().toISOString();
+  persistAuthStore();
+  scheduleRemoteUsagePersist();
+}
+
+export function recordOfflineShopLookups(
+  storeBranch: string | undefined,
+  lookupsDelta: number,
+): void {
+  ensureAuthStoreLoaded();
+  const branch = normalizeBranchName(storeBranch || '');
+  if (!branch || lookupsDelta <= 0) return;
+  const canonical = registerKnownBranch(branch, false);
+  const report = getOrCreateShopReport(canonical);
+  if (!report) return;
+
+  report.totalLookups += Math.max(0, Math.min(10000, Math.floor(lookupsDelta)));
+  report.lastActivityAt = new Date().toISOString();
+  persistAuthStore();
+}
+
+export function getScopedShopReports(
+  user: StoredUserRecord,
+  requestedBranch?: string,
+): ShopReportsResponse {
+  ensureAuthStoreLoaded();
+  const isAdmin = user.role === 'admin';
+  const userBranch = normalizeBranchName(user.storeBranch || '') || 'Head Office / Unassigned';
+  const targetBranchFilter = isAdmin ? normalizeBranchName(requestedBranch || '') : userBranch;
+
+  const summariesByKey = new Map<string, ShopReportSummary>();
+
+  const ensureSummary = (branchName: string): ShopReportSummary => {
+    const key = shopKeyForBranch(branchName);
+    const existing = summariesByKey.get(key);
+    if (existing) return existing;
+    const stored = shopReportsMap[key];
+    const next: ShopReportSummary = {
+      storeBranch: stored?.storeBranch || branchName,
+      userCount: 0,
+      approvedUserCount: 0,
+      pendingUserCount: 0,
+      totalSignIns: 0,
+      totalUses: 0,
+      totalLookups: stored?.totalLookups ?? 0,
+      totalBarcodesLinked: stored?.totalBarcodesLinked ?? 0,
+      lastActivityAt: stored?.lastActivityAt ?? '',
+      recentLookups: stored?.recentLookups ?? [],
+    };
+    summariesByKey.set(key, next);
+    return next;
+  };
+
+  if (isAdmin) {
+    for (const branch of knownBranches) {
+      ensureSummary(branch);
+    }
+    for (const stored of Object.values(shopReportsMap)) {
+      ensureSummary(stored.storeBranch);
+    }
+  } else {
+    ensureSummary(userBranch);
+  }
+
+  let companyTotalLookups = 0;
+  let companyTotalBarcodesLinked = 0;
+  const activeBranchesSet = new Set<string>();
+
+  for (const stored of Object.values(shopReportsMap)) {
+    companyTotalLookups += stored.totalLookups;
+    companyTotalBarcodesLinked += stored.totalBarcodesLinked;
+    if (stored.totalLookups > 0 || stored.totalBarcodesLinked > 0) {
+      activeBranchesSet.add(shopKeyForBranch(stored.storeBranch));
+    }
+  }
+  companyTotalLookups = Math.max(companyTotalLookups, appUsageState.totalLookups);
+
+  for (const u of usersList) {
+    const branch = normalizeBranchName(u.storeBranch || '');
+    if (!branch) continue;
+    const key = shopKeyForBranch(branch);
+    if (u.status === 'approved') {
+      activeBranchesSet.add(key);
+    }
+    if (!isAdmin && key !== shopKeyForBranch(userBranch)) {
+      continue;
+    }
+    const summary = ensureSummary(branch);
+    summary.userCount += 1;
+    if (u.status === 'approved') summary.approvedUserCount += 1;
+    if (u.status === 'pending') summary.pendingUserCount += 1;
+    summary.totalSignIns += u.signInCount ?? (u.lastLoginAt ? 1 : 0);
+    summary.totalUses += u.useCount ?? u.signInCount ?? 0;
+    const uActivity = u.lastUsedAt || u.lastLoginAt || '';
+    if (uActivity && uActivity > summary.lastActivityAt) {
+      summary.lastActivityAt = uActivity;
+    }
+  }
+
+  let shops = Array.from(summariesByKey.values());
+  if (!isAdmin) {
+    shops = shops.filter(
+      (s) => shopKeyForBranch(s.storeBranch) === shopKeyForBranch(userBranch),
+    );
+  } else if (targetBranchFilter) {
+    const filterKey = shopKeyForBranch(targetBranchFilter);
+    shops = shops.filter((s) => shopKeyForBranch(s.storeBranch) === filterKey);
+  }
+
+  shops.sort((a, b) => {
+    const activityDiff =
+      b.totalLookups + b.totalUses + b.userCount - (a.totalLookups + a.totalUses + a.userCount);
+    if (activityDiff !== 0) return activityDiff;
+    return a.storeBranch.localeCompare(b.storeBranch);
+  });
+
+  return {
+    scope: isAdmin ? 'all' : 'shop',
+    userBranch,
+    companyUsage: getAppUsageSummary(user.id),
+    companyTotalBranchesActive: Math.max(1, activeBranchesSet.size),
+    companyTotalLookups,
+    companyTotalBarcodesLinked,
+    shops,
+    generatedAt: new Date().toISOString(),
+  };
 }
 
 function toPublicUser(user: StoredUserRecord): AuthUser {
@@ -717,8 +1155,8 @@ async function sendRecoveryEmailIfConfigured(
       body: JSON.stringify({
         from,
         to: [toEmail],
-        subject: "CAKE's Stock Query Account Recovery Code",
-        text: `Hello ${username},\n\nYour account recovery code is: ${code}\n\nThis code expires in 30 minutes. If you did not request this, contact your administrator.`,
+        subject: 'Demaadi Account Recovery Code',
+        text: `Hello ${username},\n\nYour Demaadi account recovery code is: ${code}\n\nThis code expires in 30 minutes. If you did not request this, contact your administrator.`,
       }),
       signal: AbortSignal.timeout(5000),
     });
@@ -748,8 +1186,30 @@ export async function requireApprovedUser(
       return;
     }
 
-    const user = usersList.find((u) => u.id === payload.uid);
-    if (!user || user.tokenVersion !== payload.ver) {
+    let user = usersList.find((u) => u.id === payload.uid);
+    if (!user && payload.uname && payload.uname === getEnvAdminUsername() && getEnvAdminPassword()) {
+      user = ensureEnvAdminRecord() ?? undefined;
+    }
+
+    const persistenceMode = getActivePersistenceMode(AUTH_STORE_OPTIONS.githubDefaultPath);
+    if (!user && Boolean(process.env.VERCEL) && persistenceMode === 'file' && payload.status === 'approved' && payload.uname) {
+      const now = new Date().toISOString();
+      user = {
+        id: payload.uid,
+        username: payload.uname,
+        email: payload.email || '',
+        fullName: payload.fname || payload.uname,
+        storeBranch: payload.branch,
+        role: payload.role === 'admin' ? 'admin' : 'user',
+        status: 'approved',
+        passwordHash: '',
+        tokenVersion: payload.ver,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    if (!user) {
       res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in again.'});
       return;
     }
@@ -764,6 +1224,19 @@ export async function requireApprovedUser(
             : 'Your account is waiting for admin approval.',
       });
       return;
+    }
+
+    if (
+      usersList.some((u) => u.id === user!.id) &&
+      user.tokenVersion !== payload.ver
+    ) {
+      res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in again.'});
+      return;
+    }
+
+    if (recordConnectedDevice(req, user)) {
+      persistAuthStore();
+      scheduleRemoteUsagePersist();
     }
 
     req.authUser = user;
@@ -801,8 +1274,12 @@ export function createAuthRouter(): express.Router {
     }
   });
 
-  router.get('/auth/status', (_req, res) => {
+  router.get('/auth/status', (req, res) => {
     ensureAuthStoreLoaded();
+    if (recordConnectedDevice(req)) {
+      persistAuthStore();
+      scheduleRemoteUsagePersist();
+    }
     const envPass = getEnvAdminPassword();
     const envOverride = Boolean(envPass);
     const bootstrapRequired = !envOverride && !hasAnyAdmin();
@@ -816,7 +1293,7 @@ export function createAuthRouter(): express.Router {
       emailDeliveryConfigured,
       envAdminOverride: envOverride,
       availableBranches: knownBranches,
-      defaultBranch: lastSignupBranch || knownBranches[0] || '',
+      defaultBranch: '',
     } satisfies AuthStatusResponse);
   });
 
@@ -904,6 +1381,7 @@ export function createAuthRouter(): express.Router {
       updatedAt: now,
     };
     usersList.push(adminUser);
+    recordConnectedDevice(req, adminUser);
     await persistAuthStoreAsync();
 
     const {token, expiresAt} = signToken(adminUser);
@@ -1031,6 +1509,7 @@ export function createAuthRouter(): express.Router {
     };
 
     usersList.push(newUser);
+    recordConnectedDevice(req, newUser);
     await persistAuthStoreAsync();
 
       res.status(201).json({
@@ -1160,6 +1639,7 @@ export function createAuthRouter(): express.Router {
         totalSignIns: appUsageState.totalSignIns + 1,
         updatedAt: now,
       };
+      recordConnectedDevice(req, envAdminUser);
       await persistAuthStoreAsync();
       const {token, expiresAt} = signToken(envAdminUser);
       setSessionCookie(req, res, token);
@@ -1211,6 +1691,7 @@ export function createAuthRouter(): express.Router {
       totalSignIns: appUsageState.totalSignIns + 1,
       updatedAt: now,
     };
+    recordConnectedDevice(req, user);
     await persistAuthStoreAsync();
 
     const {token, expiresAt} = signToken(user);
@@ -1247,7 +1728,28 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      const user = usersList.find((u) => u.id === payload.uid);
+      let user = usersList.find((u) => u.id === payload.uid);
+      if (!user && payload.uname && payload.uname === getEnvAdminUsername() && getEnvAdminPassword()) {
+        user = ensureEnvAdminRecord() ?? undefined;
+      }
+      const persistenceMode = getActivePersistenceMode(AUTH_STORE_OPTIONS.githubDefaultPath);
+      if (!user && Boolean(process.env.VERCEL) && persistenceMode === 'file' && payload.status === 'approved' && payload.uname) {
+        const now = new Date().toISOString();
+        user = {
+          id: payload.uid,
+          username: payload.uname,
+          email: payload.email || '',
+          fullName: payload.fname || payload.uname,
+          storeBranch: payload.branch,
+          role: payload.role === 'admin' ? 'admin' : 'user',
+          status: 'approved',
+          passwordHash: '',
+          tokenVersion: payload.ver,
+          createdAt: now,
+          updatedAt: now,
+        };
+      }
+
       if (!user) {
         clearSessionCookie(req, res);
         res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in.'});
@@ -1267,7 +1769,7 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (user.tokenVersion !== payload.ver) {
+      if (usersList.some((u) => u.id === user!.id) && user.tokenVersion !== payload.ver) {
         clearSessionCookie(req, res);
         res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in.'});
         return;
@@ -1282,6 +1784,7 @@ export function createAuthRouter(): express.Router {
         totalSignIns: appUsageState.totalSignIns + 1,
         updatedAt: now,
       };
+      recordConnectedDevice(req, user);
       persistAuthStore();
       scheduleRemoteUsagePersist();
 
@@ -1555,6 +2058,7 @@ export function createAuthRouter(): express.Router {
         persistenceMode,
         isEphemeralServerless: Boolean(process.env.VERCEL) && persistenceMode === 'file',
         appUsage: getAppUsageSummary(),
+        connectedDevicesCount: getConnectedDevicesCount(),
       });
     } catch (err) {
       next(err);

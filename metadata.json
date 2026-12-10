@@ -1,6 +1,6 @@
 {
-  "name": "Melcom PriceScan",
-  "description": "See-through barcode scanner and item code lookup app for item.melcom.com with offline catalog support and instant Scan and Clear controls.",
+  "name": "Demaadi",
+  "description": "Offline-ready barcode scanner and shop stock lookup app for Demaadi with pre-loaded catalog and Scan and Clear controls.",
   "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

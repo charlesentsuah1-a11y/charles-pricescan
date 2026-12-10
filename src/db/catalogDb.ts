@@ -2,28 +2,30 @@ import type {
   AppUsageStats,
   AuthUser,
   BarcodeSyncResponse,
+  CatalogItem,
   CatalogSeedPayload,
   DatabaseStats,
   DatabaseSyncProgress,
   LocalSignupRecord,
   LookupResponse,
   LookupSyncChange,
-  MelcomItem,
   RememberedAuthSummary,
+  ShopReportsResponse,
   SyncBatchResponse,
   SyncStatusResponse,
   UserRole,
   UserStatus,
-} from '../types/melcom.ts';
+} from '../types/catalog.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
 
-const DB_NAME = 'melcom_pricescan_db';
+const DB_NAME = 'demaadi_catalog_db';
 const DB_VERSION = 3;
 const STORE_ITEMS = 'items';
 const STORE_ALIASES = 'aliases';
 const STORE_META = 'meta';
 const STORE_AUTH_RECORDS = 'auth_records';
 const STORE_SIGNUP_HISTORY = 'signup_history';
+const DEVICE_ID_STORAGE_KEY = 'demaadi_device_id_v1';
 
 const META_SEED_VERSION = 'seedVersion';
 const META_LAST_SYNC_DATE = 'lastDailySyncDate';
@@ -97,7 +99,7 @@ export type AdminPendingOp =
 
 const SYNC_BATCH_SIZE = 100;
 
-interface StoredItemRecord extends MelcomItem {
+interface StoredItemRecord extends CatalogItem {
   itemCode: string;
   barcode?: string;
   barcodes?: string[];
@@ -135,6 +137,40 @@ let seedPromise: Promise<void> | null = null;
 let dailySyncPromise: Promise<DatabaseStats> | null = null;
 let authTokenGetter: () => string | null = () => null;
 let unauthorizedHandler: (() => void) | null = null;
+let inMemoryDeviceId: string | null = null;
+
+export function getOrCreateClientDeviceId(): string {
+  if (inMemoryDeviceId) {
+    return inMemoryDeviceId;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const existing = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY)?.trim();
+      if (existing && /^[a-zA-Z0-9._:-]{6,80}$/.test(existing)) {
+        inMemoryDeviceId = existing;
+        return existing;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+
+  let generated = '';
+  if (typeof window !== 'undefined' && window.crypto?.randomUUID) {
+    generated = `dev_${window.crypto.randomUUID()}`;
+  } else {
+    generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+  }
+  inMemoryDeviceId = generated;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, generated);
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+  return generated;
+}
 
 export function setCatalogAuthCallbacks(options: {
   getToken: () => string | null;
@@ -144,15 +180,70 @@ export function setCatalogAuthCallbacks(options: {
   unauthorizedHandler = options.onUnauthorized ?? null;
 }
 
-async function authedFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  const token = authTokenGetter();
-  const headers = new Headers(init.headers);
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
+interface AuthedFetchOptions extends RequestInit {
+  skipUnauthorizedRedirect?: boolean;
+}
+
+async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promise<Response> {
+  const {skipUnauthorizedRedirect = false, ...fetchInit} = init;
+  const tokenUsed = authTokenGetter();
+  const headers = new Headers(fetchInit.headers);
+  if (tokenUsed) {
+    headers.set('Authorization', `Bearer ${tokenUsed}`);
   }
-  const response = await fetch(apiUrl(input), {...init, headers});
-  if ((response.status === 401 || response.status === 403) && unauthorizedHandler) {
-    unauthorizedHandler();
+  headers.set('X-Device-Id', getOrCreateClientDeviceId());
+
+  const response = await fetch(apiUrl(input), {...fetchInit, headers});
+
+  if (
+    !skipUnauthorizedRedirect &&
+    (response.status === 401 || response.status === 403) &&
+    unauthorizedHandler
+  ) {
+    // Never kick user out if a newer token has already been set in memory
+    if (authTokenGetter() !== tokenUsed) {
+      return response;
+    }
+    // Check if the cookie session can silently confirm or recover before invalidating the user
+    if (response.status === 401) {
+      try {
+        const sessionRes = await fetch(apiUrl('/api/auth/session'), {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-Device-Id': getOrCreateClientDeviceId(),
+          },
+        });
+        if (sessionRes.ok) {
+          const sessionBody = (await sessionRes.json().catch(() => ({}))) as {token?: string};
+          if (sessionBody.token) {
+            const retryHeaders = new Headers(fetchInit.headers);
+            retryHeaders.set('Authorization', `Bearer ${sessionBody.token}`);
+            retryHeaders.set('X-Device-Id', getOrCreateClientDeviceId());
+            return fetch(apiUrl(input), {...fetchInit, headers: retryHeaders});
+          }
+        }
+        // Only bounce to Sign In if account is actually suspended/pending/revoked
+        if (sessionRes.status === 403) {
+          unauthorizedHandler();
+        }
+      } catch {
+        // Network error during verification: do not falsely log the user out
+      }
+      return response;
+    }
+
+    // For 403 on an endpoint, only sign out if the user's account access was revoked/suspended
+    try {
+      const cloned = response.clone();
+      const errBody = (await cloned.json().catch(() => ({}))) as {status?: string};
+      if (errBody.status === 'suspended' || errBody.status === 'pending') {
+        unauthorizedHandler();
+      }
+    } catch {
+      // Ignore parse errors
+    }
   }
   return response;
 }
@@ -222,12 +313,12 @@ function mergeBarcodes(
   };
 }
 
-function getNormalizedBarcodeList(item: Pick<MelcomItem, 'itemCode' | 'barcode' | 'barcodes'>): string[] {
+function getNormalizedBarcodeList(item: Pick<CatalogItem, 'itemCode' | 'barcode' | 'barcodes'>): string[] {
   const {barcodes} = mergeBarcodes(item.itemCode, item.barcode, item.barcodes);
   return barcodes ?? [];
 }
 
-function barcodesEqual(a: Pick<MelcomItem, 'itemCode' | 'barcode' | 'barcodes'>, b: Pick<MelcomItem, 'itemCode' | 'barcode' | 'barcodes'>): boolean {
+function barcodesEqual(a: Pick<CatalogItem, 'itemCode' | 'barcode' | 'barcodes'>, b: Pick<CatalogItem, 'itemCode' | 'barcode' | 'barcodes'>): boolean {
   const listA = [...getNormalizedBarcodeList(a)].sort();
   const listB = [...getNormalizedBarcodeList(b)].sort();
   if (listA.length !== listB.length) {
@@ -407,7 +498,7 @@ function normalizePriceVal(v: string | undefined): string {
   return !Number.isNaN(num) && Number.isFinite(num) ? String(num) : raw;
 }
 
-function hasItemChanged(existing: StoredItemRecord, incoming: MelcomItem): boolean {
+function hasItemChanged(existing: StoredItemRecord, incoming: CatalogItem): boolean {
   if ((existing.itemName || '').trim() !== (incoming.itemName || '').trim()) return true;
   if (normalizePriceVal(existing.sellingPrice) !== normalizePriceVal(incoming.sellingPrice)) return true;
   if (normalizePriceVal(existing.promoPrice) !== normalizePriceVal(incoming.promoPrice)) return true;
@@ -425,7 +516,7 @@ function hasItemChanged(existing: StoredItemRecord, incoming: MelcomItem): boole
 
 function buildMergedRecord(
   existing: StoredItemRecord | undefined,
-  liveItem: MelcomItem,
+  liveItem: CatalogItem,
   itemKey: string,
   nowIso: string,
   extraBarcode?: string,
@@ -440,7 +531,7 @@ function buildMergedRecord(
     extraBarcode,
   );
 
-  const incomingForDiff: MelcomItem = {
+  const incomingForDiff: CatalogItem = {
     ...liveItem,
     barcode: mergedBarcodes.barcode,
     barcodes: mergedBarcodes.barcodes,
@@ -595,7 +686,7 @@ async function fetchBundledDefaultCatalog(): Promise<CatalogSeedPayload | null> 
     const payload = (await response.json()) as Partial<CatalogSeedPayload>;
     if (Array.isArray(payload?.items) && payload.items.length > 0) {
       return {
-        version: payload.version || 'csv-seed-1',
+        version: payload.version || 'csv-seed-2',
         source: payload.source || 'default-catalog',
         count: payload.count || payload.items.length,
         items: payload.items,
@@ -640,7 +731,7 @@ export async function ensureCatalogSeeded(): Promise<void> {
     }
 
     if (!payload && authTokenGetter()) {
-      const response = await authedFetch('/api/melcom/catalog');
+      const response = await authedFetch('/api/catalog/data', {skipUnauthorizedRedirect: true});
       if (!response.ok) {
         throw new Error(`Unable to load embedded catalog (${response.status})`);
       }
@@ -665,7 +756,7 @@ export async function ensureCatalogSeeded(): Promise<void> {
   }
 }
 
-export async function lookupLocalItem(rawCode: string): Promise<MelcomItem | null> {
+export async function lookupLocalItem(rawCode: string): Promise<CatalogItem | null> {
   const candidates = buildLookupCandidates(rawCode);
   if (candidates.length === 0) {
     return null;
@@ -718,7 +809,7 @@ export async function lookupLocalItem(rawCode: string): Promise<MelcomItem | nul
 
 export async function upsertItemFromOnline(
   queryCode: string,
-  liveItem: MelcomItem,
+  liveItem: CatalogItem,
 ): Promise<{isNewItem: boolean; isUpdated: boolean; savedItem: StoredItemRecord}> {
   await ensureCatalogSeeded();
   const db = await openDatabase();
@@ -795,12 +886,13 @@ export async function linkBarcodeToItem(
   let syncedOnline = false;
   if (isOnline && authTokenGetter() && updatedRecord.barcodes && updatedRecord.barcodes.length > 0) {
     try {
-      const res = await authedFetch('/api/melcom/sync-barcodes', {
+      const res = await authedFetch('/api/catalog/sync-barcodes', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           mappings: {[normItemCode]: updatedRecord.barcodes},
         }),
+        skipUnauthorizedRedirect: true,
       });
       syncedOnline = res.ok;
     } catch {
@@ -811,7 +903,7 @@ export async function linkBarcodeToItem(
   return {savedItem: updatedRecord, syncedOnline};
 }
 
-export async function searchLocalItems(rawQuery: string, limit = 20): Promise<MelcomItem[]> {
+export async function searchLocalItems(rawQuery: string, limit = 20): Promise<CatalogItem[]> {
   const query = normalizeCode(rawQuery);
   if (!query) {
     return [];
@@ -851,7 +943,7 @@ export async function searchLocalItems(rawQuery: string, limit = 20): Promise<Me
 
 async function upsertBatchFromSync(
   db: IDBDatabase,
-  incomingItems: MelcomItem[],
+  incomingItems: CatalogItem[],
 ): Promise<{updatedCount: number; addedCount: number}> {
   if (incomingItems.length === 0) {
     return {updatedCount: 0, addedCount: 0};
@@ -918,10 +1010,11 @@ async function syncBarcodesWithServer(db: IDBDatabase): Promise<{
 
   let serverData: BarcodeSyncResponse;
   try {
-    const res = await authedFetch('/api/melcom/sync-barcodes', {
+    const res = await authedFetch('/api/catalog/sync-barcodes', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({mappings: localMappings}),
+      skipUnauthorizedRedirect: true,
     });
     if (!res.ok) {
       return {updatedFromServer: 0, missingItemCodes: []};
@@ -992,7 +1085,11 @@ export async function syncBarcodesSnapshot(): Promise<number> {
   }
 }
 
-export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promise<LookupResponse> {
+export async function lookupItemSmart(
+  rawCode: string,
+  isOnline: boolean,
+  _shopContext?: {storeBranch?: string; username?: string},
+): Promise<LookupResponse> {
   const normalized = normalizeCode(rawCode);
   const checkedAt = new Date().toISOString();
 
@@ -1002,14 +1099,31 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
 
   if (isOnline && authTokenGetter()) {
     try {
-      const response = await authedFetch(`/api/melcom/lookup?code=${encodeURIComponent(normalized)}`);
+      const response = await authedFetch(
+        `/api/catalog/lookup?code=${encodeURIComponent(normalized)}`,
+        {skipUnauthorizedRedirect: true},
+      );
       if (response.status === 401 || response.status === 403) {
+        // Fall through to local offline database rather than kicking the user out mid-lookup
+        const localFallback = await lookupLocalItem(normalized).catch(() => null);
+        if (localFallback) {
+          return {
+            status: 'found',
+            queryCode: normalized,
+            sourceUrl: 'Company Catalog',
+            item: localFallback,
+            checkedAt,
+            dataSource: 'database',
+            syncChange: 'unchanged',
+            message: 'Served from stored internal database.',
+          };
+        }
         return {
           status: 'upstream_error',
           queryCode: normalized,
-          sourceUrl: 'http://item.melcom.com/',
+          sourceUrl: 'Company Catalog',
           upstreamStatus: response.status,
-          message: 'Session requires approved login.',
+          message: 'Session verification required. Please refresh or sign in again.',
           checkedAt,
         };
       }
@@ -1024,17 +1138,17 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
             data.item,
           );
 
-          // Push back any locally-recorded barcodes the server response did not yet include
           const localBarcodes = getNormalizedBarcodeList(savedItem);
           const serverBarcodes = getNormalizedBarcodeList(data.item);
           if (
             localBarcodes.length > 0 &&
             localBarcodes.some((bc) => !serverBarcodes.includes(bc))
           ) {
-            void authedFetch('/api/melcom/sync-barcodes', {
+            void authedFetch('/api/catalog/sync-barcodes', {
               method: 'POST',
               headers: {'Content-Type': 'application/json'},
               body: JSON.stringify({mappings: {[savedItem.itemCode]: localBarcodes}}),
+              skipUnauthorizedRedirect: true,
             }).catch(() => {});
           }
 
@@ -1051,9 +1165,9 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
               dataSource: 'live',
               syncChange,
               message: isNewItem
-                ? 'Added new item and barcode from item.melcom.com to offline database.'
+                ? 'Added new item and barcode from live catalog to offline database.'
                 : isUpdated
-                  ? 'Updated item details and barcode from item.melcom.com.'
+                  ? 'Updated item details and barcode from live catalog.'
                   : undefined,
             };
           }
@@ -1078,7 +1192,8 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
         if (localItem.itemCode && localItem.itemCode !== normalized) {
           try {
             const byCodeRes = await authedFetch(
-              `/api/melcom/lookup?code=${encodeURIComponent(localItem.itemCode)}`,
+              `/api/catalog/lookup?code=${encodeURIComponent(localItem.itemCode)}`,
+              {skipUnauthorizedRedirect: true},
             );
             const byCodeData = (await byCodeRes.json()) as LookupResponse;
             if (byCodeData.status === 'found' && byCodeData.item && byCodeData.dataSource === 'live') {
@@ -1088,10 +1203,11 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
               );
               const barcodesToSync = getNormalizedBarcodeList(savedItem);
               if (barcodesToSync.length > 0) {
-                void authedFetch('/api/melcom/sync-barcodes', {
+                void authedFetch('/api/catalog/sync-barcodes', {
                   method: 'POST',
                   headers: {'Content-Type': 'application/json'},
                   body: JSON.stringify({mappings: {[savedItem.itemCode]: barcodesToSync}}),
+                  skipUnauthorizedRedirect: true,
                 }).catch(() => {});
               }
               return {
@@ -1110,7 +1226,7 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
         return {
           status: 'found',
           queryCode: normalized,
-          sourceUrl: 'http://item.melcom.com/',
+          sourceUrl: 'Company Catalog',
           upstreamStatus: data.upstreamStatus,
           item: localItem,
           checkedAt,
@@ -1118,7 +1234,7 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
           syncChange: 'unchanged',
           message:
             data.status === 'upstream_error'
-              ? 'Live portal unreachable — served from offline database.'
+              ? 'Live catalog unreachable — served from offline database.'
               : 'Served from internal offline database.',
         };
       }
@@ -1138,7 +1254,7 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
     return {
       status: 'found',
       queryCode: normalized,
-      sourceUrl: 'http://item.melcom.com/',
+      sourceUrl: 'Company Catalog',
       item: offlineItem,
       checkedAt,
       dataSource: 'database',
@@ -1150,11 +1266,11 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
   return {
     status: 'not_found',
     queryCode: normalized,
-    sourceUrl: 'http://item.melcom.com/',
+    sourceUrl: 'Company Catalog',
     checkedAt,
     dataSource: 'database',
     message: isOnline
-      ? "Item can't be found on item.melcom.com or in the internal database."
+      ? 'Item not found on the live catalog portal or in the internal database.'
       : 'Item not found in offline internal database.',
   };
 }
@@ -1195,15 +1311,16 @@ export async function syncAppUsageWithServer(isOnline: boolean): Promise<AppUsag
 
     const res =
       pendingUses > 0 || pendingLookups > 0
-        ? await authedFetch('/api/melcom/usage/sync', {
+        ? await authedFetch('/api/catalog/usage/sync', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
               offlineUsesDelta: pendingUses,
               offlineLookupsDelta: pendingLookups,
             }),
+            skipUnauthorizedRedirect: true,
           })
-        : await authedFetch('/api/melcom/usage');
+        : await authedFetch('/api/catalog/usage', {skipUnauthorizedRedirect: true});
 
     if (!res.ok) {
       return null;
@@ -1219,6 +1336,80 @@ export async function syncAppUsageWithServer(isOnline: boolean): Promise<AppUsag
     }
     await setMetaEntries(db, entries);
     return stats;
+  } catch {
+    return null;
+  }
+}
+
+export async function getScopedShopReportsData(
+  user: AuthUser,
+  isOnline: boolean,
+  requestedBranch?: string,
+): Promise<ShopReportsResponse | null> {
+  if (isOnline && authTokenGetter()) {
+    try {
+      const query =
+        user.role === 'admin' && requestedBranch
+          ? `?branch=${encodeURIComponent(requestedBranch)}`
+          : '';
+      const res = await authedFetch(`/api/catalog/shop-report${query}`, {
+        skipUnauthorizedRedirect: true,
+      });
+      if (res.ok) {
+        return (await res.json()) as ShopReportsResponse;
+      }
+    } catch {
+      // Fall back to offline cached report below
+    }
+  }
+
+  try {
+    const snapshot = await getCachedAdminUsersSnapshot(user);
+    const userBranch = (user.storeBranch || 'Head Office / Unassigned').trim();
+    const isAdmin = user.role === 'admin';
+    const ownUsers = snapshot.users.filter((u) => {
+      const b = (u.storeBranch || '').trim().toLowerCase();
+      return isAdmin ? true : b === userBranch.toLowerCase();
+    });
+    const branches = isAdmin
+      ? Array.from(new Set([...snapshot.branches, userBranch].filter(Boolean)))
+      : [userBranch];
+
+    const shops = branches.map((branch) => {
+      const members = ownUsers.filter(
+        (u) => (u.storeBranch || '').trim().toLowerCase() === branch.toLowerCase(),
+      );
+      return {
+        storeBranch: branch,
+        userCount: members.length,
+        approvedUserCount: members.filter((m) => m.status === 'approved').length,
+        pendingUserCount: members.filter((m) => m.status === 'pending').length,
+        totalSignIns: members.reduce((acc, m) => acc + (m.signInCount ?? 0), 0),
+        totalUses: members.reduce((acc, m) => acc + (m.useCount ?? m.signInCount ?? 0), 0),
+        totalLookups: 0,
+        totalBarcodesLinked: 0,
+        lastActivityAt: '',
+        recentLookups: [],
+      };
+    });
+
+    const stats = snapshot.appUsage ?? {
+      totalUses: user.useCount ?? 0,
+      totalLookups: 0,
+      totalSignIns: user.signInCount ?? 0,
+      updatedAt: new Date().toISOString(),
+    };
+
+    return {
+      scope: isAdmin ? 'all' : 'shop',
+      userBranch,
+      companyUsage: stats,
+      companyTotalBranchesActive: Math.max(1, shops.filter((s) => s.approvedUserCount > 0).length),
+      companyTotalLookups: stats.totalLookups,
+      companyTotalBarcodesLinked: 0,
+      shops,
+      generatedAt: new Date().toISOString(),
+    };
   } catch {
     return null;
   }
@@ -1320,13 +1511,17 @@ export async function runDailyDatabaseSync(
     let upstreamReachable = false;
 
     try {
-      const statusRes = await authedFetch('/api/melcom/sync-status');
+      const statusRes = await authedFetch('/api/catalog/sync-status', {
+        skipUnauthorizedRedirect: true,
+      });
       if (statusRes.ok) {
         const statusData = (await statusRes.json()) as SyncStatusResponse;
         upstreamReachable = statusData.upstreamReachable;
 
         if (statusData.version && statusData.version !== currentSeedVersion) {
-          const catalogRes = await authedFetch('/api/melcom/catalog');
+          const catalogRes = await authedFetch('/api/catalog/data', {
+            skipUnauthorizedRedirect: true,
+          });
           if (catalogRes.ok) {
             const payload = (await catalogRes.json()) as CatalogSeedPayload;
             await seedCatalogFromPayload(db, payload, true);
@@ -1353,7 +1548,7 @@ export async function runDailyDatabaseSync(
     if (!upstreamReachable) {
       const fallbackStats = await getDatabaseStats();
       await setMetaEntries(db, [
-        [META_LAST_SYNC_SUMMARY, 'item.melcom.com unreachable — using offline database'],
+        [META_LAST_SYNC_SUMMARY, 'Live catalog portal unreachable — using offline database'],
       ]);
       return fallbackStats;
     }
@@ -1402,10 +1597,11 @@ export async function runDailyDatabaseSync(
 
       const batchCodes = allCodes.slice(cursor, cursor + SYNC_BATCH_SIZE);
       try {
-        const batchRes = await authedFetch('/api/melcom/sync-batch', {
+        const batchRes = await authedFetch('/api/catalog/sync-batch', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({codes: batchCodes}),
+          skipUnauthorizedRedirect: true,
         });
 
         if (!batchRes.ok) {
@@ -2141,6 +2337,7 @@ export async function syncPendingAdminOps(): Promise<{
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify(rawOp.payload),
+          skipUnauthorizedRedirect: true,
         });
         if (res.ok) {
           const body = (await res.json().catch(() => ({}))) as {user?: AuthUser};
@@ -2155,6 +2352,7 @@ export async function syncPendingAdminOps(): Promise<{
           method: 'PATCH',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify(rawOp.payload),
+          skipUnauthorizedRedirect: true,
         });
         if (res.ok) {
           syncedCount += 1;
@@ -2167,6 +2365,7 @@ export async function syncPendingAdminOps(): Promise<{
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify(rawOp.payload),
+            skipUnauthorizedRedirect: true,
           },
         );
         if (res.ok) {
@@ -2176,6 +2375,7 @@ export async function syncPendingAdminOps(): Promise<{
       } else if (rawOp.type === 'delete' && resolvedUserId) {
         res = await authedFetch(`/api/admin/users/${encodeURIComponent(resolvedUserId)}`, {
           method: 'DELETE',
+          skipUnauthorizedRedirect: true,
         });
         if (res.ok || res.status === 404) {
           syncedCount += 1;

@@ -11,7 +11,7 @@ interface RemoteStoreOptions {
   githubDefaultPath: string;
 }
 
-const TMP_DIR = '/tmp/cake_stock_query';
+const TMP_DIR = '/tmp/demaadi_app';
 const githubShaCache = new Map<string, string>();
 
 function isSafeHttpsUrl(rawUrl: string): URL | null {
@@ -169,7 +169,7 @@ export async function readRemoteJson(options: RemoteStoreOptions): Promise<strin
         headers: {
           Authorization: `Bearer ${gh.token}`,
           Accept: 'application/vnd.github+json',
-          'User-Agent': 'CAKES-Stock-Query/1.0',
+          'User-Agent': 'Demaadi-App/1.0',
         },
         signal: AbortSignal.timeout(5000),
       });
@@ -228,7 +228,7 @@ export async function writeRemoteJson(options: RemoteStoreOptions, jsonText: str
             headers: {
               Authorization: `Bearer ${gh.token}`,
               Accept: 'application/vnd.github+json',
-              'User-Agent': 'CAKES-Stock-Query/1.0',
+              'User-Agent': 'Demaadi-App/1.0',
             },
             signal: AbortSignal.timeout(4000),
           });
@@ -245,10 +245,10 @@ export async function writeRemoteJson(options: RemoteStoreOptions, jsonText: str
             Authorization: `Bearer ${gh.token}`,
             Accept: 'application/vnd.github+json',
             'Content-Type': 'application/json',
-            'User-Agent': 'CAKES-Stock-Query/1.0',
+            'User-Agent': 'Demaadi-App/1.0',
           },
           body: JSON.stringify({
-            message: `Sync ${gh.filePath} via CAKE's Stock Query [skip ci]`,
+            message: `Sync ${gh.filePath} via Demaadi [skip ci]`,
             content: Buffer.from(jsonText, 'utf8').toString('base64'),
             branch: gh.branch,
             ...(sha ? {sha} : {}),

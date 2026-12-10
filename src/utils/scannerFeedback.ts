@@ -1,6 +1,6 @@
 export type ScanFeedbackMode = 'both' | 'sound' | 'vibrate' | 'mute';
 
-const SCAN_FEEDBACK_STORAGE_KEY = 'cake_stock_scan_feedback_mode_v1';
+const SCAN_FEEDBACK_STORAGE_KEY = 'demaadi_scan_feedback_mode_v1';
 
 export function loadScanFeedbackMode(): ScanFeedbackMode {
   if (typeof window === 'undefined') {

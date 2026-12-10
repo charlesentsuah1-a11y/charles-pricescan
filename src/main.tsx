@@ -3,7 +3,7 @@ import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 
-const SW_RELOAD_GUARD_KEY = 'cake_sw_last_reload_at';
+const SW_RELOAD_GUARD_KEY = 'demaadi_sw_last_reload_at';
 
 try {
   if (
@@ -28,7 +28,7 @@ try {
       } catch {
         // Ignore sessionStorage errors
       }
-      window.dispatchEvent(new CustomEvent('cake:app-updated'));
+      window.dispatchEvent(new CustomEvent('demaadi:app-updated'));
     };
 
     navigator.serviceWorker.addEventListener('controllerchange', triggerUpdateNotification);

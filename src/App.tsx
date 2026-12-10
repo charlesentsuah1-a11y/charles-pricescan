@@ -51,6 +51,7 @@ import {
   ensureCatalogSeeded,
   getCachedAdminUsersSnapshot,
   getDatabaseStats,
+  getOrCreateClientDeviceId,
   getRememberedActiveSession,
   getTodayDateString,
   linkBarcodeToItem,
@@ -81,9 +82,8 @@ import type {
 
 type ActivePanel = 'scanner' | 'database' | 'profile' | 'admin';
 
-const LEGACY_HISTORY_STORAGE_KEY = 'melcom_pricescan_history_v1';
 const HISTORY_STORAGE_KEY_PREFIX = 'stock_query_history_v1';
-const AUTH_STATUS_CACHE_KEY = 'cake_stock_auth_status_cache_v1';
+const AUTH_STATUS_CACHE_KEY = 'demaadi_auth_status_cache_v1';
 const MAX_HISTORY_ITEMS = 15;
 const SCALE_STEPS = [0.85, 1, 1.15, 1.3];
 
@@ -125,13 +125,15 @@ async function fetchWithTimeout(
   timeoutMs = 2200,
 ): Promise<Response> {
   const target = apiUrl(input);
+  const headers = new Headers(init.headers);
+  headers.set('X-Device-Id', getOrCreateClientDeviceId());
   if (typeof AbortController === 'undefined') {
-    return fetch(target, init);
+    return fetch(target, {...init, headers});
   }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(target, {...init, signal: controller.signal});
+    return await fetch(target, {...init, headers, signal: controller.signal});
   } finally {
     window.clearTimeout(timer);
   }
@@ -216,6 +218,7 @@ export default function App() {
   const [appUpdateBanner, setAppUpdateBanner] = useState(false);
 
   const authTokenRef = useRef<string | null>(null);
+  const authEpochRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeRequestIdRef = useRef(0);
   const syncDoneTimerRef = useRef<number | null>(null);
@@ -261,12 +264,12 @@ export default function App() {
         window.location.reload();
       }, 1500);
     };
-    window.addEventListener('cake:app-updated', handleAppUpdated);
+    window.addEventListener('demaadi:app-updated', handleAppUpdated);
     return () => {
       if (reloadTimer !== null) {
         window.clearTimeout(reloadTimer);
       }
-      window.removeEventListener('cake:app-updated', handleAppUpdated);
+      window.removeEventListener('demaadi:app-updated', handleAppUpdated);
     };
   }, []);
 
@@ -286,6 +289,7 @@ export default function App() {
   }, []);
 
   const handleUnauthorized = useCallback(() => {
+    authEpochRef.current += 1;
     activeRequestIdRef.current += 1;
     authTokenRef.current = null;
     setAuthToken(null);
@@ -308,6 +312,7 @@ export default function App() {
   // On startup, bootstrap auth status & remembered session in parallel without blocking on slow networks
   useEffect(() => {
     let active = true;
+    const bootstrapEpoch = authEpochRef.current;
 
     const online = typeof navigator === 'undefined' ? true : navigator.onLine;
     const statusPromise = refreshAuthStatus();
@@ -339,10 +344,16 @@ export default function App() {
       if (!active) return;
 
       const applySessionResponse = async (res: Response | null): Promise<boolean> => {
-        if (!res || !active) return false;
+        if (!res || !active || bootstrapEpoch !== authEpochRef.current) return false;
         if (res.ok) {
           const data = (await res.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
-          if (active && data.token && data.user && data.user.status === 'approved') {
+          if (
+            active &&
+            bootstrapEpoch === authEpochRef.current &&
+            data.token &&
+            data.user &&
+            data.user.status === 'approved'
+          ) {
             hasRecordedSessionUseRef.current = true;
             authTokenRef.current = data.token;
             setAuthToken(data.token);
@@ -360,7 +371,7 @@ export default function App() {
             await updateRememberedUserStatus(rememberedUser.username, errData.status);
             await updateLocalSignupStatus(rememberedUser.username, errData.status);
           }
-          if (active) {
+          if (active && bootstrapEpoch === authEpochRef.current) {
             authTokenRef.current = null;
             setAuthToken(null);
             setCurrentUser(null);
@@ -375,7 +386,7 @@ export default function App() {
           const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
           const msg = (errData.message || '').toLowerCase();
           if (msg.includes('no longer valid')) {
-            if (active) {
+            if (active && bootstrapEpoch === authEpochRef.current) {
               authTokenRef.current = null;
               setAuthToken(null);
               setCurrentUser(null);
@@ -413,14 +424,19 @@ export default function App() {
         }
       }
 
-      if (active && rememberedUser && rememberedUser.status === 'approved') {
+      if (
+        active &&
+        bootstrapEpoch === authEpochRef.current &&
+        rememberedUser &&
+        rememberedUser.status === 'approved'
+      ) {
         authTokenRef.current = null;
         setAuthToken(null);
         setCurrentUser(rememberedUser);
         setIsOfflineSession(true);
         setAuthNotice(null);
         setAuthStatusLoaded(true);
-      } else if (active) {
+      } else if (active && bootstrapEpoch === authEpochRef.current) {
         setAuthStatusLoaded(true);
       }
 
@@ -445,18 +461,28 @@ export default function App() {
       return;
     }
     const rememberedUsername = currentUser.username;
+    const upgradeEpoch = authEpochRef.current;
     let active = true;
     async function upgradeOfflineSession() {
       try {
         const res = await fetch(apiUrl('/api/auth/session'), {
           method: 'POST',
           credentials: 'include',
-          headers: {'X-Requested-With': 'XMLHttpRequest'},
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-Device-Id': getOrCreateClientDeviceId(),
+          },
         });
-        if (!active) return;
+        if (!active || upgradeEpoch !== authEpochRef.current) return;
         if (res.ok) {
           const data = (await res.json()) as Partial<AuthSessionResponse>;
-          if (data.token && data.user && data.user.status === 'approved') {
+          if (
+            active &&
+            upgradeEpoch === authEpochRef.current &&
+            data.token &&
+            data.user &&
+            data.user.status === 'approved'
+          ) {
             authTokenRef.current = data.token;
             setAuthToken(data.token);
             setCurrentUser(data.user);
@@ -467,23 +493,30 @@ export default function App() {
           const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
           const msg = (errData.message || '').toLowerCase();
           if (msg.includes('no longer valid')) {
-            handleUnauthorized();
+            if (active && upgradeEpoch === authEpochRef.current) {
+              handleUnauthorized();
+            }
           } else {
             // Cookie missing or expired: verify account is still approved before keeping offline access
             try {
               const statusRes = await fetch(apiUrl('/api/auth/signup-status'), {
                 method: 'POST',
-                headers: {'Content-Type': 'application/json'},
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Device-Id': getOrCreateClientDeviceId(),
+                },
                 body: JSON.stringify({identifier: rememberedUsername}),
               });
-              if (statusRes.ok) {
+              if (statusRes.ok && active && upgradeEpoch === authEpochRef.current) {
                 const statusData = (await statusRes.json()) as {found?: boolean; status?: string};
                 if (!statusData.found || statusData.status !== 'approved') {
                   if (statusData.status === 'suspended' || statusData.status === 'pending') {
                     await updateRememberedUserStatus(rememberedUsername, statusData.status);
                     await updateLocalSignupStatus(rememberedUsername, statusData.status);
                   }
-                  handleUnauthorized();
+                  if (active && upgradeEpoch === authEpochRef.current) {
+                    handleUnauthorized();
+                  }
                 }
               }
             } catch {
@@ -496,9 +529,11 @@ export default function App() {
             await updateRememberedUserStatus(rememberedUsername, errData.status);
             await updateLocalSignupStatus(rememberedUsername, errData.status);
           }
-          handleUnauthorized();
-          if (errData.message) {
-            setAuthNotice(errData.message);
+          if (active && upgradeEpoch === authEpochRef.current) {
+            handleUnauthorized();
+            if (errData.message) {
+              setAuthNotice(errData.message);
+            }
           }
         }
       } catch {
@@ -565,6 +600,7 @@ export default function App() {
 
   const handleAuthenticated = useCallback(
     (token: string | null, user: AuthUser, passwordUsed?: string, offlineOnly = false) => {
+      authEpochRef.current += 1;
       const isOfflineAuth = offlineOnly || !token;
       hasRecordedSessionUseRef.current = true;
       authTokenRef.current = token;
@@ -596,6 +632,7 @@ export default function App() {
   const handleLogout = useCallback(() => {
     const tokenToRevoke = authTokenRef.current;
     const prevUsername = currentUser?.username;
+    authEpochRef.current += 1;
     activeRequestIdRef.current += 1;
     hasRecordedSessionUseRef.current = false;
     authTokenRef.current = null;
@@ -615,7 +652,10 @@ export default function App() {
     void markRememberedSignedOut(prevUsername);
 
     if (navigator.onLine) {
-      const headers: Record<string, string> = {'X-Requested-With': 'XMLHttpRequest'};
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Device-Id': getOrCreateClientDeviceId(),
+      };
       if (tokenToRevoke) {
         headers.Authorization = `Bearer ${tokenToRevoke}`;
       }
@@ -665,7 +705,10 @@ export default function App() {
       try {
         await syncPendingAdminOps();
         const res = await fetch(apiUrl('/api/admin/users'), {
-          headers: {Authorization: `Bearer ${authToken}`},
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            'X-Device-Id': getOrCreateClientDeviceId(),
+          },
         });
         if (!res.ok) return;
         const data = (await res.json()) as {
@@ -699,7 +742,7 @@ export default function App() {
                 Notification.permission === 'granted'
               ) {
                 try {
-                  new Notification("CAKE's Stock Query — Signup Approval Needed", {
+                  new Notification('Demaadi — Signup Approval Needed', {
                     body: alertText,
                   });
                 } catch {
@@ -825,13 +868,8 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [isApprovedSession, triggerDailySyncIfDue]);
 
-  // Remove legacy global history key and load shop-isolated history on user/branch change
+  // Load shop-isolated history on user/branch change
   useEffect(() => {
-    try {
-      window.localStorage.removeItem(LEGACY_HISTORY_STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
     const key = getHistoryStorageKey(currentUser);
     setHistory(loadStoredHistory(key));
   }, [currentUser]);
@@ -1118,10 +1156,12 @@ export default function App() {
   if (!authStatusLoaded && !isApprovedSession) {
     return (
       <div className="min-h-screen-safe flex w-full flex-col items-center justify-center bg-[#F6F7F9] px-4 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#C8161D] text-white shadow-sm">
-          <ScanBarcode className="h-6 w-6 animate-pulse" />
-        </div>
-        <p className="mt-3 font-display text-sm font-bold text-slate-800">CAKE&apos;s Stock Query</p>
+        <img
+          src="/demaadi-logo.png"
+          alt="Demaadi"
+          className="h-14 w-14 animate-pulse rounded-2xl object-cover shadow-sm"
+        />
+        <p className="mt-3 font-display text-sm font-bold text-slate-800">Demaadi</p>
         <p className="mt-1 text-xs text-slate-500">Checking authorization...</p>
       </div>
     );
@@ -1166,8 +1206,14 @@ export default function App() {
               <ArrowLeft className="h-4 w-4 sm:h-5 sm:w-5" />
             </button>
 
+            <img
+              src="/demaadi-logo.png"
+              alt="Demaadi"
+              className="h-7 w-7 shrink-0 rounded-lg object-cover shadow-xs sm:h-8 sm:w-8"
+            />
+
             <h1 className="truncate font-display text-xs font-bold tracking-tight text-white sm:text-lg">
-              CAKE&apos;s Stock Query
+              Demaadi
             </h1>
           </div>
 

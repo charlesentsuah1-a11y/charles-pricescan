@@ -86,14 +86,14 @@ export function PWAInstallButton({compact = false, label}: PWAInstallButtonProps
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Install CAKE's Stock Query"
+          aria-label="Install Demaadi"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
         >
           <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 text-slate-900 shadow-2xl">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="font-display text-lg font-bold text-slate-900">
-                  Install CAKE&apos;s Stock Query
+                  Install Demaadi
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500">
                   Runs offline and online as an app on Android, iOS, and Windows.

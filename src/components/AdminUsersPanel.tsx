@@ -22,6 +22,7 @@ import {
 import {
   enqueuePendingAdminOp,
   getCachedAdminUsersSnapshot,
+  getOrCreateClientDeviceId,
   getPendingAdminOps,
   getScopedShopReportsData,
   saveCachedAdminUsersSnapshot,
@@ -87,6 +88,7 @@ export function AdminUsersPanel({
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [knownBranches, setKnownBranches] = useState<string[]>([]);
   const [appUsage, setAppUsage] = useState<AppUsageStats | null>(null);
+  const [connectedDevicesCount, setConnectedDevicesCount] = useState<number>(0);
   const [shopReports, setShopReports] = useState<ShopReportsResponse | null>(null);
   const [showAllEmptyBranches, setShowAllEmptyBranches] = useState(false);
   const [isEphemeralServerless, setIsEphemeralServerless] = useState(false);
@@ -174,6 +176,7 @@ export function AdminUsersPanel({
       setUsers(cached.users);
       setKnownBranches(cached.branches);
       setAppUsage(cached.appUsage);
+      setConnectedDevicesCount(cached.appUsage?.connectedDevicesCount ?? 0);
       setIsEphemeralServerless(cached.isEphemeralServerless);
       setPendingSyncCount(pendingOps.length);
       onPendingCountChange?.(cached.users.filter((u) => u.status === 'pending').length);
@@ -196,13 +199,17 @@ export function AdminUsersPanel({
       }
 
       const res = await fetch(apiUrl('/api/admin/users'), {
-        headers: {Authorization: `Bearer ${authToken}`},
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'X-Device-Id': getOrCreateClientDeviceId(),
+        },
       });
       const data = await parseJsonSafe<{
         users?: AuthUser[];
         branches?: string[];
         isEphemeralServerless?: boolean;
         appUsage?: AppUsageStats;
+        connectedDevicesCount?: number;
         message?: string;
       }>(res);
       if (!data) {
@@ -214,11 +221,24 @@ export function AdminUsersPanel({
         return;
       }
       const nextBranches = Array.isArray(data.branches) ? data.branches : [];
-      const nextUsage = data.appUsage ?? null;
+      const nextConnected =
+        data.connectedDevicesCount ?? data.appUsage?.connectedDevicesCount ?? 0;
+      const nextUsage: AppUsageStats | null = data.appUsage
+        ? {...data.appUsage, connectedDevicesCount: nextConnected}
+        : nextConnected > 0
+          ? {
+              totalUses: 0,
+              totalLookups: 0,
+              totalSignIns: 0,
+              connectedDevicesCount: nextConnected,
+              updatedAt: new Date().toISOString(),
+            }
+          : null;
       const nextEphemeral = Boolean(data.isEphemeralServerless);
       setUsers(data.users);
       setKnownBranches(nextBranches);
       setAppUsage(nextUsage);
+      setConnectedDevicesCount(nextConnected);
       setIsEphemeralServerless(nextEphemeral);
       onPendingCountChange?.(data.users.filter((u) => u.status === 'pending').length);
       await saveCachedAdminUsersSnapshot({
@@ -259,7 +279,10 @@ export function AdminUsersPanel({
       const res = await fetch(apiUrl('/api/auth/login'), {
         method: 'POST',
         credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Id': getOrCreateClientDeviceId(),
+        },
         body: JSON.stringify({
           identifier: currentUser.username,
           password: reconnectPassword,
@@ -331,11 +354,11 @@ export function AdminUsersPanel({
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
       try {
         await navigator.share({
-          title: "CAKE's Stock Query — Staff Signup",
+          title: 'Demaadi — Staff Signup',
           text:
             branchFilter !== 'all'
-              ? `Request CAKE's Stock Query access for ${branchFilter}:`
-              : "Request access to CAKE's Stock Query using this signup link:",
+              ? `Request Demaadi access for ${branchFilter}:`
+              : 'Request access to Demaadi using this signup link:',
           url: shareUrl,
         });
         setFeedback({type: 'ok', text: 'Signup link shared.'});
@@ -916,7 +939,18 @@ export function AdminUsersPanel({
         </div>
 
         {/* Summary Counters */}
-        <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-100 pt-3 sm:grid-cols-5">
+        <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-100 pt-3 sm:grid-cols-6">
+          <div>
+            <p className="text-[11px] font-medium text-slate-500">No. of Users</p>
+            <p
+              title="Unique devices / MAC addresses connected"
+              className="font-mono text-base font-bold text-[#0B1220]"
+            >
+              {appUsage || connectedDevicesCount > 0
+                ? (appUsage?.connectedDevicesCount ?? connectedDevicesCount).toLocaleString()
+                : '—'}
+            </p>
+          </div>
           <div>
             <p className="text-[11px] font-medium text-slate-500">Pending</p>
             <p className="font-mono text-base font-bold text-amber-700">{pendingCount}</p>
@@ -1028,7 +1062,7 @@ export function AdminUsersPanel({
               required
               value={addFullName}
               onChange={(e) => setAddFullName(e.target.value)}
-              placeholder="Full Name (e.g. Cake)"
+              placeholder="Full Name (e.g. Kwame Mensah)"
               className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
             />
             <div className="sm:col-span-2">
@@ -1053,7 +1087,7 @@ export function AdminUsersPanel({
               required
               value={addUsername}
               onChange={(e) => setAddUsername(e.target.value)}
-              placeholder="Username (e.g. cake)"
+              placeholder="Username (e.g. kwame.m)"
               className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
             />
             <input

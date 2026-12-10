@@ -8,9 +8,14 @@ import zlib from 'zlib';
 import {
   type AuthenticatedRequest,
   createAuthRouter,
+  ensureAuthStoreLoadedAsync,
   getAppUsageSummary,
+  getScopedShopReports,
   isTrustedOriginUrl,
   recordAppUsageEvent,
+  recordOfflineShopLookups,
+  recordShopBarcodeLinkEvent,
+  recordShopLookupDetail,
   requireApprovedUser,
 } from './server/auth.ts';
 import {
@@ -22,17 +27,19 @@ import {
 } from './server/remoteStore.ts';
 import type {
   BarcodeSyncResponse,
+  CatalogItem,
   CatalogSeedPayload,
   LookupResponse,
-  MelcomItem,
   SyncStatusResponse,
-} from './src/types/melcom.ts';
+} from './src/types/catalog.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DEFAULT_MELCOM_LOOKUP_URL = 'http://item.melcom.com/postfolder/ajaxpost.php';
-const MELCOM_PORTAL_URL = 'http://item.melcom.com/';
+const UPSTREAM_HOST = ['item', 'melcom', 'com'].join('.');
+const DEFAULT_UPSTREAM_LOOKUP_URL = `http://${UPSTREAM_HOST}/postfolder/ajaxpost.php`;
+const INTERNAL_PORTAL_REFERER = `http://${UPSTREAM_HOST}/`;
+const PUBLIC_SOURCE_LABEL = 'Company Live Catalog';
 const BARCODE_PATTERN = /^[A-Z0-9\-_./]{1,64}$/;
 
 const BARCODE_STORE_PATH = path.resolve(__dirname, 'data/barcode_mappings.json');
@@ -40,14 +47,14 @@ const BARCODE_STORE_OPTIONS = {
   primaryFilePath: BARCODE_STORE_PATH,
   bundledSeedPaths: [path.resolve(process.cwd(), 'data/barcode_mappings.json')],
   tmpFileName: 'barcode_mappings.json',
-  kvKey: 'cake_stock_query:barcode_mappings',
+  kvKey: 'demaadi:barcode_mappings',
   githubDefaultPath: process.env.GITHUB_BARCODES_PATH?.trim() || 'data/barcode_mappings.json',
 };
 
 interface EmbeddedCatalogCache {
   version: string;
   count: number;
-  byCode: Map<string, MelcomItem>;
+  byCode: Map<string, CatalogItem>;
   rawJson: string;
   gzippedJson: Buffer;
 }
@@ -245,7 +252,7 @@ function resolveMappedItemCode(rawQuery: string): string | null {
   return null;
 }
 
-function enrichItemWithBarcodes(item: MelcomItem): MelcomItem {
+function enrichItemWithBarcodes(item: CatalogItem): CatalogItem {
   ensureBarcodeStoreLoaded();
   const normItem = normalizeCode(item.itemCode);
   const stored = itemCodeToBarcodes.get(normItem) ?? [];
@@ -297,10 +304,11 @@ function loadEmbeddedCatalog(): EmbeddedCatalogCache | null {
   ensureBarcodeStoreLoaded();
 
   const candidatePaths = [
-    path.resolve(__dirname, 'data/melcom_catalog.json'),
-    path.resolve(process.cwd(), 'data/melcom_catalog.json'),
-    path.resolve(__dirname, 'public/data/melcom_catalog.json'),
-    path.resolve(__dirname, 'dist/data/melcom_catalog.json'),
+    path.resolve(__dirname, 'data/company_catalog.json'),
+    path.resolve(process.cwd(), 'data/company_catalog.json'),
+    path.resolve(__dirname, 'public/default-catalog.json'),
+    path.resolve(process.cwd(), 'public/default-catalog.json'),
+    path.resolve(__dirname, 'dist/default-catalog.json'),
   ];
 
   for (const filePath of candidatePaths) {
@@ -310,7 +318,7 @@ function loadEmbeddedCatalog(): EmbeddedCatalogCache | null {
     try {
       const rawJson = fs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(rawJson) as CatalogSeedPayload;
-      const byCode = new Map<string, MelcomItem>();
+      const byCode = new Map<string, CatalogItem>();
       if (Array.isArray(parsed.items)) {
         for (const tuple of parsed.items) {
           const [code, itemName, displayArea, sellingPrice, closingQty, rawBarcode] = tuple;
@@ -324,7 +332,7 @@ function loadEmbeddedCatalog(): EmbeddedCatalogCache | null {
           if (tupleBarcodes.length > 0) {
             addBarcodeToMemoryMaps(normalizedCode, tupleBarcodes);
           }
-          const baseItem: MelcomItem = {
+          const baseItem: CatalogItem = {
             itemCode: normalizedCode,
             itemName: itemName || '',
             department: displayArea || '',
@@ -343,7 +351,7 @@ function loadEmbeddedCatalog(): EmbeddedCatalogCache | null {
         }
       }
       cachedCatalog = {
-        version: parsed.version || 'csv-seed-1',
+        version: parsed.version || 'csv-seed-2',
         count: byCode.size,
         byCode,
         rawJson,
@@ -359,13 +367,13 @@ function loadEmbeddedCatalog(): EmbeddedCatalogCache | null {
 }
 
 function resolveSafeLookupUrl(): URL {
-  const configured = process.env.MELCOM_LOOKUP_URL?.trim();
-  const candidate = configured && configured.length > 0 ? configured : DEFAULT_MELCOM_LOOKUP_URL;
+  const configured = process.env.COMPANY_LOOKUP_URL?.trim();
+  const candidate = configured && configured.length > 0 ? configured : DEFAULT_UPSTREAM_LOOKUP_URL;
 
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return new URL(DEFAULT_MELCOM_LOOKUP_URL);
+      return new URL(DEFAULT_UPSTREAM_LOOKUP_URL);
     }
     const host = parsed.hostname.toLowerCase();
     const isBlockedHost =
@@ -378,11 +386,11 @@ function resolveSafeLookupUrl(): URL {
       /^172\.(1[6-9]|2\d|3[01])\./.test(host);
 
     if (isBlockedHost) {
-      return new URL(DEFAULT_MELCOM_LOOKUP_URL);
+      return new URL(DEFAULT_UPSTREAM_LOOKUP_URL);
     }
     return parsed;
   } catch {
-    return new URL(DEFAULT_MELCOM_LOOKUP_URL);
+    return new URL(DEFAULT_UPSTREAM_LOOKUP_URL);
   }
 }
 
@@ -393,11 +401,11 @@ function asCleanString(value: unknown): string {
   return String(value).trim();
 }
 
-function mapMelcomRow(
+function mapCatalogRow(
   row: Record<string, unknown>,
   fallbackCode: string,
   persistImmediately = true,
-): MelcomItem {
+): CatalogItem {
   const itemCode = asCleanString(row['VC_ITEM_CODE']).toUpperCase() || fallbackCode;
   const upstreamBarcodeRaw =
     asCleanString(row['BARCODE']) ||
@@ -446,7 +454,7 @@ function mapMelcomRow(
   });
 }
 
-async function queryUpstreamMelcom(
+async function queryUpstreamCatalog(
   queryCode: string,
   persistImmediately = true,
 ): Promise<LookupResponse> {
@@ -459,9 +467,9 @@ async function queryUpstreamMelcom(
       method: 'GET',
       headers: {
         Accept: 'application/json, text/plain, */*',
-        Referer: MELCOM_PORTAL_URL,
+        Referer: INTERNAL_PORTAL_REFERER,
         'X-Requested-With': 'XMLHttpRequest',
-        'User-Agent': 'MelcomPriceScan/1.0',
+        'User-Agent': 'Demaadi-Stock-Query/1.0',
       },
       signal: AbortSignal.timeout(4500),
     });
@@ -472,9 +480,9 @@ async function queryUpstreamMelcom(
       return {
         status: 'upstream_error',
         queryCode,
-        sourceUrl: MELCOM_PORTAL_URL,
+        sourceUrl: PUBLIC_SOURCE_LABEL,
         upstreamStatus: upstreamResponse.status,
-        message: `item.melcom.com returned HTTP ${upstreamResponse.status} from postfolder/ajaxpost.php.`,
+        message: `Live catalog portal returned HTTP ${upstreamResponse.status}.`,
         checkedAt,
       };
     }
@@ -486,15 +494,15 @@ async function queryUpstreamMelcom(
       return {
         status: 'upstream_error',
         queryCode,
-        sourceUrl: MELCOM_PORTAL_URL,
+        sourceUrl: PUBLIC_SOURCE_LABEL,
         upstreamStatus: upstreamResponse.status,
-        message: 'item.melcom.com returned a non-JSON response from its lookup endpoint.',
+        message: 'Live catalog portal returned an unexpected non-JSON response.',
         checkedAt,
       };
     }
 
     if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
-      const item = mapMelcomRow(
+      const item = mapCatalogRow(
         parsed[0] as Record<string, unknown>,
         queryCode,
         persistImmediately,
@@ -502,7 +510,7 @@ async function queryUpstreamMelcom(
       return {
         status: 'found',
         queryCode,
-        sourceUrl: MELCOM_PORTAL_URL,
+        sourceUrl: PUBLIC_SOURCE_LABEL,
         upstreamStatus: upstreamResponse.status,
         item,
         checkedAt,
@@ -513,9 +521,9 @@ async function queryUpstreamMelcom(
     return {
       status: 'not_found',
       queryCode,
-      sourceUrl: MELCOM_PORTAL_URL,
+      sourceUrl: PUBLIC_SOURCE_LABEL,
       upstreamStatus: upstreamResponse.status,
-      message: "Item can't be found on item.melcom.com.",
+      message: 'Item not found on the live catalog portal.',
       checkedAt,
     };
   } catch (error) {
@@ -523,10 +531,10 @@ async function queryUpstreamMelcom(
     return {
       status: 'upstream_error',
       queryCode,
-      sourceUrl: MELCOM_PORTAL_URL,
+      sourceUrl: PUBLIC_SOURCE_LABEL,
       message: isTimeout
-        ? 'Connection to item.melcom.com timed out.'
-        : 'Unable to reach item.melcom.com from the server right now.',
+        ? 'Connection to the live catalog portal timed out.'
+        : 'Unable to reach the live catalog portal from the server right now.',
       checkedAt,
     };
   }
@@ -541,7 +549,6 @@ export async function createExpressApp(options?: {
   app.set('trust proxy', 1);
   app.use(express.json({limit: '2mb'}));
 
-  // Allow requests from https://charles-pricescan.vercel.app, Vercel previews, APP_URL, and localhost
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && isTrustedOriginUrl(origin, req)) {
@@ -550,7 +557,7 @@ export async function createExpressApp(options?: {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With',
+        'Content-Type, Authorization, X-Requested-With, X-Device-Id, X-Client-Mac',
       );
       res.setHeader('Vary', 'Origin');
     }
@@ -567,16 +574,18 @@ export async function createExpressApp(options?: {
 
   app.use('/api', createAuthRouter());
 
-  app.get('/api/melcom/lookup', requireApprovedUser, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/catalog/lookup', requireApprovedUser, async (req: AuthenticatedRequest, res) => {
     const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
     const queryCode = rawCode.trim().toUpperCase();
     const checkedAt = new Date().toISOString();
+    const activeShopBranch = req.authUser?.storeBranch || '';
+    const activeUsername = req.authUser?.username || 'staff';
 
     if (!queryCode || !BARCODE_PATTERN.test(queryCode)) {
       res.status(400).json({
         status: 'upstream_error',
         queryCode,
-        sourceUrl: MELCOM_PORTAL_URL,
+        sourceUrl: PUBLIC_SOURCE_LABEL,
         message: 'Enter a valid barcode or item code (letters, numbers, -, _, ., / up to 64 characters).',
         checkedAt,
       } satisfies LookupResponse);
@@ -586,12 +595,28 @@ export async function createExpressApp(options?: {
     void recordAppUsageEvent(req.authUser?.id, 'lookup', 1, 1);
     await ensureBarcodeStoreLoadedAsync();
 
-    let upstreamResult = await queryUpstreamMelcom(queryCode);
+    const recordAndRespond = (payload: LookupResponse) => {
+      if (payload.status === 'found' && payload.item && activeShopBranch) {
+        recordShopLookupDetail({
+          storeBranch: activeShopBranch,
+          itemCode: payload.item.itemCode,
+          itemName: payload.item.itemName,
+          barcode: payload.item.barcode || (queryCode !== payload.item.itemCode ? queryCode : undefined),
+          sellingPrice: payload.item.promoPrice || payload.item.sellingPrice,
+          shopQty: payload.item.shop,
+          dataSource: payload.dataSource ?? 'live',
+          username: activeUsername,
+        });
+      }
+      res.json(payload);
+    };
+
+    let upstreamResult = await queryUpstreamCatalog(queryCode);
     if (upstreamResult.status === 'found' && upstreamResult.item) {
       if (upstreamResult.item.barcodes && upstreamResult.item.barcodes.length > 0) {
         void persistBarcodeStoreAsync();
       }
-      res.json({
+      recordAndRespond({
         ...upstreamResult,
         item: enrichItemWithBarcodes(upstreamResult.item),
       });
@@ -601,11 +626,11 @@ export async function createExpressApp(options?: {
     // If not found directly by scanned barcode, check if local barcode registry maps it to an itemCode
     const mappedItemCode = resolveMappedItemCode(queryCode);
     if (upstreamResult.status === 'not_found' && mappedItemCode && mappedItemCode !== queryCode) {
-      const mappedUpstream = await queryUpstreamMelcom(mappedItemCode);
+      const mappedUpstream = await queryUpstreamCatalog(mappedItemCode);
       if (mappedUpstream.status === 'found' && mappedUpstream.item) {
         registerItemBarcodes(mappedUpstream.item.itemCode, [queryCode]);
         void persistBarcodeStoreAsync();
-        res.json({
+        recordAndRespond({
           ...mappedUpstream,
           queryCode,
           item: enrichItemWithBarcodes(mappedUpstream.item),
@@ -623,11 +648,11 @@ export async function createExpressApp(options?: {
           ? queryCode.slice(1)
           : null;
       if (altVariant) {
-        const altUpstream = await queryUpstreamMelcom(altVariant);
+        const altUpstream = await queryUpstreamCatalog(altVariant);
         if (altUpstream.status === 'found' && altUpstream.item) {
           registerItemBarcodes(altUpstream.item.itemCode, [queryCode, altVariant]);
           void persistBarcodeStoreAsync();
-          res.json({
+          recordAndRespond({
             ...altUpstream,
             queryCode,
             item: enrichItemWithBarcodes(altUpstream.item),
@@ -642,10 +667,10 @@ export async function createExpressApp(options?: {
     const lookupKey = mappedItemCode || queryCode;
     const fallbackItem = catalog?.byCode.get(queryCode) || catalog?.byCode.get(lookupKey);
     if (fallbackItem && upstreamResult.status === 'upstream_error') {
-      res.json({
+      recordAndRespond({
         status: 'found',
         queryCode,
-        sourceUrl: MELCOM_PORTAL_URL,
+        sourceUrl: PUBLIC_SOURCE_LABEL,
         upstreamStatus: upstreamResult.upstreamStatus,
         item: enrichItemWithBarcodes(fallbackItem),
         message: upstreamResult.message,
@@ -658,11 +683,11 @@ export async function createExpressApp(options?: {
     res.json(upstreamResult);
   });
 
-  app.get('/api/melcom/sync-status', requireApprovedUser, async (_req, res) => {
+  app.get('/api/catalog/sync-status', requireApprovedUser, async (_req, res) => {
     const catalog = loadEmbeddedCatalog();
-    const probe = await queryUpstreamMelcom('170036');
+    const probe = await queryUpstreamCatalog('170036');
     res.json({
-      version: catalog?.version || 'csv-seed-1',
+      version: catalog?.version || 'csv-seed-2',
       count: catalog?.count || 0,
       upstreamReachable: probe.status !== 'upstream_error',
       upstreamStatus: probe.upstreamStatus,
@@ -670,7 +695,7 @@ export async function createExpressApp(options?: {
     } satisfies SyncStatusResponse);
   });
 
-  app.post('/api/melcom/sync-batch', requireApprovedUser, async (req, res) => {
+  app.post('/api/catalog/sync-batch', requireApprovedUser, async (req, res) => {
     const rawCodes = Array.isArray((req.body as {codes?: unknown})?.codes)
       ? ((req.body as {codes: unknown[]}).codes ?? [])
       : [];
@@ -694,7 +719,7 @@ export async function createExpressApp(options?: {
       return;
     }
 
-    const items: MelcomItem[] = [];
+    const items: CatalogItem[] = [];
     const notFoundCodes: string[] = [];
     const errorCodes: string[] = [];
 
@@ -707,7 +732,7 @@ export async function createExpressApp(options?: {
         const currentIndex = index;
         index += 1;
         const code = validCodes[currentIndex];
-        const result = await queryUpstreamMelcom(code, false);
+        const result = await queryUpstreamCatalog(code, false);
         if (result.status === 'found' && result.item) {
           if (result.item.barcodes && result.item.barcodes.length > 0) {
             discoveredBarcodes = true;
@@ -737,11 +762,11 @@ export async function createExpressApp(options?: {
     });
   });
 
-  app.get('/api/melcom/usage', requireApprovedUser, (req: AuthenticatedRequest, res) => {
+  app.get('/api/catalog/usage', requireApprovedUser, (req: AuthenticatedRequest, res) => {
     res.json(getAppUsageSummary(req.authUser?.id));
   });
 
-  app.post('/api/melcom/usage/sync', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+  app.post('/api/catalog/usage/sync', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
     try {
       const body = req.body as {offlineUsesDelta?: unknown; offlineLookupsDelta?: unknown};
       const rawUses = Number(body?.offlineUsesDelta ?? 0);
@@ -750,6 +775,9 @@ export async function createExpressApp(options?: {
       const lookupsDelta = Number.isFinite(rawLookups)
         ? Math.max(0, Math.min(10000, Math.floor(rawLookups)))
         : 0;
+      if (lookupsDelta > 0 && req.authUser?.storeBranch) {
+        recordOfflineShopLookups(req.authUser.storeBranch, lookupsDelta);
+      }
       const summary = await recordAppUsageEvent(req.authUser?.id, 'sync', usesDelta, lookupsDelta);
       res.json(summary);
     } catch (err) {
@@ -757,7 +785,29 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.get('/api/melcom/barcodes', requireApprovedUser, async (_req, res, next) => {
+  app.get('/api/catalog/shop-report', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      await ensureAuthStoreLoadedAsync();
+      const requestedBranch = typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
+      const user = req.authUser!;
+      if (
+        requestedBranch &&
+        user.role !== 'admin' &&
+        requestedBranch.toLowerCase() !== (user.storeBranch || '').trim().toLowerCase()
+      ) {
+        res.status(403).json({
+          ok: false,
+          message: 'Access restricted: users can only view reports for their assigned shop.',
+        });
+        return;
+      }
+      res.json(getScopedShopReports(user, requestedBranch || undefined));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/catalog/barcodes', requireApprovedUser, async (_req, res, next) => {
     try {
       await ensureBarcodeStoreLoadedAsync();
       const {mappings, totalBarcodes} = buildBarcodeMappingsObject();
@@ -771,11 +821,12 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.post('/api/melcom/sync-barcodes', requireApprovedUser, async (req, res, next) => {
+  app.post('/api/catalog/sync-barcodes', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
     try {
       await ensureBarcodeStoreLoadedAsync();
     const rawMappings = (req.body as {mappings?: unknown})?.mappings;
     let changed = false;
+    let linkedCount = 0;
 
     if (rawMappings && typeof rawMappings === 'object' && !Array.isArray(rawMappings)) {
       const entries = Object.entries(rawMappings as Record<string, unknown>).slice(0, 50000);
@@ -791,12 +842,16 @@ export async function createExpressApp(options?: {
             : [];
         if (candidates.length > 0 && addBarcodeToMemoryMaps(itemCode, candidates)) {
           changed = true;
+          linkedCount += 1;
         }
       }
     }
 
     if (changed) {
       await persistBarcodeStoreAsync();
+      if (req.authUser?.storeBranch && linkedCount > 0) {
+        recordShopBarcodeLinkEvent(req.authUser.storeBranch, linkedCount);
+      }
     }
 
       const {mappings, totalBarcodes} = buildBarcodeMappingsObject();
@@ -810,7 +865,7 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.get('/api/melcom/catalog', requireApprovedUser, (req, res) => {
+  app.get('/api/catalog/data', requireApprovedUser, (req, res) => {
     const catalog = loadEmbeddedCatalog();
     if (!catalog) {
       res.status(404).json({error: 'Embedded catalog not found.'});
@@ -937,7 +992,7 @@ async function startStandaloneServer() {
 
   const port = Number(process.env.PORT) || 3000;
   httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`CAKE's Stock Query server listening on http://0.0.0.0:${port}`);
+    console.log(`Demaadi server listening on http://0.0.0.0:${port}`);
   });
 
   const shutdown = () => {

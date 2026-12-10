@@ -9,7 +9,6 @@ import {
   KeyRound,
   Lock,
   Mail,
-  ScanBarcode,
   Share2,
   ShieldCheck,
   UserCheck,
@@ -22,6 +21,7 @@ import {apiUrl} from '../utils/apiUrl.ts';
 import {executeScanFeedback} from '../utils/scannerFeedback.ts';
 import {
   getLatestLocalSignupRecord,
+  getOrCreateClientDeviceId,
   getRememberedAuthSummary,
   saveLocalSignupRecord,
   updateLocalSignupStatus,
@@ -101,13 +101,15 @@ async function fetchAuthWithTimeout(
   timeoutMs = 8000,
 ): Promise<Response> {
   const target = apiUrl(path);
+  const headers = new Headers(init.headers);
+  headers.set('X-Device-Id', getOrCreateClientDeviceId());
   if (typeof AbortController === 'undefined') {
-    return fetch(target, init);
+    return fetch(target, {...init, headers});
   }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(target, {...init, signal: controller.signal});
+    return await fetch(target, {...init, headers, signal: controller.signal});
   } finally {
     window.clearTimeout(timer);
   }
@@ -201,7 +203,7 @@ export function AuthGate({
       Notification.permission === 'granted'
     ) {
       try {
-        new Notification("CAKE's Stock Query — Account Approved", {
+        new Notification('Demaadi — Account Approved', {
           body: `@${username} has been approved! Open the app to sign in.`,
         });
       } catch {
@@ -335,8 +337,8 @@ export function AuthGate({
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
       try {
         await navigator.share({
-          title: "CAKE's Stock Query — Staff Signup",
-          text: "Request access to CAKE's Stock Query:",
+          title: 'Demaadi — Staff Signup',
+          text: 'Request access to Demaadi:',
           url: shareUrl,
         });
         setLinkShareNotice('Signup link shared.');
@@ -753,12 +755,14 @@ export function AuthGate({
       <header className="bg-[#C8161D] px-4 py-3 text-white shadow-sm sm:px-6">
         <div className="mx-auto flex max-w-md items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/15">
-              <ScanBarcode className="h-5 w-5" />
-            </div>
+            <img
+              src="/demaadi-logo.png"
+              alt="Demaadi"
+              className="h-9 w-9 rounded-xl object-cover shadow-xs"
+            />
             <div>
               <h1 className="font-display text-base font-bold tracking-tight sm:text-lg">
-                CAKE&apos;s Stock Query
+                Demaadi
               </h1>
               <p className="text-[11px] text-white/85">Authorized Access Gate</p>
             </div>
@@ -779,6 +783,13 @@ export function AuthGate({
       {/* Main Centered Auth Card */}
       <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center px-4 py-6">
         <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
+          <div className="mb-5 flex flex-col items-center text-center">
+            <img
+              src="/demaadi-logo.png"
+              alt="Demaadi logo"
+              className="h-40 w-40 rounded-3xl object-cover shadow-md ring-1 ring-slate-200/80"
+            />
+          </div>
           {bootstrapRequired ? (
             <>
               <div className="mb-5">
@@ -947,7 +958,7 @@ export function AuthGate({
                 <form onSubmit={handleLoginSubmit} className="space-y-3.5">
                   <div>
                     <h2 className="font-display text-lg font-bold text-slate-900">
-                      Sign In to CAKE&apos;s Stock Query
+                      Sign In to Demaadi
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-500">
                       Only administrator-approved accounts can access scanner &amp; database tools.
@@ -1072,7 +1083,7 @@ export function AuthGate({
                       {/* Install App Prompt Immediately After Signup (Android, iOS & Windows) */}
                       <div className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] p-4 text-left">
                         <p className="text-xs font-bold text-[#0B4A8A]">
-                          Install CAKE&apos;s Stock Query on This Device
+                          Install Demaadi on This Device
                         </p>
                         <p className="mt-1 text-[11px] leading-relaxed text-slate-700">
                           {isInstalled

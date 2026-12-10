@@ -37,7 +37,7 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         includeAssets: [
           'apple-touch-icon.png',
-          'icon.svg',
+          'demaadi-logo.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
@@ -45,10 +45,10 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: "CAKE's Stock Query",
-          short_name: 'Stock Query',
+          name: 'Demaadi',
+          short_name: 'Demaadi',
           description:
-            'Offline-ready phone barcode scanner and internal price catalog for item.melcom.com.',
+            'Offline-ready phone barcode scanner and internal shop stock catalog for Demaadi.',
           theme_color: '#C8161D',
           background_color: '#F6F7F9',
           display: 'standalone',
