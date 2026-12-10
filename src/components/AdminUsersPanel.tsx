@@ -11,6 +11,7 @@ import {
   KeyRound,
   RefreshCw,
   Search,
+  Share2,
   ShieldCheck,
   Trash2,
   UserCheck,
@@ -260,9 +261,18 @@ export function AdminUsersPanel({
     }
   };
 
+  const getSignupShareUrl = () => {
+    if (typeof window === 'undefined') return '';
+    const params = new URLSearchParams({mode: 'signup'});
+    if (branchFilter !== 'all' && branchFilter.trim()) {
+      params.set('branch', branchFilter.trim());
+    }
+    return `${window.location.origin}/?${params.toString()}`;
+  };
+
   const handleCopySignupLink = async () => {
     if (typeof window === 'undefined') return;
-    const shareUrl = `${window.location.origin}/?mode=signup`;
+    const shareUrl = getSignupShareUrl();
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(shareUrl);
@@ -294,6 +304,30 @@ export function AdminUsersPanel({
     }
 
     setFeedback({type: 'ok', text: `Share signup link: ${shareUrl}`});
+  };
+
+  const handleShareSignupLink = async () => {
+    if (typeof window === 'undefined') return;
+    const shareUrl = getSignupShareUrl();
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: "CAKE's Stock Query — Staff Signup",
+          text:
+            branchFilter !== 'all'
+              ? `Request CAKE's Stock Query access for ${branchFilter}:`
+              : "Request access to CAKE's Stock Query using this signup link:",
+          url: shareUrl,
+        });
+        setFeedback({type: 'ok', text: 'Signup link shared.'});
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+    await handleCopySignupLink();
   };
 
   const applyOfflineQuickStatus = async (user: AuthUser, nextStatus: UserStatus) => {
@@ -810,6 +844,15 @@ export function AdminUsersPanel({
 
             <button
               type="button"
+              onClick={() => void handleShareSignupLink()}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#8FCBFF] bg-[#EAF5FF] px-3 py-1.5 text-xs font-bold text-[#0B4A8A] hover:bg-sky-100 whitespace-nowrap"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              <span>Share Signup Link</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => void handleCopySignupLink()}
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
             >
@@ -821,7 +864,7 @@ export function AdminUsersPanel({
               ) : (
                 <>
                   <Copy className="h-3.5 w-3.5" />
-                  <span>Copy Signup Link</span>
+                  <span>Copy Link</span>
                 </>
               )}
             </button>

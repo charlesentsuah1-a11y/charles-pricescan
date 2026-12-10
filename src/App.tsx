@@ -1,8 +1,10 @@
 import {type FormEvent, Suspense, lazy, useCallback, useEffect, useRef, useState} from 'react';
 import {
   ArrowLeft,
+  Bell,
   CheckCircle2,
   Database,
+  LogOut,
   Maximize2,
   Minimize2,
   Minus,
@@ -19,7 +21,14 @@ import {
 import {AuthGate} from './components/AuthGate.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {apiUrl} from './utils/apiUrl.ts';
-import {playScanBeep, triggerNativeHardwareScanner} from './utils/scannerFeedback.ts';
+import {
+  type ScanFeedbackMode,
+  executeScanFeedback,
+  loadScanFeedbackMode,
+  saveScanFeedbackMode,
+  triggerNativeHardwareScanner,
+  unlockScanAudio,
+} from './utils/scannerFeedback.ts';
 
 const AdminUsersPanel = lazy(() =>
   import('./components/AdminUsersPanel.tsx').then((m) => ({default: m.AdminUsersPanel})),
@@ -187,6 +196,10 @@ export default function App() {
   const [scaleIndex, setScaleIndex] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [canFullscreen] = useState(() => isFullscreenSupported());
+  const [feedbackMode, setFeedbackMode] = useState<ScanFeedbackMode>(() =>
+    loadScanFeedbackMode(),
+  );
+  const [adminApprovalAlert, setAdminApprovalAlert] = useState<string | null>(null);
 
   const authTokenRef = useRef<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -194,6 +207,9 @@ export default function App() {
   const syncDoneTimerRef = useRef<number | null>(null);
   const hasRecordedSessionUseRef = useRef(false);
   const prevOnlineRef = useRef(isOnline);
+  const lastPendingCountRef = useRef<number | null>(null);
+  const feedbackModeRef = useRef<ScanFeedbackMode>(feedbackMode);
+  feedbackModeRef.current = feedbackMode;
 
   const isApprovedSession = Boolean(
     currentUser && currentUser.status === 'approved' && (authToken || isOfflineSession),
@@ -550,6 +566,8 @@ export default function App() {
     setLookupResult(null);
     setActivePanel('scanner');
     setPendingAdminCount(0);
+    setAdminApprovalAlert(null);
+    lastPendingCountRef.current = null;
     setSyncDoneBanner(null);
     setAuthNotice('You have been signed out.');
 
@@ -568,7 +586,26 @@ export default function App() {
     }
   }, [currentUser?.username]);
 
-  // Keep pending admin approvals badge & offline admin cache synced whenever admin is online or offline
+  const handleExitApp = useCallback(async () => {
+    setIsScanning(false);
+    try {
+      const doc = document as VendorDocument;
+      if (getActiveFullscreenElement()) {
+        if (doc.exitFullscreen) {
+          await doc.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        } else if (doc.msExitFullscreen) {
+          await doc.msExitFullscreen();
+        }
+      }
+    } catch {
+      // Ignore fullscreen exit error
+    }
+    handleLogout();
+  }, [handleLogout]);
+
+  // Keep pending admin approvals badge, notifications & offline admin cache synced whenever admin is online or offline
   useEffect(() => {
     if (!isApprovedSession || currentUser?.role !== 'admin') {
       return;
@@ -578,7 +615,9 @@ export default function App() {
       if (!isOnline || !authToken) {
         const cached = await getCachedAdminUsersSnapshot(currentUser);
         if (active) {
-          setPendingAdminCount(cached.users.filter((u) => u.status === 'pending').length);
+          const nextPending = cached.users.filter((u) => u.status === 'pending').length;
+          setPendingAdminCount(nextPending);
+          lastPendingCountRef.current = nextPending;
         }
         return;
       }
@@ -595,7 +634,42 @@ export default function App() {
           isEphemeralServerless?: boolean;
         };
         if (active && Array.isArray(data.users)) {
-          setPendingAdminCount(data.users.filter((u) => u.status === 'pending').length);
+          const pendingUsers = data.users.filter((u) => u.status === 'pending');
+          const nextPending = pendingUsers.length;
+          const prevPending = lastPendingCountRef.current;
+          setPendingAdminCount(nextPending);
+          lastPendingCountRef.current = nextPending;
+
+          if (
+            nextPending > 0 &&
+            (prevPending === null || nextPending > prevPending)
+          ) {
+            const latest = pendingUsers[0];
+            const alertText =
+              nextPending === 1 && latest
+                ? `New signup awaiting approval: ${latest.fullName || latest.username}${latest.storeBranch ? ` (${latest.storeBranch})` : ''}`
+                : `${nextPending} staff signups awaiting admin approval.`;
+            setAdminApprovalAlert(alertText);
+            if (prevPending !== null && nextPending > prevPending) {
+              executeScanFeedback(feedbackModeRef.current);
+              if (
+                typeof window !== 'undefined' &&
+                typeof Notification !== 'undefined' &&
+                Notification.permission === 'granted'
+              ) {
+                try {
+                  new Notification("CAKE's Stock Query — Signup Approval Needed", {
+                    body: alertText,
+                  });
+                } catch {
+                  // Ignore notification errors
+                }
+              }
+            }
+          } else if (nextPending === 0) {
+            setAdminApprovalAlert(null);
+          }
+
           await saveCachedAdminUsersSnapshot({
             users: data.users,
             branches: Array.isArray(data.branches) ? data.branches : [],
@@ -609,8 +683,26 @@ export default function App() {
       }
     }
     void syncAndCacheAdminUsers();
+
+    const intervalId =
+      isOnline && authToken
+        ? window.setInterval(() => {
+            void syncAndCacheAdminUsers();
+          }, 30000)
+        : null;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void syncAndCacheAdminUsers();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
     return () => {
       active = false;
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+      }
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [isApprovedSession, currentUser, isOnline, authToken]);
 
@@ -819,6 +911,7 @@ export default function App() {
   );
 
   const handleStartScan = useCallback(() => {
+    unlockScanAudio();
     setActivePanel('scanner');
     setBarcode('');
     setIsScanning(true);
@@ -900,7 +993,7 @@ export default function App() {
       if (buffer.length >= 3) {
         const scanned = buffer.trim().toUpperCase();
         buffer = '';
-        playScanBeep();
+        executeScanFeedback(feedbackModeRef.current);
         setIsScanning(false);
         void executeLookup(scanned);
       } else {
@@ -1175,9 +1268,57 @@ export default function App() {
                 )}
               </button>
             )}
+
+            {/* Exit Button */}
+            <button
+              type="button"
+              onClick={() => void handleExitApp()}
+              aria-label="Exit session"
+              title="Exit"
+              className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-full bg-white/15 px-2 text-xs font-bold text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3"
+            >
+              <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              <span className="hidden sm:inline">Exit</span>
+            </button>
           </div>
         </div>
       </header>
+
+      {/* Admin Signup Approval Notification Banner */}
+      {currentUser.role === 'admin' && adminApprovalAlert && activePanel !== 'admin' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-amber-950 sm:px-6"
+        >
+          <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-xs font-semibold">
+            <div className="flex min-w-0 items-center gap-2">
+              <Bell className="h-3.5 w-3.5 shrink-0 text-[#C8161D]" />
+              <span className="truncate">{adminApprovalAlert}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsScanning(false);
+                  setActivePanel('admin');
+                }}
+                className="rounded-lg bg-[#C8161D] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#a91218] whitespace-nowrap"
+              >
+                Review
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdminApprovalAlert(null)}
+                aria-label="Dismiss approval notification"
+                className="flex h-6 w-6 items-center justify-center rounded text-amber-800 hover:bg-amber-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Live Daily Sync Alert Banner */}
       {isSyncing && (
@@ -1291,14 +1432,19 @@ export default function App() {
               />
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1 flex-col justify-between gap-1.5 sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
+            <div className="flex min-h-0 flex-1 flex-col justify-between gap-1.5 overflow-y-auto sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6 lg:overflow-visible">
               {/* Scanner + Query Box + Desktop Action Buttons */}
-              <div className="flex min-h-0 flex-1 flex-col lg:col-span-5 lg:flex-initial lg:space-y-3">
+              <div className="flex shrink-0 flex-col lg:col-span-5 lg:space-y-3">
                 <BarcodeScannerViewport
                   barcode={barcode}
                   isScanning={isScanning}
                   isLoading={isLoading}
                   inputRef={inputRef}
+                  feedbackMode={feedbackMode}
+                  onFeedbackModeChange={(mode) => {
+                    setFeedbackMode(mode);
+                    saveScanFeedbackMode(mode);
+                  }}
                   onBarcodeChange={(value) => setBarcode(value)}
                   onSubmitLookup={handleFormSubmit}
                   onBarcodeDetected={handleBarcodeDetected}

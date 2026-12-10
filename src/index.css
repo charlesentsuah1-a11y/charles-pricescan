@@ -66,8 +66,10 @@
 }
 
 .viewfinder-height {
-  min-height: 33.333vh;
-  min-height: 33.333dvh;
+  height: 24vh;
+  height: 24dvh;
+  min-height: 150px;
+  max-height: 30dvh;
 }
 
 @media (min-width: 1024px) {
@@ -77,10 +79,10 @@
   }
 
   .viewfinder-height {
-    height: 34vh;
-    height: 34dvh;
-    min-height: 280px;
-    max-height: 420px;
+    height: 30vh;
+    height: 30dvh;
+    min-height: 220px;
+    max-height: 340px;
   }
 }
 

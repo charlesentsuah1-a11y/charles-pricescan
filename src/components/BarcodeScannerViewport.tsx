@@ -19,16 +19,25 @@ import {
   RefreshCw,
   ScanBarcode,
   Search,
+  Smartphone,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import {playScanBeep} from '../utils/scannerFeedback.ts';
+import {
+  type ScanFeedbackMode,
+  executeScanFeedback,
+  loadScanFeedbackMode,
+  saveScanFeedbackMode,
+  unlockScanAudio,
+} from '../utils/scannerFeedback.ts';
 
 interface BarcodeScannerViewportProps {
   barcode: string;
   isScanning: boolean;
   isLoading: boolean;
   inputRef: RefObject<HTMLInputElement | null>;
+  feedbackMode?: ScanFeedbackMode;
+  onFeedbackModeChange?: (mode: ScanFeedbackMode) => void;
   onBarcodeChange: (value: string) => void;
   onSubmitLookup: (e: FormEvent) => void;
   onBarcodeDetected: (barcode: string) => void;
@@ -150,6 +159,8 @@ export function BarcodeScannerViewport({
   isScanning,
   isLoading,
   inputRef,
+  feedbackMode: controlledFeedbackMode,
+  onFeedbackModeChange,
   onBarcodeChange,
   onSubmitLookup,
   onBarcodeDetected,
@@ -175,9 +186,22 @@ export function BarcodeScannerViewport({
   const [retryCounter, setRetryCounter] = useState(0);
 
   const [isManualInput, setIsManualInput] = useState(false);
-  const [soundEnabled, setSoundEnabled] = useState(true);
-  const soundEnabledRef = useRef(soundEnabled);
-  soundEnabledRef.current = soundEnabled;
+  const [internalFeedbackMode, setInternalFeedbackMode] = useState<ScanFeedbackMode>(() =>
+    loadScanFeedbackMode(),
+  );
+  const [showFeedbackMenu, setShowFeedbackMenu] = useState(false);
+  const feedbackMode = controlledFeedbackMode ?? internalFeedbackMode;
+  const feedbackModeRef = useRef<ScanFeedbackMode>(feedbackMode);
+  feedbackModeRef.current = feedbackMode;
+
+  const selectFeedbackMode = (nextMode: ScanFeedbackMode) => {
+    unlockScanAudio();
+    setInternalFeedbackMode(nextMode);
+    saveScanFeedbackMode(nextMode);
+    onFeedbackModeChange?.(nextMode);
+    setShowFeedbackMenu(false);
+    executeScanFeedback(nextMode);
+  };
 
   // Ensure legacy iOS Safari/WKWebView inline video playback attribute is set
   useEffect(() => {
@@ -203,16 +227,7 @@ export function BarcodeScannerViewport({
     }
     lastScanRef.current = {code: normalized, time: now};
 
-    if (soundEnabledRef.current) {
-      playScanBeep();
-    }
-    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-      try {
-        navigator.vibrate(60);
-      } catch {
-        // Ignore vibration restrictions
-      }
-    }
+    executeScanFeedback(feedbackModeRef.current);
     onDetectedRef.current(normalized);
   }, []);
 
@@ -648,11 +663,11 @@ export function BarcodeScannerViewport({
   };
 
   return (
-    <section className="flex min-h-0 flex-1 flex-col rounded-[20px] bg-[#040D1E] p-2 text-white shadow-sm sm:p-3.5 lg:flex-initial">
+    <section className="flex shrink-0 flex-col rounded-[20px] bg-[#040D1E] p-2 text-white shadow-sm sm:p-3.5">
       <div id="barcode-frame-scratch" className="hidden" aria-hidden="true" />
 
-      {/* See-Through Live Scanner Viewfinder (1/3+ screen height with vh fallback) */}
-      <div className="viewfinder-height relative w-full flex-1 overflow-hidden rounded-2xl border border-[#19253C] bg-[#071124] lg:flex-none">
+      {/* See-Through Live Scanner Viewfinder (1/3 screen height) */}
+      <div className="viewfinder-height relative w-full overflow-hidden rounded-2xl border border-[#19253C] bg-[#071124]">
         <video
           ref={videoRef}
           autoPlay
@@ -750,19 +765,77 @@ export function BarcodeScannerViewport({
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setSoundEnabled((prev) => !prev)}
-              aria-label={soundEnabled ? 'Mute scan beep' : 'Unmute scan beep'}
-              title={soundEnabled ? 'Mute scan beep' : 'Unmute scan beep'}
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-[#040D1E]/75 text-slate-100 transition-colors hover:bg-[#1B263B] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9"
-            >
-              {soundEnabled ? (
-                <Volume2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-              ) : (
-                <VolumeX className="h-3.5 w-3.5 text-slate-400 sm:h-4 sm:w-4" />
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowFeedbackMenu((prev) => !prev)}
+                aria-label="Scan feedback options: Sound, Vibrate, Both, or Mute"
+                title={`Scan feedback: ${
+                  feedbackMode === 'both'
+                    ? 'Sound + Vibrate'
+                    : feedbackMode === 'sound'
+                      ? 'Sound Only'
+                      : feedbackMode === 'vibrate'
+                        ? 'Vibrate Only'
+                        : 'Muted'
+                }`}
+                className={`flex h-8 items-center gap-1 rounded-lg border border-white/15 px-2 text-[11px] font-bold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 ${
+                  feedbackMode === 'mute'
+                    ? 'bg-[#040D1E]/75 text-slate-400 hover:bg-[#1B263B]'
+                    : 'bg-[#040D1E]/85 text-white hover:bg-[#1B263B]'
+                }`}
+              >
+                {feedbackMode === 'both' ? (
+                  <>
+                    <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+                    <Smartphone className="h-3 w-3 text-[#FCD223]" />
+                    <span className="hidden sm:inline">Both</span>
+                  </>
+                ) : feedbackMode === 'sound' ? (
+                  <>
+                    <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+                    <span className="hidden sm:inline">Sound</span>
+                  </>
+                ) : feedbackMode === 'vibrate' ? (
+                  <>
+                    <Smartphone className="h-3.5 w-3.5 text-[#FCD223]" />
+                    <span className="hidden sm:inline">Vibrate</span>
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+                    <span className="hidden sm:inline">Mute</span>
+                  </>
+                )}
+              </button>
+
+              {showFeedbackMenu && (
+                <div className="absolute top-10 right-0 z-30 w-44 rounded-xl border border-white/15 bg-[#040D1E]/95 p-1.5 text-xs shadow-xl backdrop-blur-md">
+                  {(
+                    [
+                      ['both', 'Sound + Vibrate'],
+                      ['sound', 'Sound Only'],
+                      ['vibrate', 'Vibrate Only'],
+                      ['mute', 'Mute'],
+                    ] as Array<[ScanFeedbackMode, string]>
+                  ).map(([modeKey, label]) => (
+                    <button
+                      key={modeKey}
+                      type="button"
+                      onClick={() => selectFeedbackMode(modeKey)}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left font-semibold transition-colors ${
+                        feedbackMode === modeKey
+                          ? 'bg-[#C8161D] text-white'
+                          : 'text-slate-200 hover:bg-white/10'
+                      }`}
+                    >
+                      <span>{label}</span>
+                      {feedbackMode === modeKey && <span className="text-[10px]">Active</span>}
+                    </button>
+                  ))}
+                </div>
               )}
-            </button>
+            </div>
           </div>
         </div>
 

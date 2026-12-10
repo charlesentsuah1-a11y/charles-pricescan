@@ -1,5 +1,4 @@
-import {useState} from 'react';
-import {ChevronDown, RotateCcw, WifiOff} from 'lucide-react';
+import {RotateCcw, WifiOff} from 'lucide-react';
 import type {LookupResponse} from '../types/melcom.ts';
 
 interface PriceDisplayCardProps {
@@ -10,8 +9,6 @@ interface PriceDisplayCardProps {
   textScale: number;
   onRetry: () => void;
 }
-
-type StockMetricView = 'shop' | 'sales' | 'penPo';
 
 function formatPriceDisplay(raw: string): string {
   const cleaned = raw.trim();
@@ -44,8 +41,6 @@ export function PriceDisplayCard({
   textScale,
   onRetry,
 }: PriceDisplayCardProps) {
-  const [stockMetric, setStockMetric] = useState<StockMetricView>('shop');
-
   const item = result?.status === 'found' ? result.item : undefined;
 
   let descriptionMeta = isOnline ? 'item.melcom.com · Ready' : 'Offline DB · Ready';
@@ -84,16 +79,7 @@ export function PriceDisplayCard({
       : 'None'
     : '—';
 
-  const stockLabel =
-    stockMetric === 'shop' ? 'Shop Stock Qty' : stockMetric === 'sales' ? 'Sales' : 'Pending PO';
-
-  const displayedShopMetric = item
-    ? stockMetric === 'shop'
-      ? item.shop || '0'
-      : stockMetric === 'sales'
-        ? item.sales || '0'
-        : item.penPo || '0'
-    : '—';
+  const displayedShopMetric = item ? item.shop || '0' : '—';
 
   const displayedWarehouse = item ? item.wh || '0' : '—';
   const primaryBarcode =
@@ -213,26 +199,11 @@ export function PriceDisplayCard({
           </p>
         </section>
 
-        {/* Shop Stock Qty with selector */}
+        {/* Shop Stock Qty */}
         <section className="flex min-h-[54px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[100px] sm:p-4">
-          <div className="flex items-center justify-between gap-1">
-            <p className="min-w-0 truncate text-[11px] font-bold text-[#2E5BFF] sm:text-xs">
-              {stockLabel}
-            </p>
-            <div className="relative shrink-0">
-              <select
-                aria-label="Select shop metric"
-                value={stockMetric}
-                onChange={(e) => setStockMetric(e.target.value as StockMetricView)}
-                className="appearance-none rounded-md border border-[#CBD5FF] bg-white py-0.5 pr-4 pl-1.5 text-[11px] font-bold text-[#0B1220] focus:border-[#2E5BFF] focus:outline-none sm:rounded-lg sm:pr-5 sm:pl-2 sm:text-xs"
-              >
-                <option value="shop">A.</option>
-                <option value="sales">SL</option>
-                <option value="penPo">PO</option>
-              </select>
-              <ChevronDown className="pointer-events-none absolute top-1/2 right-1 h-3 w-3 -translate-y-1/2 text-slate-600 sm:right-1.5" />
-            </div>
-          </div>
+          <p className="truncate text-[11px] font-bold text-[#2E5BFF] sm:text-xs">
+            Shop Stock Qty
+          </p>
 
           <p
             className="truncate font-mono font-bold tracking-tight text-[#0B1220]"

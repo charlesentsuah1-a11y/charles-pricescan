@@ -1,20 +1,25 @@
-import {type FormEvent, useEffect, useState} from 'react';
+import {type FormEvent, useCallback, useEffect, useState} from 'react';
 import {
+  Bell,
   CheckCircle2,
   Clock,
+  Download,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
   Mail,
   ScanBarcode,
+  Share2,
   ShieldCheck,
   UserCheck,
   UserPlus,
   WifiOff,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
+import {usePWAInstall} from '../hooks/usePWAInstall.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
+import {executeScanFeedback} from '../utils/scannerFeedback.ts';
 import {
   getLatestLocalSignupRecord,
   getRememberedAuthSummary,
@@ -150,6 +155,17 @@ export function AuthGate({
   const [localSignupRecord, setLocalSignupRecord] = useState<LocalSignupRecord | null>(null);
   const [checkingSignupStatus, setCheckingSignupStatus] = useState(false);
 
+  const {isInstallable, isInstalled, isIOS, isWindows, install} = usePWAInstall();
+  const [installPromptMessage, setInstallPromptMessage] = useState<string | null>(null);
+  const [approvalBanner, setApprovalBanner] = useState<string | null>(null);
+  const [linkShareNotice, setLinkShareNotice] = useState<string | null>(null);
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() => {
+    if (typeof window === 'undefined' || typeof Notification === 'undefined') {
+      return 'unsupported';
+    }
+    return Notification.permission;
+  });
+
   // Signup fields (Store Branch applies strictly to signup)
   const [signupFullName, setSignupFullName] = useState('');
   const [signupUsername, setSignupUsername] = useState('');
@@ -218,6 +234,33 @@ export function AuthGate({
     }
   }, [externalNotice]);
 
+  const notifySignupApproved = useCallback((username: string, message?: string) => {
+    const cleanText =
+      message ||
+      `Approved! Your account @${username} has been approved by the administrator. Sign in below.`;
+    setApprovalBanner(cleanText);
+    setInfoMsg(null);
+    setErrorMsg(null);
+    setSignupPendingDone(false);
+    setLoginIdentifier((prev) => prev || username);
+    setMode('login');
+    executeScanFeedback();
+
+    if (
+      typeof window !== 'undefined' &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'granted'
+    ) {
+      try {
+        new Notification("CAKE's Stock Query — Account Approved", {
+          body: `@${username} has been approved! Open the app to sign in.`,
+        });
+      } catch {
+        // Ignore notification errors in restricted contexts
+      }
+    }
+  }, []);
+
   // Load remembered previous login & signup history from IndexedDB and auto-check pending approvals online
   useEffect(() => {
     let active = true;
@@ -253,9 +296,7 @@ export function AuthGate({
                 updatedAt: new Date().toISOString(),
               });
               if (data.status === 'approved') {
-                setLoginIdentifier((prev) => prev || signupRec.username);
-                setMode('login');
-                setInfoMsg(data.message);
+                notifySignupApproved(signupRec.username, data.message);
               }
             }
           } catch {
@@ -268,7 +309,104 @@ export function AuthGate({
     return () => {
       active = false;
     };
-  }, [isOnline]);
+  }, [isOnline, notifySignupApproved]);
+
+  // Poll for administrator approval while a signup is pending so the user gets notified automatically
+  useEffect(() => {
+    if (!isOnline || !localSignupRecord || localSignupRecord.status !== 'pending') {
+      return;
+    }
+    let active = true;
+    const pendingUsername = localSignupRecord.username;
+
+    const checkPendingApproval = async () => {
+      if (!active || !navigator.onLine) return;
+      try {
+        const res = await fetchAuthWithTimeout(
+          '/api/auth/signup-status',
+          {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({identifier: pendingUsername}),
+          },
+          4500,
+        );
+        const {data} = await parseJsonResponse<AuthHistoryCheckResponse>(res);
+        if (!active || !data?.found || !data.status) return;
+        if (data.status !== 'pending') {
+          await updateLocalSignupStatus(pendingUsername, data.status);
+          setLocalSignupRecord((prev) =>
+            prev ? {...prev, status: data.status!, updatedAt: new Date().toISOString()} : prev,
+          );
+          if (data.status === 'approved') {
+            notifySignupApproved(pendingUsername, data.message);
+          } else if (data.status === 'suspended') {
+            setErrorMsg(data.message || 'Your account is currently suspended.');
+            setSignupPendingDone(false);
+          }
+        }
+      } catch {
+        // Retry on next interval
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void checkPendingApproval();
+    }, 12000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkPendingApproval();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [isOnline, localSignupRecord, notifySignupApproved]);
+
+  const handleEnableApprovalAlerts = async () => {
+    if (typeof window === 'undefined' || typeof Notification === 'undefined') return;
+    try {
+      const perm = await Notification.requestPermission();
+      setNotificationPermission(perm);
+    } catch {
+      // Ignore browser notification permission restrictions
+    }
+  };
+
+  const handleShareSignupUrl = async () => {
+    if (typeof window === 'undefined') return;
+    const shareUrl = `${window.location.origin}/?mode=signup`;
+    setLinkShareNotice(null);
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: "CAKE's Stock Query — Staff Signup",
+          text: "Request access to CAKE's Stock Query:",
+          url: shareUrl,
+        });
+        setLinkShareNotice('Signup link shared.');
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        setLinkShareNotice('Signup link copied to clipboard.');
+        return;
+      }
+    } catch {
+      // Fallback notice below
+    }
+    setLinkShareNotice(`Share link: ${shareUrl}`);
+  };
 
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
@@ -550,9 +688,7 @@ export function AuthGate({
           prev ? {...prev, status: data.status!, updatedAt: new Date().toISOString()} : prev,
         );
         if (data.status === 'approved') {
-          setLoginIdentifier(clean);
-          setMode('login');
-          setInfoMsg(data.message);
+          notifySignupApproved(clean, data.message);
           return;
         }
         if (data.status === 'suspended') {
@@ -842,6 +978,13 @@ export function AuthGate({
                 </button>
               </div>
 
+              {approvalBanner && (
+                <div className="mb-4 flex items-start gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-900">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                  <span>{approvalBanner}</span>
+                </div>
+              )}
+
               {errorMsg && (
                 <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">
                   {errorMsg}
@@ -975,30 +1118,125 @@ export function AuthGate({
                           Signup Submitted for Approval
                         </h2>
                         <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                          Your registration has been saved as <strong>Pending</strong>. Once the
-                          administrator approves your account, you can sign in and install the app
-                          for offline &amp; synced access.
+                          Your registration is saved as <strong>Pending</strong>. You will be
+                          notified automatically here as soon as the administrator approves your
+                          account.
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => switchMode('login')}
-                        className="inline-flex h-11 w-full items-center justify-center rounded-xl bg-[#040D1E] px-4 text-sm font-bold text-white hover:bg-slate-800"
-                      >
-                        Back to Sign In
-                      </button>
+
+                      {/* Install App Prompt Immediately After Signup (Android, iOS & Windows) */}
+                      <div className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] p-4 text-left">
+                        <p className="text-xs font-bold text-[#0B4A8A]">
+                          Install CAKE&apos;s Stock Query on This Device
+                        </p>
+                        <p className="mt-1 text-[11px] leading-relaxed text-slate-700">
+                          {isInstalled
+                            ? 'The app is already installed on this device for instant offline & online scanning.'
+                            : isIOS
+                              ? 'On iPhone or iPad: open in Safari, tap Share, then choose "Add to Home Screen" before your first sign-in.'
+                              : isWindows
+                                ? 'Install on Windows (Edge or Chrome) to run from your Desktop or Start Menu offline & online.'
+                                : isInstallable
+                                  ? 'Install now so the app is ready on your home screen as soon as your signup is approved.'
+                                  : 'Install on Android, iOS, or Windows for offline barcode lookup and instant access.'}
+                        </p>
+                        {!isInstalled && (
+                          <div className="mt-3">
+                            {isInstallable ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const accepted = await install();
+                                  setInstallPromptMessage(
+                                    accepted
+                                      ? 'App installed! Launch it directly from your home screen or Start Menu.'
+                                      : 'Installation dismissed — tap Install anytime from the top bar.',
+                                  );
+                                }}
+                                className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#C8161D] px-4 text-xs font-bold text-white hover:bg-[#a91218]"
+                              >
+                                <Download className="h-4 w-4" />
+                                <span>
+                                  {isWindows ? 'Install App on Windows' : 'Install App Now'}
+                                </span>
+                              </button>
+                            ) : (
+                              <PWAInstallButton
+                                label={
+                                  isIOS
+                                    ? 'How to Install on iPhone / iPad'
+                                    : isWindows
+                                      ? 'How to Install on Windows'
+                                      : 'Install on Android / iOS / Windows'
+                                }
+                              />
+                            )}
+                          </div>
+                        )}
+                        {installPromptMessage && (
+                          <p className="mt-2 text-[11px] font-semibold text-emerald-800">
+                            {installPromptMessage}
+                          </p>
+                        )}
+                      </div>
+
+                      {notificationPermission === 'default' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleEnableApprovalAlerts()}
+                          className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 text-xs font-bold text-amber-900 hover:bg-amber-100"
+                        >
+                          <Bell className="h-4 w-4" />
+                          <span>Notify Me When Approved</span>
+                        </button>
+                      )}
+
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleShareSignupUrl()}
+                          className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-bold text-slate-800 hover:bg-slate-50"
+                        >
+                          <Share2 className="h-4 w-4" />
+                          <span>Share Signup Link</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => switchMode('login')}
+                          className="inline-flex h-11 items-center justify-center rounded-xl bg-[#040D1E] px-4 text-xs font-bold text-white hover:bg-slate-800"
+                        >
+                          Back to Sign In
+                        </button>
+                      </div>
+                      {linkShareNotice && (
+                        <p className="text-[11px] font-semibold text-emerald-700">{linkShareNotice}</p>
+                      )}
                     </div>
                   ) : (
                     <form onSubmit={handleSignupSubmit} className="space-y-3">
-                      <div>
-                        <h2 className="font-display text-lg font-bold text-slate-900">
-                          Request App Access
-                        </h2>
-                        <p className="mt-0.5 text-xs text-slate-500">
-                          Every shared-link registration requires admin approval before access is
-                          granted.
-                        </p>
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h2 className="font-display text-lg font-bold text-slate-900">
+                            Request App Access
+                          </h2>
+                          <p className="mt-0.5 text-xs text-slate-500">
+                            Every shared-link registration requires admin approval before access is
+                            granted.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleShareSignupUrl()}
+                          title="Share signup link"
+                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                        >
+                          <Share2 className="h-3.5 w-3.5" />
+                          <span>Share</span>
+                        </button>
                       </div>
+                      {linkShareNotice && (
+                        <p className="text-[11px] font-semibold text-emerald-700">{linkShareNotice}</p>
+                      )}
 
                       {localSignupRecord && (
                         <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
