@@ -607,6 +607,8 @@ async function fetchBundledDefaultCatalog(): Promise<CatalogSeedPayload | null> 
   return null;
 }
 
+let hasCheckedBundleVersion = false;
+
 export async function ensureCatalogSeeded(): Promise<void> {
   if (seedPromise) {
     return seedPromise;
@@ -619,12 +621,23 @@ export async function ensureCatalogSeeded(): Promise<void> {
     const existingCount = await idbRequest(countTx.objectStore(STORE_ITEMS).count());
     const storedSeedVersion = await getMeta<string>(db, META_SEED_VERSION);
 
-    if (existingCount > 0 && storedSeedVersion) {
+    if (existingCount > 0 && storedSeedVersion && hasCheckedBundleVersion) {
       seededOrReady = true;
       return;
     }
 
     let payload = await fetchBundledDefaultCatalog();
+
+    if (existingCount > 0 && storedSeedVersion) {
+      hasCheckedBundleVersion = true;
+      if (!payload || payload.version === storedSeedVersion) {
+        seededOrReady = true;
+        return;
+      }
+      await seedCatalogFromPayload(db, payload, true);
+      seededOrReady = true;
+      return;
+    }
 
     if (!payload && authTokenGetter()) {
       const response = await authedFetch('/api/melcom/catalog');
@@ -639,6 +652,7 @@ export async function ensureCatalogSeeded(): Promise<void> {
     }
 
     await seedCatalogFromPayload(db, payload, existingCount > 0);
+    hasCheckedBundleVersion = true;
     seededOrReady = true;
   })();
 

@@ -201,6 +201,7 @@ export default function App() {
     loadScanFeedbackMode(),
   );
   const [adminApprovalAlert, setAdminApprovalAlert] = useState<string | null>(null);
+  const [appUpdateBanner, setAppUpdateBanner] = useState(false);
 
   const authTokenRef = useRef<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -233,6 +234,27 @@ export default function App() {
       if (syncDoneTimerRef.current !== null) {
         window.clearTimeout(syncDoneTimerRef.current);
       }
+    };
+  }, []);
+
+  // Automatically reload links and installed PWAs smoothly when a pushed update activates
+  useEffect(() => {
+    let reloadTimer: number | null = null;
+    const handleAppUpdated = () => {
+      setAppUpdateBanner(true);
+      if (reloadTimer !== null) {
+        window.clearTimeout(reloadTimer);
+      }
+      reloadTimer = window.setTimeout(() => {
+        window.location.reload();
+      }, 1500);
+    };
+    window.addEventListener('cake:app-updated', handleAppUpdated);
+    return () => {
+      if (reloadTimer !== null) {
+        window.clearTimeout(reloadTimer);
+      }
+      window.removeEventListener('cake:app-updated', handleAppUpdated);
     };
   }, []);
 
@@ -524,6 +546,7 @@ export default function App() {
     }
     if (wentOnline && isApprovedSession) {
       void triggerDailySyncIfDue(false);
+      void syncBarcodesSnapshot();
       void syncAppUsageWithServer(true).then(() => getDatabaseStats().then(setDbStats).catch(() => {}));
     }
   }, [isOnline, isApprovedSession, refreshAuthStatus, triggerDailySyncIfDue]);
@@ -781,6 +804,8 @@ export default function App() {
     }
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
+        void syncBarcodesSnapshot();
+        void syncAppUsageWithServer(true);
         void triggerDailySyncIfDue(false);
       }
     };
@@ -1290,6 +1315,31 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Automatic App Update Banner */}
+      {appUpdateBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="shrink-0 border-b border-emerald-300 bg-emerald-50 px-3 py-1.5 text-emerald-950 sm:px-6"
+        >
+          <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-xs font-semibold">
+            <div className="flex min-w-0 items-center gap-2">
+              <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-700" />
+              <span className="truncate">
+                New app update pushed — applying automatically...
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="shrink-0 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-800 whitespace-nowrap"
+            >
+              Reload Now
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Admin Signup Approval Notification Banner */}
       {currentUser.role === 'admin' && adminApprovalAlert && activePanel !== 'admin' && (
