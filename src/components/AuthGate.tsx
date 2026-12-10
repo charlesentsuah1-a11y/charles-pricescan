@@ -254,6 +254,14 @@ export function AuthGate({
               });
               if (data.status === 'approved') {
                 notifySignupApproved(signupRec.username, data.message);
+              } else if (data.status === 'rejected' || data.status === 'suspended') {
+                setErrorMsg(
+                  data.message ||
+                    (data.status === 'rejected'
+                      ? 'Your signup request was cancelled by the administrator.'
+                      : 'Your account is currently suspended.'),
+                );
+                setSignupPendingDone(false);
               }
             }
           } catch {
@@ -300,8 +308,13 @@ export function AuthGate({
           );
           if (data.status === 'approved') {
             notifySignupApproved(pendingUsername, data.message);
-          } else if (data.status === 'suspended') {
-            setErrorMsg(data.message || 'Your account is currently suspended.');
+          } else if (data.status === 'suspended' || data.status === 'rejected') {
+            setErrorMsg(
+              data.message ||
+                (data.status === 'rejected'
+                  ? 'Your signup request was cancelled by the administrator.'
+                  : 'Your account is currently suspended.'),
+            );
             setSignupPendingDone(false);
           }
         }
@@ -480,7 +493,11 @@ export function AuthGate({
         return;
       }
       if (!res.ok || !data.token || !data.user) {
-        if (data.status === 'pending' || data.status === 'suspended') {
+        if (
+          data.status === 'pending' ||
+          data.status === 'suspended' ||
+          data.status === 'rejected'
+        ) {
           void updateRememberedUserStatus(loginIdentifier.trim(), data.status);
           void updateLocalSignupStatus(loginIdentifier.trim(), data.status);
         }
@@ -677,7 +694,8 @@ export function AuthGate({
           notifySignupApproved(clean, data.message);
           return;
         }
-        if (data.status === 'suspended') {
+        if (data.status === 'suspended' || data.status === 'rejected') {
+          setSignupPendingDone(false);
           setErrorMsg(data.message);
           return;
         }
@@ -1248,7 +1266,8 @@ export function AuthGate({
                               className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${
                                 localSignupRecord.status === 'approved'
                                   ? 'bg-emerald-100 text-emerald-800'
-                                  : localSignupRecord.status === 'suspended'
+                                  : localSignupRecord.status === 'suspended' ||
+                                      localSignupRecord.status === 'rejected'
                                     ? 'bg-red-100 text-red-800'
                                     : 'bg-amber-100 text-amber-800'
                               }`}

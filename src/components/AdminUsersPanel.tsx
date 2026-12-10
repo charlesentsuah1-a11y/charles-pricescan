@@ -25,6 +25,7 @@ import {
   getOrCreateClientDeviceId,
   getPendingAdminOps,
   getScopedShopReportsData,
+  removeUserFromLocalAuthStore,
   saveCachedAdminUsersSnapshot,
   saveSignedUpUserCredentials,
   syncPendingAdminOps,
@@ -78,7 +79,7 @@ function formatRecordTimestamp(iso?: string): string {
   });
 }
 
-type FilterTab = 'all' | 'pending' | 'approved' | 'suspended' | 'resets';
+type FilterTab = 'all' | 'pending' | 'approved' | 'rejected' | 'suspended' | 'resets';
 
 export function AdminUsersPanel({
   authToken,
@@ -395,7 +396,12 @@ export function AdminUsersPanel({
     setPendingSyncCount(queue.length);
     setFeedback({
       type: 'ok',
-      text: `${user.username} marked ${nextStatus} offline (queued to sync when connected).`,
+      text:
+        nextStatus === 'rejected'
+          ? `Cancelled and rejected signup for @${user.username} offline (queued to sync when connected).`
+          : nextStatus === 'approved'
+            ? `Approved and stored @${user.username} offline (queued to sync when connected).`
+            : `${user.username} marked ${nextStatus} offline (queued to sync when connected).`,
     });
   };
 
@@ -432,7 +438,12 @@ export function AdminUsersPanel({
       ]);
       setFeedback({
         type: 'ok',
-        text: `${data.user.username} is now ${data.user.status}.`,
+        text:
+          data.user.status === 'rejected'
+            ? `Cancelled and rejected signup for @${data.user.username}.`
+            : data.user.status === 'approved'
+              ? `Approved and stored @${data.user.username} (${data.user.storeBranch || 'Store'}) in the database.`
+              : `${data.user.username} is now ${data.user.status}.`,
       });
     } catch {
       await applyOfflineQuickStatus(user, nextStatus);
@@ -694,7 +705,10 @@ export function AdminUsersPanel({
     const now = new Date().toISOString();
     const nextUsers = users.filter((u) => u.id !== user.id);
     setUsers(nextUsers);
-    await persistOfflineSnapshot(nextUsers);
+    await Promise.all([
+      persistOfflineSnapshot(nextUsers),
+      removeUserFromLocalAuthStore(user.username),
+    ]);
     const queue = await enqueuePendingAdminOp({
       id: `op-${Date.now()}`,
       type: 'delete',
@@ -731,7 +745,10 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.filter((u) => u.id !== user.id);
       setUsers(nextUsers);
-      await persistOfflineSnapshot(nextUsers);
+      await Promise.all([
+        persistOfflineSnapshot(nextUsers),
+        removeUserFromLocalAuthStore(user.username),
+      ]);
       setConfirmDeleteId(null);
       setFeedback({type: 'ok', text: `Deleted account ${user.username}.`});
     } catch {
@@ -912,15 +929,18 @@ export function AdminUsersPanel({
 
   const pendingCount = users.filter((u) => u.status === 'pending').length;
   const approvedCount = users.filter((u) => u.status === 'approved').length;
+  const rejectedCount = users.filter((u) => u.status === 'rejected').length;
   const suspendedCount = users.filter((u) => u.status === 'suspended').length;
+  const activeDirectoryCount = users.filter((u) => u.status !== 'rejected').length;
   const resetCount = users.filter((u) => u.adminResetRequested).length;
 
-  // Build store branch summary counts
+  // Build store branch summary counts (exclude rejected signups)
   const storeCounts = new Map<string, number>();
   for (const b of knownBranches) {
     if (b.trim()) storeCounts.set(b.trim(), 0);
   }
   for (const u of users) {
+    if (u.status === 'rejected') continue;
     const branch = (u.storeBranch || '').trim();
     if (branch) {
       storeCounts.set(branch, (storeCounts.get(branch) ?? 0) + 1);
@@ -932,8 +952,10 @@ export function AdminUsersPanel({
 
   const normalizedSearch = searchTerm.trim().toLowerCase();
   const filteredUsers = users.filter((u) => {
+    if (filter === 'all' && u.status === 'rejected') return false;
     if (filter === 'pending' && u.status !== 'pending') return false;
     if (filter === 'approved' && u.status !== 'approved') return false;
+    if (filter === 'rejected' && u.status !== 'rejected') return false;
     if (filter === 'suspended' && u.status !== 'suspended') return false;
     if (filter === 'resets' && !u.adminResetRequested) return false;
     if (
@@ -1430,7 +1452,7 @@ export function AdminUsersPanel({
               onChange={(e) => setBranchFilter(e.target.value)}
               className="h-9 min-w-[200px] flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-bold text-slate-900 focus:border-[#0B63B8] focus:bg-white focus:outline-none"
             >
-              <option value="all">All Shops ({users.length} accounts)</option>
+              <option value="all">All Shops ({activeDirectoryCount} accounts)</option>
               {storeBranchEntries.map(([branch, count]) => (
                 <option key={branch} value={branch}>
                   {branch} ({count})
@@ -1443,9 +1465,12 @@ export function AdminUsersPanel({
         <div className="flex flex-wrap gap-1.5">
           {(
             [
-              ['all', `All (${users.length})`],
+              ['all', `All (${activeDirectoryCount})`],
               ['pending', `Pending (${pendingCount})`],
               ['approved', `Approved (${approvedCount})`],
+              ...(rejectedCount > 0 || filter === 'rejected'
+                ? ([['rejected', `Rejected (${rejectedCount})`]] as Array<[FilterTab, string]>)
+                : []),
               ['suspended', `Suspended (${suspendedCount})`],
               ['resets', `Reset Requests (${resetCount})`],
             ] as Array<[FilterTab, string]>
@@ -1567,11 +1592,24 @@ export function AdminUsersPanel({
                       {u.status !== 'approved' && (
                         <button
                           type="button"
+                          title="Approve and store this account in the database"
                           onClick={() => void handleQuickStatus(u, 'approved')}
                           className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-xs font-bold text-white hover:bg-emerald-700"
                         >
                           <UserCheck className="h-3.5 w-3.5" />
                           <span>Approve</span>
+                        </button>
+                      )}
+
+                      {u.status === 'pending' && (
+                        <button
+                          type="button"
+                          title="Cancel and reject this signup"
+                          onClick={() => void handleQuickStatus(u, 'rejected')}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-xs font-bold text-white hover:bg-red-700"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          <span>Cancel</span>
                         </button>
                       )}
 
@@ -1586,28 +1624,32 @@ export function AdminUsersPanel({
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => (isEditing ? setEditingId(null) : startEdit(u))}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                        <span>Edit</span>
-                      </button>
+                      {u.status !== 'rejected' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => (isEditing ? setEditingId(null) : startEdit(u))}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            <span>Edit</span>
+                          </button>
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setResetUserId(isResetting ? null : u.id);
-                          setResetPasswordValue('');
-                          setEditingId(null);
-                          setConfirmDeleteId(null);
-                        }}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                      >
-                        <KeyRound className="h-3.5 w-3.5" />
-                        <span>Reset</span>
-                      </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResetUserId(isResetting ? null : u.id);
+                              setResetPasswordValue('');
+                              setEditingId(null);
+                              setConfirmDeleteId(null);
+                            }}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>Reset</span>
+                          </button>
+                        </>
+                      )}
 
                       {!isSelf && (
                         <button
@@ -1691,6 +1733,7 @@ export function AdminUsersPanel({
                           >
                             <option value="approved">Approved</option>
                             <option value="pending">Pending</option>
+                            <option value="rejected">Rejected</option>
                             <option value="suspended">Suspended</option>
                           </select>
                         </div>

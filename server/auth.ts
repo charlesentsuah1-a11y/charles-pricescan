@@ -965,6 +965,7 @@ export function getScopedShopReports(
   companyTotalLookups = Math.max(companyTotalLookups, appUsageState.totalLookups);
 
   for (const u of usersList) {
+    if (u.status === 'rejected') continue;
     const branch = normalizeBranchName(u.storeBranch || '');
     if (!branch) continue;
     const key = shopKeyForBranch(branch);
@@ -1221,7 +1222,9 @@ export async function requireApprovedUser(
         message:
           user.status === 'suspended'
             ? 'Your account has been suspended by the administrator.'
-            : 'Your account is waiting for admin approval.',
+            : user.status === 'rejected'
+              ? 'Your signup request was cancelled by the administrator.'
+              : 'Your account is waiting for admin approval.',
       });
       return;
     }
@@ -1457,11 +1460,12 @@ export function createAuthRouter(): express.Router {
     }
 
     // Check existing signup history by username or email and treat accordingly
-    const existingAccount = usersList.find(
+    const matchingAccounts = usersList.filter(
       (u) => u.username === username || (email && u.email === email),
     );
-    if (existingAccount) {
-      if (existingAccount.status === 'approved') {
+    const blockingAccount = matchingAccounts.find((u) => u.status !== 'rejected');
+    if (blockingAccount) {
+      if (blockingAccount.status === 'approved') {
         res.status(409).json({
           ok: false,
           status: 'approved',
@@ -1471,7 +1475,7 @@ export function createAuthRouter(): express.Router {
         } satisfies AuthMessageResponse);
         return;
       }
-      if (existingAccount.status === 'suspended') {
+      if (blockingAccount.status === 'suspended') {
         res.status(403).json({
           ok: false,
           status: 'suspended',
@@ -1491,25 +1495,57 @@ export function createAuthRouter(): express.Router {
       return;
     }
 
+    const rejectedResubmission = matchingAccounts.find(
+      (u) => u.status === 'rejected' && u.role === 'user' && !u.lastLoginAt,
+    );
+    if (matchingAccounts.some((u) => u.status === 'rejected' && (u.role !== 'user' || Boolean(u.lastLoginAt)))) {
+      res.status(403).json({
+        ok: false,
+        status: 'rejected',
+        existingAccount: true,
+        message: 'This account was rejected by an administrator. Contact your administrator for help.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
     const storeBranch = registerKnownBranch(rawBranch, true);
     const now = new Date().toISOString();
-    const newUser: StoredUserRecord = {
-      id: crypto.randomUUID(),
-      username,
-      email,
-      fullName,
-      storeBranch,
-      role: 'user',
-      status: 'pending',
-      passwordHash: hashPassword(password),
-      tokenVersion: 1,
-      createdAt: now,
-      updatedAt: now,
-      signInCount: 0,
-    };
+    let activeRecord: StoredUserRecord;
+    if (rejectedResubmission) {
+      // Remove any extra stale rejected record sharing the other identifier
+      usersList = usersList.filter(
+        (u) =>
+          u.id === rejectedResubmission.id ||
+          !(u.status === 'rejected' && u.role === 'user' && !u.lastLoginAt && (u.username === username || (email && u.email === email))),
+      );
+      rejectedResubmission.username = username;
+      rejectedResubmission.email = email;
+      rejectedResubmission.fullName = fullName;
+      rejectedResubmission.storeBranch = storeBranch;
+      rejectedResubmission.status = 'pending';
+      rejectedResubmission.passwordHash = hashPassword(password);
+      rejectedResubmission.tokenVersion += 1;
+      rejectedResubmission.updatedAt = now;
+      activeRecord = rejectedResubmission;
+    } else {
+      activeRecord = {
+        id: crypto.randomUUID(),
+        username,
+        email,
+        fullName,
+        storeBranch,
+        role: 'user',
+        status: 'pending',
+        passwordHash: hashPassword(password),
+        tokenVersion: 1,
+        createdAt: now,
+        updatedAt: now,
+        signInCount: 0,
+      };
+      usersList.push(activeRecord);
+    }
 
-    usersList.push(newUser);
-    recordConnectedDevice(req, newUser);
+    recordConnectedDevice(req, activeRecord);
     await persistAuthStoreAsync();
 
       res.status(201).json({
@@ -1566,6 +1602,16 @@ export function createAuthRouter(): express.Router {
         status: 'suspended',
         hasSignedInBefore,
         message: 'Your account is currently suspended. Contact your administrator.',
+      });
+      return;
+    }
+    if (existing.status === 'rejected') {
+      res.json({
+        found: true,
+        status: 'rejected',
+        hasSignedInBefore: false,
+        message:
+          'Your signup request was cancelled by the administrator. You can submit a new signup if needed.',
       });
       return;
     }
@@ -1678,6 +1724,15 @@ export function createAuthRouter(): express.Router {
       return;
     }
 
+    if (user.status === 'rejected') {
+      res.status(403).json({
+        ok: false,
+        status: 'rejected',
+        message: 'Your signup request was cancelled by the administrator.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     rateBuckets.delete(`login:${ip}`);
     const now = new Date().toISOString();
@@ -1764,7 +1819,9 @@ export function createAuthRouter(): express.Router {
           message:
             user.status === 'suspended'
               ? 'Your account has been suspended by the administrator.'
-              : 'Your account is waiting for administrator approval.',
+              : user.status === 'rejected'
+                ? 'Your signup request was cancelled by the administrator.'
+                : 'Your account is waiting for administrator approval.',
         });
         return;
       }
@@ -2085,7 +2142,9 @@ export function createAuthRouter(): express.Router {
       const password = typeof body.password === 'string' ? body.password : '';
       const role: UserRole = body.role === 'admin' ? 'admin' : 'user';
       const status: UserStatus =
-        body.status === 'pending' || body.status === 'suspended' ? body.status : 'approved';
+        body.status === 'pending' || body.status === 'rejected' || body.status === 'suspended'
+          ? body.status
+          : 'approved';
 
       if (fullName.length < 2) {
         res.status(400).json({ok: false, message: 'Full name must be at least 2 characters.'});
@@ -2194,7 +2253,10 @@ export function createAuthRouter(): express.Router {
       const nextRole: UserRole =
         body.role === 'admin' || body.role === 'user' ? body.role : target.role;
       const nextStatus: UserStatus =
-        body.status === 'pending' || body.status === 'approved' || body.status === 'suspended'
+        body.status === 'pending' ||
+        body.status === 'approved' ||
+        body.status === 'rejected' ||
+        body.status === 'suspended'
           ? body.status
           : target.status;
 

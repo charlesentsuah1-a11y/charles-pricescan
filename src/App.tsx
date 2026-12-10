@@ -368,7 +368,12 @@ export default function App() {
           }
         } else if (res.status === 403) {
           const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-          if (rememberedUser && (errData.status === 'suspended' || errData.status === 'pending')) {
+          if (
+            rememberedUser &&
+            (errData.status === 'suspended' ||
+              errData.status === 'pending' ||
+              errData.status === 'rejected')
+          ) {
             await updateRememberedUserStatus(rememberedUser.username, errData.status);
             await updateLocalSignupStatus(rememberedUser.username, errData.status);
           }
@@ -511,7 +516,11 @@ export default function App() {
               if (statusRes.ok && active && upgradeEpoch === authEpochRef.current) {
                 const statusData = (await statusRes.json()) as {found?: boolean; status?: string};
                 if (!statusData.found || statusData.status !== 'approved') {
-                  if (statusData.status === 'suspended' || statusData.status === 'pending') {
+                  if (
+                    statusData.status === 'suspended' ||
+                    statusData.status === 'pending' ||
+                    statusData.status === 'rejected'
+                  ) {
                     await updateRememberedUserStatus(rememberedUsername, statusData.status);
                     await updateLocalSignupStatus(rememberedUsername, statusData.status);
                   }
@@ -526,7 +535,11 @@ export default function App() {
           }
         } else if (res.status === 403) {
           const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-          if (errData.status === 'suspended' || errData.status === 'pending') {
+          if (
+            errData.status === 'suspended' ||
+            errData.status === 'pending' ||
+            errData.status === 'rejected'
+          ) {
             await updateRememberedUserStatus(rememberedUsername, errData.status);
             await updateLocalSignupStatus(rememberedUsername, errData.status);
           }

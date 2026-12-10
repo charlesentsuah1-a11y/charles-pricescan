@@ -238,7 +238,11 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
     try {
       const cloned = response.clone();
       const errBody = (await cloned.json().catch(() => ({}))) as {status?: string};
-      if (errBody.status === 'suspended' || errBody.status === 'pending') {
+      if (
+        errBody.status === 'suspended' ||
+        errBody.status === 'pending' ||
+        errBody.status === 'rejected'
+      ) {
         unauthorizedHandler();
       }
     } catch {
@@ -1914,15 +1918,20 @@ export async function syncUsersStatusesToLocalAuthStore(serverUsers: AuthUser[])
         for (const rec of records) {
           const match = byUsername.get(rec.username.toLowerCase());
           if (match) {
+            const isRejected = match.status === 'rejected';
             authStore.put({
               ...rec,
               email: (match.email || rec.email).trim().toLowerCase(),
               activeSession: match.status === 'approved' ? rec.activeSession : false,
+              hasSignedInBefore: isRejected ? false : rec.hasSignedInBefore,
+              offlineSalt: isRejected ? undefined : rec.offlineSalt,
+              offlineVerifier: isRejected ? undefined : rec.offlineVerifier,
+              verifierAlgo: isRejected ? undefined : rec.verifierAlgo,
               user: {
                 ...rec.user,
                 ...match,
                 username: match.username.toLowerCase(),
-                hasSignedInBefore: rec.hasSignedInBefore,
+                hasSignedInBefore: isRejected ? false : rec.hasSignedInBefore,
               },
               lastVerifiedOnlineAt: now,
             } satisfies StoredRememberedAuthRecord);
@@ -2071,6 +2080,12 @@ export async function verifyRememberedOfflineLogin(
           reason: 'Your account is marked as suspended. Contact your administrator.',
         };
       }
+      if (localSignup?.status === 'rejected') {
+        return {
+          ok: false,
+          reason: 'Your signup request was cancelled by the administrator.',
+        };
+      }
       return {
         ok: false,
         reason:
@@ -2084,7 +2099,9 @@ export async function verifyRememberedOfflineLogin(
         reason:
           match.user.status === 'suspended'
             ? 'Your account is marked as suspended. Contact your administrator.'
-            : 'Your signup is still awaiting administrator approval.',
+            : match.user.status === 'rejected'
+              ? 'Your signup request was cancelled by the administrator.'
+              : 'Your signup is still awaiting administrator approval.',
       };
     }
 
@@ -2209,14 +2226,20 @@ export async function updateRememberedUserStatus(
       const req = authStore.getAll();
       req.onsuccess = () => {
         const all = (req.result as StoredRememberedAuthRecord[]) || [];
+        const isRejected = status === 'rejected';
         for (const rec of all) {
           if (rec.username === norm || (rec.email && rec.email === norm)) {
             authStore.put({
               ...rec,
               activeSession: status === 'approved' ? rec.activeSession : false,
+              hasSignedInBefore: isRejected ? false : rec.hasSignedInBefore,
+              offlineSalt: isRejected ? undefined : rec.offlineSalt,
+              offlineVerifier: isRejected ? undefined : rec.offlineVerifier,
+              verifierAlgo: isRejected ? undefined : rec.verifierAlgo,
               user: {
                 ...rec.user,
                 status,
+                hasSignedInBefore: isRejected ? false : rec.user.hasSignedInBefore,
                 updatedAt: new Date().toISOString(),
               },
             } satisfies StoredRememberedAuthRecord);
@@ -2226,6 +2249,48 @@ export async function updateRememberedUserStatus(
           }
         }
       };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function removeUserFromLocalAuthStore(identifier: string): Promise<void> {
+  const norm = identifier.trim().toLowerCase();
+  if (!norm) return;
+  try {
+    const db = await openDatabase();
+    const activeUsername = await getMeta<string>(db, META_ACTIVE_AUTH_USER);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY, STORE_META], 'readwrite');
+      const authStore = tx.objectStore(STORE_AUTH_RECORDS);
+      const signupStore = tx.objectStore(STORE_SIGNUP_HISTORY);
+
+      const authReq = authStore.getAll();
+      authReq.onsuccess = () => {
+        const all = (authReq.result as StoredRememberedAuthRecord[]) || [];
+        for (const rec of all) {
+          if (rec.username === norm || (rec.email && rec.email === norm)) {
+            authStore.delete(rec.username);
+            if (activeUsername && activeUsername.toLowerCase() === rec.username.toLowerCase()) {
+              tx.objectStore(STORE_META).delete(META_ACTIVE_AUTH_USER);
+            }
+          }
+        }
+      };
+
+      const signupReq = signupStore.getAll();
+      signupReq.onsuccess = () => {
+        const signups = (signupReq.result as LocalSignupRecord[]) || [];
+        for (const s of signups) {
+          if (s.username === norm || (s.email && s.email === norm)) {
+            signupStore.delete(s.username);
+          }
+        }
+      };
+
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
