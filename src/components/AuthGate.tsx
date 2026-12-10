@@ -1131,14 +1131,14 @@ export function AuthGate({
                         </p>
                         <p className="mt-1 text-[11px] leading-relaxed text-slate-700">
                           {isInstalled
-                            ? 'The app is already installed on this device for instant offline & online scanning.'
+                            ? 'The app and pre-loaded product database are ready on this device for offline & online scanning.'
                             : isIOS
-                              ? 'On iPhone or iPad: open in Safari, tap Share, then choose "Add to Home Screen" before your first sign-in.'
+                              ? 'On iPhone or iPad: open in Safari, tap Share, then choose "Add to Home Screen" — includes the pre-loaded offline database.'
                               : isWindows
-                                ? 'Install on Windows (Edge or Chrome) to run from your Desktop or Start Menu offline & online.'
+                                ? 'Install on Windows (Edge or Chrome) to run from your Desktop or Start Menu with the pre-loaded offline database.'
                                 : isInstallable
-                                  ? 'Install now so the app is ready on your home screen as soon as your signup is approved.'
-                                  : 'Install on Android, iOS, or Windows for offline barcode lookup and instant access.'}
+                                  ? 'Install now so the app and pre-loaded product database are ready on your home screen as soon as your signup is approved.'
+                                  : 'Install on Android, iOS, or Windows — includes the default pre-loaded offline product database.'}
                         </p>
                         {!isInstalled && (
                           <div className="mt-3">

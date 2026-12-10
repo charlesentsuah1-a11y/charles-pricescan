@@ -62,6 +62,7 @@ import {
   saveRememberedLogin,
   setCatalogAuthCallbacks,
   syncAppUsageWithServer,
+  syncBarcodesSnapshot,
   syncPendingAdminOps,
   updateLocalSignupStatus,
   updateRememberedUserStatus,
@@ -399,6 +400,11 @@ export default function App() {
     };
   }, [refreshAuthStatus]);
 
+  // Pre-seed the bundled default catalog into IndexedDB immediately on install/open
+  useEffect(() => {
+    void ensureCatalogSeeded().catch(() => {});
+  }, []);
+
   // Upgrade an offline remembered session to a live server token once connectivity returns
   useEffect(() => {
     if (!isOnline || !isOfflineSession || authToken || !currentUser) {
@@ -723,6 +729,7 @@ export default function App() {
         }
         if (navigator.onLine && authTokenRef.current) {
           await syncAppUsageWithServer(true);
+          await syncBarcodesSnapshot();
         }
         const initialStats = await getDatabaseStats();
         if (active) {
@@ -887,7 +894,7 @@ export default function App() {
 
   const handleLinkBarcode = useCallback(
     async (itemCode: string, newBarcode: string) => {
-      if (!isApprovedSession || currentUser?.role !== 'admin') {
+      if (!isApprovedSession) {
         return null;
       }
       const {savedItem} = await linkBarcodeToItem(itemCode, newBarcode, isOnline);
@@ -899,7 +906,7 @@ export default function App() {
       }
       return savedItem;
     },
-    [isApprovedSession, currentUser?.role, isOnline, refreshStats],
+    [isApprovedSession, isOnline, refreshStats],
   );
 
   const handleBarcodeDetected = useCallback(
@@ -1493,6 +1500,7 @@ export default function App() {
                       void executeLookup(barcode);
                     }
                   }}
+                  onLinkBarcode={handleLinkBarcode}
                 />
 
                 {/* Mobile Action Bar (Clear & Scan) matching reference bottom placement */}

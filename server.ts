@@ -405,7 +405,9 @@ function mapMelcomRow(
     asCleanString(row['ITEM_BARCODE']) ||
     asCleanString(row['BAR_CODE']) ||
     asCleanString(row['EAN']) ||
-    asCleanString(row['UPC']);
+    asCleanString(row['EAN13']) ||
+    asCleanString(row['UPC']) ||
+    asCleanString(row['GTIN']);
 
   const candidateBarcodes: string[] = [];
   if (upstreamBarcodeRaw) {
@@ -582,9 +584,13 @@ export async function createExpressApp(options?: {
     }
 
     void recordAppUsageEvent(req.authUser?.id, 'lookup', 1, 1);
+    await ensureBarcodeStoreLoadedAsync();
 
     let upstreamResult = await queryUpstreamMelcom(queryCode);
     if (upstreamResult.status === 'found' && upstreamResult.item) {
+      if (upstreamResult.item.barcodes && upstreamResult.item.barcodes.length > 0) {
+        void persistBarcodeStoreAsync();
+      }
       res.json({
         ...upstreamResult,
         item: enrichItemWithBarcodes(upstreamResult.item),
@@ -598,6 +604,7 @@ export async function createExpressApp(options?: {
       const mappedUpstream = await queryUpstreamMelcom(mappedItemCode);
       if (mappedUpstream.status === 'found' && mappedUpstream.item) {
         registerItemBarcodes(mappedUpstream.item.itemCode, [queryCode]);
+        void persistBarcodeStoreAsync();
         res.json({
           ...mappedUpstream,
           queryCode,
@@ -619,6 +626,7 @@ export async function createExpressApp(options?: {
         const altUpstream = await queryUpstreamMelcom(altVariant);
         if (altUpstream.status === 'found' && altUpstream.item) {
           registerItemBarcodes(altUpstream.item.itemCode, [queryCode, altVariant]);
+          void persistBarcodeStoreAsync();
           res.json({
             ...altUpstream,
             queryCode,

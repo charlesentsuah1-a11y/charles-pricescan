@@ -582,6 +582,31 @@ async function seedCatalogFromPayload(
   return {inserted, updated};
 }
 
+async function fetchBundledDefaultCatalog(): Promise<CatalogSeedPayload | null> {
+  try {
+    const response = await fetch('/default-catalog.json');
+    if (!response.ok) {
+      return null;
+    }
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('text/html')) {
+      return null;
+    }
+    const payload = (await response.json()) as Partial<CatalogSeedPayload>;
+    if (Array.isArray(payload?.items) && payload.items.length > 0) {
+      return {
+        version: payload.version || 'csv-seed-1',
+        source: payload.source || 'default-catalog',
+        count: payload.count || payload.items.length,
+        items: payload.items,
+      };
+    }
+  } catch {
+    // Fallback to authenticated server endpoint below
+  }
+  return null;
+}
+
 export async function ensureCatalogSeeded(): Promise<void> {
   if (seedPromise) {
     return seedPromise;
@@ -599,15 +624,20 @@ export async function ensureCatalogSeeded(): Promise<void> {
       return;
     }
 
-    if (!authTokenGetter()) {
+    let payload = await fetchBundledDefaultCatalog();
+
+    if (!payload && authTokenGetter()) {
+      const response = await authedFetch('/api/melcom/catalog');
+      if (!response.ok) {
+        throw new Error(`Unable to load embedded catalog (${response.status})`);
+      }
+      payload = (await response.json()) as CatalogSeedPayload;
+    }
+
+    if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) {
       return;
     }
 
-    const response = await authedFetch('/api/melcom/catalog');
-    if (!response.ok) {
-      throw new Error(`Unable to load embedded catalog (${response.status})`);
-    }
-    const payload = (await response.json()) as CatalogSeedPayload;
     await seedCatalogFromPayload(db, payload, existingCount > 0);
     seededOrReady = true;
   })();
@@ -934,6 +964,20 @@ async function syncBarcodesWithServer(db: IDBDatabase): Promise<{
   };
 }
 
+export async function syncBarcodesSnapshot(): Promise<number> {
+  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return 0;
+  }
+  try {
+    await ensureCatalogSeeded();
+    const db = await openDatabase();
+    const {updatedFromServer} = await syncBarcodesWithServer(db);
+    return updatedFromServer;
+  } catch {
+    return 0;
+  }
+}
+
 export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promise<LookupResponse> {
   const normalized = normalizeCode(rawCode);
   const checkedAt = new Date().toISOString();
@@ -959,33 +1003,57 @@ export async function lookupItemSmart(rawCode: string, isOnline: boolean): Promi
       void recordLocalAppUse('lookup', false);
       const data = (await response.json()) as LookupResponse;
 
-      if (data.status === 'found' && data.item && data.dataSource === 'live') {
+      if (data.status === 'found' && data.item) {
         try {
           const {isNewItem, isUpdated, savedItem} = await upsertItemFromOnline(
             normalized,
             data.item,
           );
-          const syncChange: LookupSyncChange = isNewItem
-            ? 'added'
-            : isUpdated
-              ? 'updated'
-              : 'unchanged';
+
+          // Push back any locally-recorded barcodes the server response did not yet include
+          const localBarcodes = getNormalizedBarcodeList(savedItem);
+          const serverBarcodes = getNormalizedBarcodeList(data.item);
+          if (
+            localBarcodes.length > 0 &&
+            localBarcodes.some((bc) => !serverBarcodes.includes(bc))
+          ) {
+            void authedFetch('/api/melcom/sync-barcodes', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({mappings: {[savedItem.itemCode]: localBarcodes}}),
+            }).catch(() => {});
+          }
+
+          if (data.dataSource === 'live') {
+            const syncChange: LookupSyncChange = isNewItem
+              ? 'added'
+              : isUpdated
+                ? 'updated'
+                : 'unchanged';
+
+            return {
+              ...data,
+              item: savedItem,
+              dataSource: 'live',
+              syncChange,
+              message: isNewItem
+                ? 'Added new item and barcode from item.melcom.com to offline database.'
+                : isUpdated
+                  ? 'Updated item details and barcode from item.melcom.com.'
+                  : undefined,
+            };
+          }
 
           return {
             ...data,
             item: savedItem,
-            dataSource: 'live',
-            syncChange,
-            message: isNewItem
-              ? 'Added new item and barcode from item.melcom.com to offline database.'
-              : isUpdated
-                ? 'Updated item details and barcode from item.melcom.com.'
-                : undefined,
+            dataSource: 'database',
+            syncChange: 'unchanged',
           };
         } catch {
           return {
             ...data,
-            dataSource: 'live',
+            dataSource: data.dataSource ?? 'live',
             syncChange: 'unchanged',
           };
         }
