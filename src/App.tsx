@@ -187,6 +187,18 @@ function isFullscreenSupported(): boolean {
   return true;
 }
 
+function lockPortraitOrientation(): void {
+  if (typeof window === 'undefined' || typeof window.screen === 'undefined') return;
+  const orientation = window.screen.orientation as
+    | (ScreenOrientation & {lock?: (type: string) => Promise<void>})
+    | undefined;
+  if (orientation && typeof orientation.lock === 'function') {
+    void orientation.lock('portrait').catch(() => {
+      // Orientation lock is only permitted in standalone/installed PWA or fullscreen contexts
+    });
+  }
+}
+
 export default function App() {
   const isOnline = useOnlineStatus();
 
@@ -251,6 +263,26 @@ export default function App() {
       if (syncDoneTimerRef.current !== null) {
         window.clearTimeout(syncDoneTimerRef.current);
       }
+    };
+  }, []);
+
+  // Automatically enforce portrait lock when launched as an installed standalone app or rotated
+  useEffect(() => {
+    const isStandalone =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(display-mode: standalone)').matches ||
+        (window.navigator as Navigator & {standalone?: boolean}).standalone === true);
+    if (isStandalone) {
+      lockPortraitOrientation();
+    }
+    const handleOrientationCheck = () => {
+      if (isStandalone || getActiveFullscreenElement()) {
+        lockPortraitOrientation();
+      }
+    };
+    window.addEventListener('orientationchange', handleOrientationCheck);
+    return () => {
+      window.removeEventListener('orientationchange', handleOrientationCheck);
     };
   }, []);
 
@@ -1125,6 +1157,7 @@ export default function App() {
         } else if (el.msRequestFullscreen) {
           await el.msRequestFullscreen();
         }
+        lockPortraitOrientation();
       } else if (doc.exitFullscreen) {
         await doc.exitFullscreen();
       } else if (doc.webkitExitFullscreen) {

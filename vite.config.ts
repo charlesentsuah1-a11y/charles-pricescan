@@ -53,7 +53,7 @@ export default defineConfig(() => {
           background_color: '#F6F7F9',
           display: 'standalone',
           display_override: ['standalone', 'minimal-ui'],
-          orientation: 'any',
+          orientation: 'portrait',
           prefer_related_applications: false,
           start_url: '/',
           scope: '/',
