@@ -77,14 +77,25 @@ import type {
   DatabaseStats,
   LookupResponse,
   ScanHistoryEntry,
-} from './types/melcom.ts';
+} from './types/catalog.ts';
 
 type ActivePanel = 'scanner' | 'database' | 'profile' | 'admin';
 
-const HISTORY_STORAGE_KEY = 'melcom_pricescan_history_v1';
+const LEGACY_HISTORY_STORAGE_KEY = 'melcom_pricescan_history_v1';
+const HISTORY_STORAGE_KEY_PREFIX = 'stock_query_history_v1';
 const AUTH_STATUS_CACHE_KEY = 'cake_stock_auth_status_cache_v1';
 const MAX_HISTORY_ITEMS = 15;
 const SCALE_STEPS = [0.85, 1, 1.15, 1.3];
+
+function getHistoryStorageKey(user: AuthUser | null): string | null {
+  if (!user) return null;
+  const branchSlug = (user.storeBranch || 'unassigned')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `${HISTORY_STORAGE_KEY_PREFIX}:${branchSlug || 'unassigned'}`;
+}
 
 function loadCachedAuthStatus(): AuthStatusResponse | null {
   try {
@@ -126,9 +137,10 @@ async function fetchWithTimeout(
   }
 }
 
-function loadStoredHistory(): ScanHistoryEntry[] {
+function loadStoredHistory(storageKey: string | null): ScanHistoryEntry[] {
+  if (!storageKey) return [];
   try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) {
       return [];
     }
@@ -192,7 +204,7 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncDoneBanner, setSyncDoneBanner] = useState<string | null>(null);
   const [lookupResult, setLookupResult] = useState<LookupResponse | null>(null);
-  const [history, setHistory] = useState<ScanHistoryEntry[]>(() => loadStoredHistory());
+  const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
   const [dbStats, setDbStats] = useState<DatabaseStats | null>(null);
   const [scaleIndex, setScaleIndex] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -813,13 +825,26 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [isApprovedSession, triggerDailySyncIfDue]);
 
+  // Remove legacy global history key and load shop-isolated history on user/branch change
   useEffect(() => {
     try {
-      window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+      window.localStorage.removeItem(LEGACY_HISTORY_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    const key = getHistoryStorageKey(currentUser);
+    setHistory(loadStoredHistory(key));
+  }, [currentUser]);
+
+  useEffect(() => {
+    const key = getHistoryStorageKey(currentUser);
+    if (!key) return;
+    try {
+      window.localStorage.setItem(key, JSON.stringify(history));
     } catch {
       // Ignore storage quota errors
     }
-  }, [history]);
+  }, [history, currentUser]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -865,7 +890,10 @@ export default function App() {
       const requestId = ++activeRequestIdRef.current;
 
       try {
-        const data = await lookupItemSmart(normalized, isOnline);
+        const data = await lookupItemSmart(normalized, isOnline, {
+          storeBranch: currentUser?.storeBranch,
+          username: currentUser?.username,
+        });
 
         if (requestId !== activeRequestIdRef.current) {
           return;
@@ -882,6 +910,8 @@ export default function App() {
           scannedAt: data.checkedAt || new Date().toISOString(),
           dataSource: data.dataSource,
           syncChange: data.syncChange,
+          storeBranch: currentUser?.storeBranch,
+          username: currentUser?.username,
         };
 
         setHistory((prev) => {
@@ -897,7 +927,7 @@ export default function App() {
         setLookupResult({
           status: 'upstream_error',
           queryCode: normalized,
-          sourceUrl: 'http://item.melcom.com/',
+          sourceUrl: 'Company Catalog',
           message: 'Could not complete price lookup.',
           checkedAt: new Date().toISOString(),
         });
@@ -907,7 +937,7 @@ export default function App() {
         }
       }
     },
-    [isApprovedSession, isOnline, refreshStats],
+    [isApprovedSession, isOnline, refreshStats, currentUser?.storeBranch, currentUser?.username],
   );
 
   const handleManualSync = useCallback(async () => {
@@ -1178,7 +1208,7 @@ export default function App() {
                       : !isOnline
                         ? 'Offline mode — using stored database'
                         : isSyncing
-                          ? 'Updating database from item.melcom.com'
+                          ? 'Updating database from live catalog server'
                           : 'Database & recent scans'
                   }
                   className={`flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3 ${
@@ -1388,7 +1418,7 @@ export default function App() {
             <div className="flex min-w-0 items-center gap-2">
               <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0B63B8]" />
               <span className="truncate">
-                Daily database sync running — updating prices &amp; barcodes from item.melcom.com
+                Daily database sync running — updating prices &amp; barcodes from live catalog server
               </span>
             </div>
             {syncProgress && syncProgress.total > 0 && (
@@ -1469,6 +1499,11 @@ export default function App() {
                 defaultAdminUsername={authStatus?.defaultAdminUsername}
                 dbStats={dbStats}
                 onUserUpdated={handleUserUpdated}
+                onSelectCode={(selectedCode) => {
+                  setActivePanel('scanner');
+                  setIsScanning(false);
+                  void executeLookup(selectedCode);
+                }}
                 onLogout={handleLogout}
               />
             </div>

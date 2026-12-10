@@ -28,6 +28,11 @@ import {
   updateRememberedUserStatus,
   verifyRememberedOfflineLogin,
 } from '../db/catalogDb.ts';
+import {
+  CUSTOM_SHOP_SENTINEL,
+  ShopBranchSelect,
+  resolveSelectedShopBranch,
+} from './ShopBranchSelect.tsx';
 import type {
   AuthHistoryCheckResponse,
   AuthMessageResponse,
@@ -36,7 +41,7 @@ import type {
   AuthUser,
   LocalSignupRecord,
   RememberedAuthSummary,
-} from '../types/melcom.ts';
+} from '../types/catalog.ts';
 
 type AuthMode = 'login' | 'signup' | 'recovery';
 
@@ -52,9 +57,6 @@ interface AuthGateProps {
   ) => void;
   onBootstrapCompleted: () => void;
 }
-
-const SIGNUP_BRANCH_STORAGE_KEY = 'cake_stock_query_signup_branch_v1';
-const CUSTOM_BRANCH_VALUE = '__custom__';
 
 function getInitialModeFromUrl(): AuthMode {
   if (typeof window === 'undefined') {
@@ -77,24 +79,6 @@ function getInitialBranchFromUrl(): string {
   }
   const params = new URLSearchParams(window.location.search);
   return (params.get('branch') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-}
-
-function loadSavedSignupBranch(): string {
-  try {
-    return (window.localStorage.getItem(SIGNUP_BRANCH_STORAGE_KEY) || '').trim();
-  } catch {
-    return '';
-  }
-}
-
-function saveSignupBranch(branch: string): void {
-  try {
-    if (branch) {
-      window.localStorage.setItem(SIGNUP_BRANCH_STORAGE_KEY, branch);
-    }
-  } catch {
-    // Ignore storage quota errors
-  }
 }
 
 async function parseJsonResponse<T>(
@@ -166,17 +150,14 @@ export function AuthGate({
     return Notification.permission;
   });
 
-  // Signup fields (Store Branch applies strictly to signup)
+  // Signup fields (Store Branch is mandatory on signup; only pre-filled if invite URL includes ?branch=)
   const [signupFullName, setSignupFullName] = useState('');
   const [signupUsername, setSignupUsername] = useState('');
   const [signupEmail, setSignupEmail] = useState('');
-  const [signupBranchSelection, setSignupBranchSelection] = useState<string>(() => {
-    const urlBranch = getInitialBranchFromUrl();
-    const localBranch = loadSavedSignupBranch();
-    return urlBranch || localBranch || authStatus?.defaultBranch || CUSTOM_BRANCH_VALUE;
-  });
-  const [signupCustomBranch, setSignupCustomBranch] = useState<string>(() => getInitialBranchFromUrl());
-  const [hasEditedBranch, setHasEditedBranch] = useState(false);
+  const [signupBranchSelection, setSignupBranchSelection] = useState<string>(() =>
+    getInitialBranchFromUrl(),
+  );
+  const [signupCustomBranch, setSignupCustomBranch] = useState<string>('');
   const [signupPassword, setSignupPassword] = useState('');
   const [signupConfirmPassword, setSignupConfirmPassword] = useState('');
   const [signupPendingDone, setSignupPendingDone] = useState(false);
@@ -190,43 +171,11 @@ export function AuthGate({
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
 
-  const availableBranches: string[] = [];
-  const pushUniqueBranch = (candidate: string | undefined) => {
-    const clean = (candidate || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-    if (!clean) return;
-    if (!availableBranches.some((b) => b.toLowerCase() === clean.toLowerCase())) {
-      availableBranches.push(clean);
-    }
-  };
-  const initialUrlBranch = getInitialBranchFromUrl();
-  const savedLocalBranch = loadSavedSignupBranch();
-  pushUniqueBranch(initialUrlBranch);
-  pushUniqueBranch(savedLocalBranch);
-  for (const b of authStatus?.availableBranches ?? []) {
-    pushUniqueBranch(b);
-  }
-
   useEffect(() => {
     if (authStatus?.defaultAdminUsername) {
       setAdminUsername(authStatus.defaultAdminUsername);
     }
   }, [authStatus?.defaultAdminUsername]);
-
-  // Apply default branch automatically when server branch list arrives (unless user already chose manually)
-  useEffect(() => {
-    if (hasEditedBranch) return;
-    const preferred =
-      getInitialBranchFromUrl() ||
-      loadSavedSignupBranch() ||
-      authStatus?.defaultBranch ||
-      authStatus?.availableBranches?.[0] ||
-      '';
-    if (preferred) {
-      setSignupBranchSelection(preferred);
-    } else {
-      setSignupBranchSelection(CUSTOM_BRANCH_VALUE);
-    }
-  }, [authStatus?.defaultBranch, authStatus?.availableBranches, hasEditedBranch]);
 
   useEffect(() => {
     if (externalNotice) {
@@ -548,12 +497,10 @@ export function AuthGate({
     }
   };
 
-  const resolvedSignupBranch = (
-    signupBranchSelection === CUSTOM_BRANCH_VALUE ? signupCustomBranch : signupBranchSelection
-  )
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 80);
+  const resolvedSignupBranch = resolveSelectedShopBranch(
+    signupBranchSelection,
+    signupCustomBranch,
+  );
 
   const handleSignupSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -561,7 +508,7 @@ export function AuthGate({
     setInfoMsg(null);
 
     if (resolvedSignupBranch.length < 2) {
-      setErrorMsg('Please indicate which store branch you are signing up in.');
+      setErrorMsg('Please select your shop from the list or add your store name.');
       return;
     }
     if (signupPassword.length < 8) {
@@ -631,7 +578,6 @@ export function AuthGate({
         setErrorMsg(data.message || 'Could not complete registration.');
         return;
       }
-      saveSignupBranch(resolvedSignupBranch);
       const nextSignup: LocalSignupRecord = {
         username: signupUsername.trim().toLowerCase(),
         email: signupEmail.trim().toLowerCase(),
@@ -643,9 +589,8 @@ export function AuthGate({
       };
       await saveLocalSignupRecord(nextSignup);
       setLocalSignupRecord(nextSignup);
-      setSignupBranchSelection(resolvedSignupBranch);
+      setSignupBranchSelection('');
       setSignupCustomBranch('');
-      setHasEditedBranch(false);
       onBootstrapCompleted();
       setSignupPendingDone(true);
       setInfoMsg(
@@ -1304,69 +1249,25 @@ export function AuthGate({
 
                       <div>
                         <label className="mb-1 block text-xs font-bold text-slate-700">
-                          Store / Branch
+                          Shop / Branch <span className="text-[#C8161D]">*</span>
                         </label>
-                        {availableBranches.length > 0 ? (
-                          <div className="space-y-2">
-                            <select
-                              value={
-                                availableBranches.some(
-                                  (b) => b.toLowerCase() === signupBranchSelection.toLowerCase(),
-                                )
-                                  ? availableBranches.find(
-                                      (b) => b.toLowerCase() === signupBranchSelection.toLowerCase(),
-                                    )
-                                  : CUSTOM_BRANCH_VALUE
-                              }
-                              onChange={(e) => {
-                                setHasEditedBranch(true);
-                                setSignupBranchSelection(e.target.value);
-                              }}
-                              className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                            >
-                              {availableBranches.map((branch) => (
-                                <option key={branch} value={branch}>
-                                  {branch}
-                                </option>
-                              ))}
-                              <option value={CUSTOM_BRANCH_VALUE}>
-                                + Enter a different store branch...
-                              </option>
-                            </select>
-
-                            {signupBranchSelection === CUSTOM_BRANCH_VALUE ? (
-                              <input
-                                type="text"
-                                required
-                                value={signupCustomBranch}
-                                onChange={(e) => {
-                                  setHasEditedBranch(true);
-                                  setSignupCustomBranch(e.target.value);
-                                }}
-                                placeholder="Enter store or branch name (e.g. Spintex)"
-                                className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                              />
-                            ) : (
-                              <p className="text-[11px] text-slate-500">
-                                Default branch pre-selected for this store — choose another option
-                                if signing up elsewhere.
-                              </p>
-                            )}
-                          </div>
-                        ) : (
-                          <input
-                            type="text"
-                            required
-                            value={signupCustomBranch}
-                            onChange={(e) => {
-                              setHasEditedBranch(true);
-                              setSignupBranchSelection(CUSTOM_BRANCH_VALUE);
-                              setSignupCustomBranch(e.target.value);
-                            }}
-                            placeholder="Enter store or branch name (e.g. Spintex)"
-                            className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                          />
-                        )}
+                        <ShopBranchSelect
+                          selection={signupBranchSelection}
+                          customValue={signupCustomBranch}
+                          extraBranches={authStatus?.availableBranches}
+                          required
+                          onSelectionChange={(val) => setSignupBranchSelection(val)}
+                          onCustomValueChange={(val) => {
+                            if (signupBranchSelection !== CUSTOM_SHOP_SENTINEL) {
+                              setSignupBranchSelection(CUSTOM_SHOP_SENTINEL);
+                            }
+                            setSignupCustomBranch(val);
+                          }}
+                          placeholder="Enter your store / branch name"
+                        />
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          Mandatory: choose your shop or add your store name if not listed.
+                        </p>
                       </div>
 
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

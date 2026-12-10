@@ -1,21 +1,25 @@
-import {type FormEvent, useState} from 'react';
+import {type FormEvent, useCallback, useEffect, useState} from 'react';
 import {
+  Building2,
   CheckCircle2,
   HardDriveDownload,
   KeyRound,
   LogOut,
+  RefreshCw,
   Save,
   ShieldCheck,
   User as UserIcon,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
+import {getScopedShopReportsData} from '../db/catalogDb.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
 import type {
   AuthMessageResponse,
   AuthSessionResponse,
   AuthUser,
   DatabaseStats,
-} from '../types/melcom.ts';
+  ShopReportsResponse,
+} from '../types/catalog.ts';
 
 interface ProfileViewProps {
   user: AuthUser;
@@ -26,6 +30,7 @@ interface ProfileViewProps {
   defaultAdminUsername?: string;
   dbStats: DatabaseStats | null;
   onUserUpdated: (user: AuthUser, nextToken?: string, updatedPassword?: string) => void;
+  onSelectCode?: (code: string) => void;
   onLogout: () => void;
 }
 
@@ -38,6 +43,7 @@ export function ProfileView({
   defaultAdminUsername,
   dbStats,
   onUserUpdated,
+  onSelectCode,
   onLogout,
 }: ProfileViewProps) {
   const [fullName, setFullName] = useState(user.fullName);
@@ -52,6 +58,23 @@ export function ProfileView({
   const [passwordSaving, setPasswordSaving] = useState(false);
   const [passwordMsg, setPasswordMsg] = useState<string | null>(null);
   const [passwordErr, setPasswordErr] = useState<string | null>(null);
+
+  const [shopReport, setShopReport] = useState<ShopReportsResponse | null>(null);
+  const [reportLoading, setReportLoading] = useState(false);
+
+  const loadShopReport = useCallback(async () => {
+    setReportLoading(true);
+    try {
+      const report = await getScopedShopReportsData(user, isOnline);
+      setShopReport(report);
+    } finally {
+      setReportLoading(false);
+    }
+  }, [user, isOnline]);
+
+  useEffect(() => {
+    void loadShopReport();
+  }, [loadShopReport]);
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -207,6 +230,176 @@ export function ProfileView({
           </div>
           <PWAInstallButton />
         </div>
+      </section>
+
+      {/* Shop & Company Report (Isolated to User's Shop + Company Totals) */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 font-display text-base font-bold text-slate-900">
+              <Building2 className="h-4 w-4 text-[#0B63B8]" />
+              <span>Shop &amp; Company Report</span>
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Scoped strictly to{' '}
+              <span className="font-semibold text-slate-700">
+                {shopReport?.userBranch || user.storeBranch || 'Your Assigned Shop'}
+              </span>{' '}
+              and company-wide totals
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={reportLoading}
+            onClick={() => void loadShopReport()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${reportLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {(() => {
+          const ownBranch = shopReport?.userBranch || user.storeBranch || 'Head Office / Unassigned';
+          const myShop =
+            shopReport?.shops.find(
+              (s) => s.storeBranch.toLowerCase() === ownBranch.toLowerCase(),
+            ) || shopReport?.shops[0];
+
+          return (
+            <div className="mt-4 space-y-3">
+              {/* Own Shop Metrics */}
+              <div className="rounded-xl border border-[#8FCBFF] bg-[#EAF5FF]/60 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold text-[#0B4A8A] uppercase">
+                    Your Shop: {myShop?.storeBranch || ownBranch}
+                  </span>
+                  {myShop && (
+                    <span className="text-[11px] font-semibold text-[#0B63B8]">
+                      {myShop.approvedUserCount} active staff
+                    </span>
+                  )}
+                </div>
+                <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-600">Shop Lookups</p>
+                    <p className="font-mono text-base font-bold text-slate-900">
+                      {(myShop?.totalLookups ?? 0).toLocaleString()}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-600">App Uses</p>
+                    <p className="font-mono text-base font-bold text-slate-900">
+                      {(myShop?.totalUses ?? user.useCount ?? 0).toLocaleString()}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-600">Barcodes Linked</p>
+                    <p className="font-mono text-base font-bold text-slate-900">
+                      {(myShop?.totalBarcodesLinked ?? 0).toLocaleString()}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-600">Sign-Ins</p>
+                    <p className="font-mono text-base font-bold text-slate-900">
+                      {(myShop?.totalSignIns ?? user.signInCount ?? 0).toLocaleString()}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Company-Wide Totals */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <p className="text-[11px] font-extrabold text-slate-500 uppercase">
+                  Company-Wide Summary
+                </p>
+                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">Company Uses</p>
+                    <p className="font-mono text-sm font-bold text-[#C8161D]">
+                      {(shopReport?.companyUsage.totalUses ?? dbStats?.appUses ?? 0).toLocaleString()}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">Company Lookups</p>
+                    <p className="font-mono text-sm font-bold text-slate-900">
+                      {(
+                        shopReport?.companyTotalLookups ??
+                        shopReport?.companyUsage.totalLookups ??
+                        dbStats?.totalLookups ??
+                        0
+                      ).toLocaleString()}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">Active Shops</p>
+                    <p className="font-mono text-sm font-bold text-slate-900">
+                      {(shopReport?.companyTotalBranchesActive ?? 1).toLocaleString()}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">Catalog Items</p>
+                    <p className="font-mono text-sm font-bold text-slate-900">
+                      {(dbStats?.totalItems ?? 0).toLocaleString()}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Recent Lookups Entered at User's Shop */}
+              {myShop && myShop.recentLookups.length > 0 && (
+                <div>
+                  <p className="mb-1.5 text-xs font-bold text-slate-700">
+                    Recent Lookups in {myShop.storeBranch} ({myShop.recentLookups.length})
+                  </p>
+                  <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white">
+                    {myShop.recentLookups.slice(0, 12).map((entry) => {
+                      const lookupCode = entry.barcode || entry.itemCode;
+                      return (
+                        <li
+                          key={entry.id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate font-semibold text-slate-900">
+                              {entry.itemName}
+                            </p>
+                            <p className="truncate text-[11px] text-slate-500">
+                              <span className="font-mono font-semibold text-slate-700">
+                                {entry.itemCode}
+                              </span>
+                              {entry.barcode && entry.barcode !== entry.itemCode
+                                ? ` · ${entry.barcode}`
+                                : ''}
+                              {` · @${entry.username}`}
+                              {entry.shopQty ? ` · Qty ${entry.shopQty}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {entry.sellingPrice && (
+                              <span className="font-mono text-xs font-bold text-[#C8161D]">
+                                {entry.sellingPrice}
+                              </span>
+                            )}
+                            {onSelectCode && lookupCode && (
+                              <button
+                                type="button"
+                                onClick={() => onSelectCode(lookupCode)}
+                                className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                              >
+                                View
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Edit Profile Info */}

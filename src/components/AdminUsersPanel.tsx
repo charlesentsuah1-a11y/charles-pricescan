@@ -23,19 +23,26 @@ import {
   enqueuePendingAdminOp,
   getCachedAdminUsersSnapshot,
   getPendingAdminOps,
+  getScopedShopReportsData,
   saveCachedAdminUsersSnapshot,
   syncPendingAdminOps,
   updateLocalSignupStatus,
   updateRememberedUserStatus,
 } from '../db/catalogDb.ts';
+import {
+  CUSTOM_SHOP_SENTINEL,
+  ShopBranchSelect,
+  resolveSelectedShopBranch,
+} from './ShopBranchSelect.tsx';
 import type {
   AppUsageStats,
   AuthMessageResponse,
   AuthSessionResponse,
   AuthUser,
+  ShopReportsResponse,
   UserRole,
   UserStatus,
-} from '../types/melcom.ts';
+} from '../types/catalog.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
 
 interface AdminUsersPanelProps {
@@ -80,6 +87,8 @@ export function AdminUsersPanel({
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [knownBranches, setKnownBranches] = useState<string[]>([]);
   const [appUsage, setAppUsage] = useState<AppUsageStats | null>(null);
+  const [shopReports, setShopReports] = useState<ShopReportsResponse | null>(null);
+  const [showAllEmptyBranches, setShowAllEmptyBranches] = useState(false);
   const [isEphemeralServerless, setIsEphemeralServerless] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
@@ -97,6 +106,7 @@ export function AdminUsersPanel({
   const [showAddUser, setShowAddUser] = useState(false);
   const [addFullName, setAddFullName] = useState('');
   const [addStoreBranch, setAddStoreBranch] = useState('');
+  const [addCustomBranch, setAddCustomBranch] = useState('');
   const [addUsername, setAddUsername] = useState('');
   const [addEmail, setAddEmail] = useState('');
   const [addPassword, setAddPassword] = useState('');
@@ -110,6 +120,7 @@ export function AdminUsersPanel({
   const [editUsername, setEditUsername] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editStoreBranch, setEditStoreBranch] = useState('');
+  const [editCustomBranch, setEditCustomBranch] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('user');
   const [editStatus, setEditStatus] = useState<UserStatus>('approved');
 
@@ -217,7 +228,15 @@ export function AdminUsersPanel({
         isEphemeralServerless: nextEphemeral,
         cachedAt: new Date().toISOString(),
       });
+      const reports = await getScopedShopReportsData(currentUser, isOnline);
+      if (reports) {
+        setShopReports(reports);
+      }
     } catch {
+      const cachedReport = await getScopedShopReportsData(currentUser, false).catch(() => null);
+      if (cachedReport) {
+        setShopReports(cachedReport);
+      }
       setFeedback({
         type: 'err',
         text: 'Server unreachable right now — showing cached offline store records.',
@@ -394,6 +413,7 @@ export function AdminUsersPanel({
     setEditUsername(user.username);
     setEditEmail(user.email || '');
     setEditStoreBranch(user.storeBranch || '');
+    setEditCustomBranch('');
     setEditRole(user.role);
     setEditStatus(user.status);
     setResetUserId(null);
@@ -404,7 +424,7 @@ export function AdminUsersPanel({
     const cleanFullName = editFullName.trim();
     const cleanUsername = editUsername.trim().toLowerCase();
     const cleanEmail = editEmail.trim().toLowerCase();
-    const cleanBranch = editStoreBranch.trim();
+    const cleanBranch = resolveSelectedShopBranch(editStoreBranch, editCustomBranch);
     if (!/^[a-zA-Z0-9._-]{3,32}$/.test(cleanUsername)) {
       setFeedback({type: 'err', text: 'Username must be 3–32 characters.'});
       return;
@@ -451,6 +471,7 @@ export function AdminUsersPanel({
   const handleSaveEdit = async (e: FormEvent, userId: string) => {
     e.preventDefault();
     setFeedback(null);
+    const cleanBranch = resolveSelectedShopBranch(editStoreBranch, editCustomBranch);
     if (!hasLiveServerAuth) {
       await applyOfflineEdit(userId);
       return;
@@ -466,7 +487,7 @@ export function AdminUsersPanel({
           fullName: editFullName.trim(),
           username: editUsername.trim(),
           email: editEmail.trim(),
-          storeBranch: editStoreBranch.trim(),
+          storeBranch: cleanBranch,
           role: editRole,
           status: editStatus,
         }),
@@ -650,9 +671,13 @@ export function AdminUsersPanel({
 
   const applyOfflineCreateUser = async () => {
     const cleanFullName = addFullName.trim();
-    const cleanBranch = addStoreBranch.trim();
+    const cleanBranch = resolveSelectedShopBranch(addStoreBranch, addCustomBranch);
     const cleanUsername = addUsername.trim().toLowerCase();
     const cleanEmail = addEmail.trim().toLowerCase();
+    if (cleanBranch.length < 2) {
+      setFeedback({type: 'err', text: 'Please select a shop or add a store name.'});
+      return;
+    }
     if (!/^[a-zA-Z0-9._-]{3,32}$/.test(cleanUsername)) {
       setFeedback({
         type: 'err',
@@ -709,6 +734,8 @@ export function AdminUsersPanel({
       text: `Added @${newUser.username} (${cleanBranch || 'Store'}) offline — queued to sync when connected.`,
     });
     setAddFullName('');
+    setAddStoreBranch('');
+    setAddCustomBranch('');
     setAddUsername('');
     setAddEmail('');
     setAddPassword('');
@@ -718,6 +745,11 @@ export function AdminUsersPanel({
   const handleCreateStoreUser = async (e: FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    const cleanBranch = resolveSelectedShopBranch(addStoreBranch, addCustomBranch);
+    if (cleanBranch.length < 2) {
+      setFeedback({type: 'err', text: 'Please select a shop or add a store name.'});
+      return;
+    }
     if (addPassword.length < 8) {
       setFeedback({type: 'err', text: 'Password must be at least 8 characters.'});
       return;
@@ -740,7 +772,7 @@ export function AdminUsersPanel({
         },
         body: JSON.stringify({
           fullName: addFullName.trim(),
-          storeBranch: addStoreBranch.trim(),
+          storeBranch: cleanBranch,
           username: addUsername.trim(),
           email: addEmail.trim(),
           password: addPassword,
@@ -765,6 +797,8 @@ export function AdminUsersPanel({
         text: `Added @${data.user.username} (${data.user.storeBranch || 'Store'}) as ${data.user.status}.`,
       });
       setAddFullName('');
+      setAddStoreBranch('');
+      setAddCustomBranch('');
       setAddUsername('');
       setAddEmail('');
       setAddPassword('');
@@ -997,20 +1031,23 @@ export function AdminUsersPanel({
               placeholder="Full Name (e.g. Cake)"
               className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
             />
-            <input
-              type="text"
-              required
-              list="admin-known-branches"
-              value={addStoreBranch}
-              onChange={(e) => setAddStoreBranch(e.target.value)}
-              placeholder="Store / Branch (e.g. Weija)"
-              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-            />
-            <datalist id="admin-known-branches">
-              {storeBranchEntries.map(([branch]) => (
-                <option key={branch} value={branch} />
-              ))}
-            </datalist>
+            <div className="sm:col-span-2">
+              <ShopBranchSelect
+                compact
+                selection={addStoreBranch}
+                customValue={addCustomBranch}
+                extraBranches={knownBranches}
+                required
+                onSelectionChange={(val) => setAddStoreBranch(val)}
+                onCustomValueChange={(val) => {
+                  if (addStoreBranch !== CUSTOM_SHOP_SENTINEL) {
+                    setAddStoreBranch(CUSTOM_SHOP_SENTINEL);
+                  }
+                  setAddCustomBranch(val);
+                }}
+                placeholder="Enter custom store / branch name"
+              />
+            </div>
             <input
               type="text"
               required
@@ -1097,39 +1134,198 @@ export function AdminUsersPanel({
         </div>
       )}
 
+      {/* Shop-Wise Reports & Company Breakdown */}
+      {shopReports && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 font-display text-sm font-bold text-slate-900">
+                <Building2 className="h-4 w-4 text-[#0B63B8]" />
+                <span>Shop-Wise Reports &amp; Activity</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                {shopReports.companyTotalBranchesActive} active shop
+                {shopReports.companyTotalBranchesActive === 1 ? '' : 's'} ·{' '}
+                {shopReports.companyTotalLookups.toLocaleString()} company lookups ·{' '}
+                {shopReports.companyTotalBarcodesLinked.toLocaleString()} barcodes linked
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAllEmptyBranches((prev) => !prev)}
+              className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+            >
+              {showAllEmptyBranches ? 'Active Shops Only' : 'Show All Branches'}
+            </button>
+          </div>
+
+          {(() => {
+            const visibleShops = shopReports.shops.filter(
+              (s) =>
+                showAllEmptyBranches ||
+                s.userCount > 0 ||
+                s.totalUses > 0 ||
+                s.totalLookups > 0 ||
+                s.totalBarcodesLinked > 0 ||
+                (branchFilter !== 'all' &&
+                  s.storeBranch.toLowerCase() === branchFilter.toLowerCase()),
+            );
+
+            const selectedShopSummary =
+              branchFilter !== 'all'
+                ? shopReports.shops.find(
+                    (s) => s.storeBranch.toLowerCase() === branchFilter.toLowerCase(),
+                  )
+                : null;
+
+            return (
+              <div className="mt-3 space-y-3">
+                {visibleShops.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    No shop lookup or sign-in activity recorded yet.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {visibleShops.slice(0, showAllEmptyBranches ? 60 : 20).map((shop) => {
+                      const isSelected =
+                        branchFilter !== 'all' &&
+                        shop.storeBranch.toLowerCase() === branchFilter.toLowerCase();
+                      return (
+                        <button
+                          key={shop.storeBranch}
+                          type="button"
+                          onClick={() =>
+                            setBranchFilter(isSelected ? 'all' : shop.storeBranch)
+                          }
+                          className={`rounded-xl border p-3 text-left transition-colors ${
+                            isSelected
+                              ? 'border-[#0B63B8] bg-[#EAF5FF]'
+                              : 'border-slate-200 bg-slate-50/70 hover:bg-slate-100'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-xs font-extrabold text-slate-900">
+                              {shop.storeBranch}
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] font-bold text-[#0B63B8]">
+                              {shop.approvedUserCount}/{shop.userCount} staff
+                            </span>
+                          </div>
+                          <div className="mt-1.5 grid grid-cols-4 gap-1 text-[11px] text-slate-600">
+                            <span>
+                              Uses:{' '}
+                              <strong className="font-mono text-slate-900">
+                                {shop.totalUses}
+                              </strong>
+                            </span>
+                            <span>
+                              Lookups:{' '}
+                              <strong className="font-mono text-slate-900">
+                                {shop.totalLookups}
+                              </strong>
+                            </span>
+                            <span>
+                              Links:{' '}
+                              <strong className="font-mono text-slate-900">
+                                {shop.totalBarcodesLinked}
+                              </strong>
+                            </span>
+                            <span>
+                              Sign-Ins:{' '}
+                              <strong className="font-mono text-slate-900">
+                                {shop.totalSignIns}
+                              </strong>
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedShopSummary && (
+                  <div className="rounded-xl border border-[#8FCBFF] bg-[#EAF5FF]/50 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-extrabold text-[#0B4A8A]">
+                        Recent Lookups Entered at {selectedShopSummary.storeBranch}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setBranchFilter('all')}
+                        className="text-[11px] font-bold text-[#0B63B8] hover:underline"
+                      >
+                        Clear Shop Filter
+                      </button>
+                    </div>
+                    {selectedShopSummary.recentLookups.length === 0 ? (
+                      <p className="mt-1.5 text-xs text-slate-600">
+                        No recent item lookups recorded for this shop yet.
+                      </p>
+                    ) : (
+                      <ul className="mt-2 divide-y divide-sky-200/70 rounded-lg border border-sky-200 bg-white">
+                        {selectedShopSummary.recentLookups.slice(0, 10).map((entry) => (
+                          <li
+                            key={entry.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-semibold text-slate-900">
+                                {entry.itemName}
+                              </p>
+                              <p className="truncate text-[11px] text-slate-500">
+                                <span className="font-mono font-semibold text-slate-700">
+                                  {entry.itemCode}
+                                </span>
+                                {entry.barcode && entry.barcode !== entry.itemCode
+                                  ? ` · ${entry.barcode}`
+                                  : ''}
+                                {` · @${entry.username}`}
+                              </p>
+                            </div>
+                            <div className="shrink-0 text-right">
+                              <p className="font-mono font-bold text-[#C8161D]">
+                                {entry.sellingPrice || '—'}
+                              </p>
+                              <p className="text-[10px] text-slate-500">
+                                Qty {entry.shopQty || '0'}
+                              </p>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </section>
+      )}
+
       {/* Store Branches & Status Filters */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         {storeBranchEntries.length > 0 && (
-          <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-3">
-            <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 uppercase">
-              <Building2 className="h-3.5 w-3.5 text-[#0B63B8]" />
-              <span>Stores:</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => setBranchFilter('all')}
-              className={`rounded-xl px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
-                branchFilter === 'all'
-                  ? 'bg-[#0B63B8] text-white'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
+          <div className="mb-3 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3">
+            <label
+              htmlFor="admin-shop-filter"
+              className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 uppercase"
             >
-              All Stores ({users.length})
-            </button>
-            {storeBranchEntries.map(([branch, count]) => (
-              <button
-                key={branch}
-                type="button"
-                onClick={() => setBranchFilter(branch)}
-                className={`rounded-xl px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
-                  branchFilter.toLowerCase() === branch.toLowerCase()
-                    ? 'bg-[#0B63B8] text-white'
-                    : 'bg-[#EAF5FF] text-[#0B4A8A] hover:bg-sky-100'
-                }`}
-              >
-                {branch} ({count})
-              </button>
-            ))}
+              <Building2 className="h-3.5 w-3.5 text-[#0B63B8]" />
+              <span>Filter Shop:</span>
+            </label>
+            <select
+              id="admin-shop-filter"
+              value={branchFilter}
+              onChange={(e) => setBranchFilter(e.target.value)}
+              className="h-9 min-w-[200px] flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-bold text-slate-900 focus:border-[#0B63B8] focus:bg-white focus:outline-none"
+            >
+              <option value="all">All Shops ({users.length} accounts)</option>
+              {storeBranchEntries.map(([branch, count]) => (
+                <option key={branch} value={branch}>
+                  {branch} ({count})
+                </option>
+              ))}
+            </select>
           </div>
         )}
 
@@ -1349,13 +1545,23 @@ export function AdminUsersPanel({
                           placeholder="Email"
                           className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-900"
                         />
-                        <input
-                          type="text"
-                          value={editStoreBranch}
-                          onChange={(e) => setEditStoreBranch(e.target.value)}
-                          placeholder="Store / Branch"
-                          className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900"
-                        />
+                        <div className="sm:col-span-2">
+                          <ShopBranchSelect
+                            compact
+                            required={false}
+                            selection={editStoreBranch}
+                            customValue={editCustomBranch}
+                            extraBranches={knownBranches}
+                            onSelectionChange={(val) => setEditStoreBranch(val)}
+                            onCustomValueChange={(val) => {
+                              if (editStoreBranch !== CUSTOM_SHOP_SENTINEL) {
+                                setEditStoreBranch(CUSTOM_SHOP_SENTINEL);
+                              }
+                              setEditCustomBranch(val);
+                            }}
+                            placeholder="Enter custom store / branch name"
+                          />
+                        </div>
                         <div className="grid grid-cols-2 gap-2 sm:col-span-2">
                           <select
                             value={editRole}

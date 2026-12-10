@@ -866,11 +866,11 @@ export function BarcodeScannerViewport({
         )}
       </div>
 
-      {/* Melcom Query Input + Lookup Button */}
+      {/* Catalog Query Input + Lookup Button */}
       <form onSubmit={onSubmitLookup} className="mt-2 flex shrink-0 items-center gap-2 sm:mt-3 sm:gap-2.5">
         <input
           ref={inputRef}
-          id="melcom-item-query"
+          id="catalog-item-query"
           name="item"
           type="text"
           inputMode={isScanning && !isManualInput ? 'none' : 'text'}
@@ -889,7 +889,7 @@ export function BarcodeScannerViewport({
           autoComplete="off"
           autoCapitalize="characters"
           spellCheck={false}
-          aria-label="Melcom item code or barcode query box"
+          aria-label="Item code or barcode query box"
           className="h-10 min-w-0 flex-1 rounded-xl border border-[#1F2C44] bg-[#050E20] px-3 font-mono text-sm font-semibold text-white placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:h-[46px] sm:px-3.5"
         />
 

@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import {searchLocalItems} from '../db/catalogDb.ts';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
-import type {DatabaseStats, MelcomItem, ScanHistoryEntry} from '../types/melcom.ts';
+import type {CatalogItem, DatabaseStats, ScanHistoryEntry} from '../types/catalog.ts';
 
 interface ScanHistoryListProps {
   entries: ScanHistoryEntry[];
@@ -23,7 +23,7 @@ interface ScanHistoryListProps {
   onSyncNow: () => void;
   onSelectEntry: (barcode: string) => void;
   onClearHistory: () => void;
-  onLinkBarcode: (itemCode: string, barcode: string) => Promise<MelcomItem | null>;
+  onLinkBarcode: (itemCode: string, barcode: string) => Promise<CatalogItem | null>;
 }
 
 function formatTime(iso: string): string {
@@ -59,7 +59,7 @@ export function ScanHistoryList({
   onLinkBarcode,
 }: ScanHistoryListProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<MelcomItem[]>([]);
+  const [searchResults, setSearchResults] = useState<CatalogItem[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [linkingCode, setLinkingCode] = useState<string | null>(null);
   const [newBarcodeInput, setNewBarcodeInput] = useState('');
@@ -172,7 +172,7 @@ export function ScanHistoryList({
                 <span>
                   {progress.status === 'paused'
                     ? 'Sync paused (offline)'
-                    : 'Pulling live prices & barcodes from item.melcom.com'}
+                    : 'Pulling live prices & barcodes from Live Server'}
                 </span>
                 <span className="font-mono font-bold">
                   {progress.processed.toLocaleString()} / {progress.total.toLocaleString()} ({pct}%)

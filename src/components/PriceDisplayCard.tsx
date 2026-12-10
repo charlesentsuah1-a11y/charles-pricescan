@@ -1,6 +1,6 @@
 import {type FormEvent, useEffect, useState} from 'react';
 import {Barcode, Check, Plus, RotateCcw, WifiOff, X} from 'lucide-react';
-import type {LookupResponse, MelcomItem} from '../types/melcom.ts';
+import type {CatalogItem, LookupResponse} from '../types/catalog.ts';
 
 interface PriceDisplayCardProps {
   barcode: string;
@@ -9,7 +9,7 @@ interface PriceDisplayCardProps {
   result: LookupResponse | null;
   textScale: number;
   onRetry: () => void;
-  onLinkBarcode?: (itemCode: string, newBarcode: string) => Promise<MelcomItem | null>;
+  onLinkBarcode?: (itemCode: string, newBarcode: string) => Promise<CatalogItem | null>;
 }
 
 function formatPriceDisplay(raw: string): string {
@@ -56,7 +56,7 @@ export function PriceDisplayCard({
     setLinkError(null);
   }, [item?.itemCode, result?.queryCode]);
 
-  let descriptionMeta = isOnline ? 'item.melcom.com · Ready' : 'Offline DB · Ready';
+  let descriptionMeta = isOnline ? 'Live Server · Ready' : 'Offline DB · Ready';
   let descriptionTitle = 'READY FOR SCAN OR LOOKUP';
 
   if (isLoading) {
@@ -73,15 +73,15 @@ export function PriceDisplayCard({
       result.dataSource === 'live' ? liveSuffix : isOnline ? 'Local DB' : 'Offline DB';
     const metaParts = [item.department, item.packSize, sourceLabel].filter(Boolean);
     descriptionMeta = metaParts.join(' · ');
-    descriptionTitle = item.itemName || 'UNNAMED MELCOM ITEM';
+    descriptionTitle = item.itemName || 'UNNAMED CATALOG ITEM';
   } else if (result?.status === 'not_found') {
     descriptionMeta = isOnline ? 'Not Found · Live & DB' : 'Not Found · Offline DB';
     descriptionTitle = 'ITEM NOT FOUND IN CATALOG';
   } else if (result?.status === 'upstream_error') {
     descriptionMeta = result.upstreamStatus
-      ? `item.melcom.com · HTTP ${result.upstreamStatus}`
-      : 'item.melcom.com · Offline';
-    descriptionTitle = 'MELCOM ENDPOINT UNAVAILABLE';
+      ? `Live Server · HTTP ${result.upstreamStatus}`
+      : 'Live Server · Offline';
+    descriptionTitle = 'LIVE SERVER UNAVAILABLE';
   }
 
   const displayedCode = item?.itemCode || result?.queryCode || barcode || '—';
