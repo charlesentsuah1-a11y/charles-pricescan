@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Bell,
   CheckCircle2,
-  ClipboardList,
   Database,
   LogOut,
   Maximize2,
@@ -48,9 +47,6 @@ const ProfileView = lazy(() =>
 const ScanHistoryList = lazy(() =>
   import('./components/ScanHistoryList.tsx').then((m) => ({default: m.ScanHistoryList})),
 );
-const StoreRecordsPanel = lazy(() =>
-  import('./components/StoreRecordsPanel.tsx').then((m) => ({default: m.StoreRecordsPanel})),
-);
 import {
   clearScanHistoryInRedis,
   ensureCatalogSeeded,
@@ -78,7 +74,7 @@ import type {
   ScanHistoryEntry,
 } from './types/catalog.ts';
 
-type ActivePanel = 'scanner' | 'records' | 'database' | 'profile' | 'admin';
+type ActivePanel = 'scanner' | 'database' | 'profile' | 'admin';
 
 const MAX_HISTORY_ITEMS = 15;
 const SCALE_STEPS = [0.85, 1, 1.15, 1.3];
@@ -976,23 +972,6 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-            {/* Store Records Hub (Products, Sales, Expenses, Customers, Staff, Officers) */}
-            <button
-              type="button"
-              onClick={() => {
-                setIsScanning(false);
-                setActivePanel((prev) => (prev === 'records' ? 'scanner' : 'records'));
-              }}
-              aria-label="Open store records"
-              title="Store Records (Products, Sales, Expenses, Customers, Staff, Officers)"
-              className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3 ${
-                activePanel === 'records' ? 'bg-white/25 text-white' : 'text-white hover:bg-white/15'
-              }`}
-            >
-              <ClipboardList className="h-4 w-4 shrink-0 sm:h-5 sm:w-5" />
-              <span className="hidden text-xs font-bold sm:inline">Records</span>
-            </button>
-
             {/* Offline Mode Indicator + Database Icon (Active ONLY for Admin) */}
             {(() => {
               const isAdmin = currentUser.role === 'admin';
@@ -1292,11 +1271,7 @@ export default function App() {
             </div>
           }
         >
-          {activePanel === 'records' ? (
-            <div className="mx-auto h-full w-full max-w-3xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
-              <StoreRecordsPanel currentUser={currentUser} />
-            </div>
-          ) : activePanel === 'database' && currentUser.role === 'admin' ? (
+          {activePanel === 'database' && currentUser.role === 'admin' ? (
             <div className="mx-auto h-full w-full max-w-2xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
               <ScanHistoryList
                 entries={history}
