@@ -255,22 +255,24 @@ export function AuthGate({
     }
   };
 
+  const isLoginMode = mode === 'login';
+
   return (
     <div className="h-screen-safe flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220]">
       {/* Brand Header */}
-      <header className="shrink-0 bg-[#C8161D] px-4 py-3 text-white shadow-sm sm:px-6">
+      <header className="shrink-0 bg-[#C8161D] px-4 py-2 text-white shadow-sm sm:px-6 sm:py-2.5">
         <div className="mx-auto flex max-w-md items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <img
               src="/demaadi-logo.png"
               alt="Demaadi"
-              className="h-9 w-9 rounded-xl object-cover shadow-xs"
+              className="h-8 w-8 rounded-xl object-cover shadow-xs sm:h-9 sm:w-9"
             />
             <div>
-              <h1 className="font-display text-base font-bold tracking-tight sm:text-lg">
+              <h1 className="font-display text-sm font-bold tracking-tight sm:text-lg">
                 Demaadi
               </h1>
-              <p className="text-[11px] text-white/85">Authorized Access Gate</p>
+              <p className="text-[11px] leading-tight text-white/85">Authorized Access Gate</p>
             </div>
           </div>
 
@@ -286,24 +288,60 @@ export function AuthGate({
         </div>
       </header>
 
-      {/* Main Scrollable Auth Card */}
-      <main className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain touch-pan-y px-4 pt-5 pb-14 sm:pt-8">
-        <div className="mx-auto flex min-h-full w-full max-w-md flex-col">
-          <div className="my-auto w-full rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
-            <div className="mb-5 flex flex-col items-center text-center">
+      {/* Login fits screen with no scrolling; Sign Up scrolls vertically for extra fields */}
+      <main
+        className={
+          isLoginMode
+            ? 'flex min-h-0 flex-1 items-center justify-center overflow-hidden px-3 py-2 sm:px-4 sm:py-4'
+            : 'min-h-0 flex-1 overflow-y-auto overscroll-y-contain touch-pan-y px-4 pt-4 pb-14 sm:pt-6'
+        }
+      >
+        <div
+          className={
+            isLoginMode
+              ? 'mx-auto flex w-full max-w-md flex-col'
+              : 'mx-auto flex min-h-full w-full max-w-md flex-col'
+          }
+        >
+          <div
+            className={
+              isLoginMode
+                ? 'w-full rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:rounded-3xl sm:p-6'
+                : 'my-auto w-full rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7'
+            }
+          >
+            <div
+              className={
+                isLoginMode
+                  ? 'mb-2.5 flex flex-col items-center text-center sm:mb-4'
+                  : 'mb-4 flex flex-col items-center text-center sm:mb-5'
+              }
+            >
               <img
                 src="/demaadi-logo.png"
                 alt="Demaadi logo"
-                className="h-40 w-40 rounded-3xl object-cover shadow-md ring-1 ring-slate-200/80"
+                className={
+                  isLoginMode
+                    ? 'h-[clamp(84px,16dvh,152px)] w-[clamp(84px,16dvh,152px)] rounded-2xl object-cover shadow-md ring-1 ring-slate-200/80 sm:rounded-3xl'
+                    : 'h-32 w-32 rounded-3xl object-cover shadow-md ring-1 ring-slate-200/80 sm:h-40 sm:w-40'
+                }
               />
             </div>
 
             {/* Mode Switcher Tabs */}
-            <div className="mb-5 grid grid-cols-2 gap-1 rounded-2xl bg-slate-100 p-1">
+            <div
+              className={
+                isLoginMode
+                  ? 'mb-2.5 grid grid-cols-2 gap-1 rounded-2xl bg-slate-100 p-1 sm:mb-4'
+                  : 'mb-5 grid grid-cols-2 gap-1 rounded-2xl bg-slate-100 p-1'
+              }
+            >
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className={`flex h-9 items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
+                className={`flex items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
+                  isLoginMode ? 'h-8 sm:h-9' : 'h-9'
+                } ${
                   mode === 'login'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -315,7 +353,9 @@ export function AuthGate({
               <button
                 type="button"
                 onClick={() => switchMode('signup')}
-                className={`flex h-9 items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
+                className={`flex items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
+                  isLoginMode ? 'h-8 sm:h-9' : 'h-9'
+                } ${
                   mode === 'signup'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -327,24 +367,36 @@ export function AuthGate({
             </div>
 
             {errorMsg && (
-              <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">
+              <div
+                className={
+                  isLoginMode
+                    ? 'mb-2.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 sm:mb-3'
+                    : 'mb-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700'
+                }
+              >
                 {errorMsg}
               </div>
             )}
 
             {infoMsg && (
-              <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
+              <div
+                className={
+                  isLoginMode
+                    ? 'mb-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 sm:mb-3'
+                    : 'mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900'
+                }
+              >
                 {infoMsg}
               </div>
             )}
 
             {mode === 'login' && (
-              <form onSubmit={handleLoginSubmit} className="space-y-3.5">
+              <form onSubmit={handleLoginSubmit} className="space-y-2.5 sm:space-y-3">
                 <div>
-                  <h2 className="font-display text-lg font-bold text-slate-900">
+                  <h2 className="font-display text-base font-bold text-slate-900 sm:text-lg">
                     Sign In to Demaadi
                   </h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
+                  <p className="mt-0.5 text-[11px] text-slate-500 sm:text-xs">
                     Sign in with your registered email and password.
                   </p>
                 </div>
@@ -360,7 +412,7 @@ export function AuthGate({
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
                     placeholder="name@company.com"
-                    className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:h-11"
                   />
                 </div>
 
@@ -376,7 +428,7 @@ export function AuthGate({
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
                       placeholder="Enter password"
-                      className="h-11 w-full rounded-xl border border-slate-300 bg-slate-50 pr-11 pl-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 pr-11 pl-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:h-11"
                     />
                     <button
                       type="button"
@@ -396,13 +448,13 @@ export function AuthGate({
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#EA3829] px-4 text-sm font-bold text-white transition-colors hover:bg-[#D52C1E] disabled:opacity-60"
+                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#EA3829] px-4 text-sm font-bold text-white transition-colors hover:bg-[#D52C1E] disabled:opacity-60 sm:h-11"
                 >
                   <UserCheck className="h-4 w-4" />
                   <span>{isSubmitting ? 'Signing In...' : 'Sign In'}</span>
                 </button>
 
-                <div className="flex items-center justify-end pt-1 text-xs">
+                <div className="flex items-center justify-end pt-0.5 text-xs">
                   <button
                     type="button"
                     onClick={() => switchMode('signup')}
