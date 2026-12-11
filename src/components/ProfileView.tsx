@@ -80,21 +80,20 @@ export function ProfileView({
     e.preventDefault();
     setProfileMsg(null);
     setProfileErr(null);
-    if (!authToken) {
-      setProfileErr('Connect online to save profile changes.');
-      return;
-    }
 
     setProfileSaving(true);
 
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
       const res = await fetch(apiUrl('/api/auth/profile'), {
         method: 'PATCH',
         credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        headers,
         body: JSON.stringify({fullName: fullName.trim(), email: email.trim()}),
       });
       const raw = await res.text().catch(() => '');
@@ -123,11 +122,6 @@ export function ProfileView({
     setPasswordMsg(null);
     setPasswordErr(null);
 
-    if (!authToken) {
-      setPasswordErr('Connect online to change your password.');
-      return;
-    }
-
     if (newPassword.length < 8) {
       setPasswordErr('New password must be at least 8 characters.');
       return;
@@ -139,13 +133,16 @@ export function ProfileView({
 
     setPasswordSaving(true);
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
       const res = await fetch(apiUrl('/api/auth/change-password'), {
         method: 'POST',
         credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        headers,
         body: JSON.stringify({currentPassword, newPassword}),
       });
       const raw = await res.text().catch(() => '');
@@ -164,7 +161,7 @@ export function ProfileView({
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      setPasswordMsg('Password updated cleanly for both online & offline sign-in.');
+      setPasswordMsg('Password updated cleanly.');
     } catch {
       setPasswordErr('Unable to reach server while offline.');
     } finally {
@@ -198,7 +195,6 @@ export function ProfileView({
                 {' · '}
                 <span>{user.role === 'admin' ? 'Administrator' : 'Approved User'}</span>
                 {user.storeBranch ? ` · ${user.storeBranch}` : ''}
-                {isOfflineSession ? ' · Offline Remembered Session' : ''}
               </p>
             </div>
           </div>

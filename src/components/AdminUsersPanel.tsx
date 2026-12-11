@@ -1,8 +1,6 @@
 import {type FormEvent, useCallback, useEffect, useState} from 'react';
 import {
-  AlertTriangle,
   Ban,
-  Bell,
   Building2,
   Check,
   CheckCircle2,
@@ -17,23 +15,9 @@ import {
   Trash2,
   UserCheck,
   UserPlus,
-  WifiOff,
   X,
 } from 'lucide-react';
-import {
-  enqueuePendingAdminOp,
-  getCachedAdminUsersSnapshot,
-  getOrCreateClientDeviceId,
-  getPendingAdminOps,
-  getScopedShopReportsData,
-  removeUserFromLocalAuthStore,
-  saveCachedAdminUsersSnapshot,
-  saveSignedUpUserCredentials,
-  syncPendingAdminOps,
-  syncUsersStatusesToLocalAuthStore,
-  updateLocalSignupStatus,
-  updateRememberedUserStatus,
-} from '../db/catalogDb.ts';
+import {getOrCreateClientDeviceId, getScopedShopReportsData} from '../db/catalogDb.ts';
 import {
   CUSTOM_SHOP_SENTINEL,
   ShopBranchSelect,
@@ -41,8 +25,6 @@ import {
 } from './ShopBranchSelect.tsx';
 import type {
   AppUsageStats,
-  AuthMessageResponse,
-  AuthSessionResponse,
   AuthUser,
   ShopReportsResponse,
   UserRole,
@@ -55,7 +37,6 @@ interface AdminUsersPanelProps {
   currentUser: AuthUser;
   isOnline: boolean;
   onPendingCountChange?: (count: number) => void;
-  onSessionUpgraded?: (token: string, user: AuthUser) => void;
 }
 
 async function parseJsonSafe<T>(res: Response): Promise<T | null> {
@@ -80,14 +61,13 @@ function formatRecordTimestamp(iso?: string): string {
   });
 }
 
-type FilterTab = 'all' | 'pending' | 'approved' | 'rejected' | 'suspended' | 'resets';
+type FilterTab = 'all' | 'pending' | 'approved' | 'rejected' | 'suspended';
 
 export function AdminUsersPanel({
   authToken,
   currentUser,
   isOnline,
   onPendingCountChange,
-  onSessionUpgraded,
 }: AdminUsersPanelProps) {
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [knownBranches, setKnownBranches] = useState<string[]>([]);
@@ -95,26 +75,12 @@ export function AdminUsersPanel({
   const [connectedDevicesCount, setConnectedDevicesCount] = useState<number>(0);
   const [shopReports, setShopReports] = useState<ShopReportsResponse | null>(null);
   const [showAllEmptyBranches, setShowAllEmptyBranches] = useState(false);
-  const [isEphemeralServerless, setIsEphemeralServerless] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
-  const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [filter, setFilter] = useState<FilterTab>('all');
   const [branchFilter, setBranchFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [feedback, setFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
-  const [notificationPermission, setNotificationPermission] = useState<
-    NotificationPermission | 'unsupported'
-  >(() => {
-    if (typeof window === 'undefined' || typeof Notification === 'undefined') {
-      return 'unsupported';
-    }
-    return Notification.permission;
-  });
-
-  // Optional live-sync reconnect when online without a token
-  const [reconnectPassword, setReconnectPassword] = useState('');
-  const [isReconnecting, setIsReconnecting] = useState(false);
 
   // Add Store User inline form
   const [showAddUser, setShowAddUser] = useState(false);
@@ -141,85 +107,36 @@ export function AdminUsersPanel({
   // Password reset inline state
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState('');
-  const [issuedCodeInfo, setIssuedCodeInfo] = useState<{
-    username: string;
-    code: string;
-  } | null>(null);
 
   // Delete confirmation
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const hasLiveServerAuth = Boolean(isOnline && authToken);
-
-  const persistOfflineSnapshot = useCallback(
-    async (
-      nextUsers: AuthUser[],
-      nextBranches?: string[],
-      nextUsage?: AppUsageStats | null,
-      nextEphemeral?: boolean,
-    ) => {
-      const mergedBranches = Array.from(
-        new Set([
-          ...(nextBranches ?? knownBranches),
-          ...nextUsers.map((u) => (u.storeBranch || '').trim()).filter(Boolean),
-        ]),
-      ).sort((a, b) => a.localeCompare(b));
-      setKnownBranches(mergedBranches);
-      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
-      await saveCachedAdminUsersSnapshot({
-        users: nextUsers,
-        branches: mergedBranches,
-        appUsage: nextUsage !== undefined ? nextUsage : appUsage,
-        isEphemeralServerless:
-          nextEphemeral !== undefined ? nextEphemeral : isEphemeralServerless,
-        cachedAt: new Date().toISOString(),
-      });
+  const buildAuthHeaders = useCallback(
+    (includeJsonContentType = false): Record<string, string> => {
+      const headers: Record<string, string> = {
+        'X-Device-Id': getOrCreateClientDeviceId(),
+      };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      if (includeJsonContentType) {
+        headers['Content-Type'] = 'application/json';
+      }
+      return headers;
     },
-    [appUsage, isEphemeralServerless, knownBranches, onPendingCountChange],
+    [authToken],
   );
 
   const loadUsers = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [cached, pendingOps] = await Promise.all([
-        getCachedAdminUsersSnapshot(currentUser),
-        getPendingAdminOps(),
-      ]);
-      setUsers(cached.users);
-      setKnownBranches(cached.branches);
-      setAppUsage(cached.appUsage);
-      setConnectedDevicesCount(cached.appUsage?.connectedDevicesCount ?? 0);
-      setIsEphemeralServerless(cached.isEphemeralServerless);
-      setPendingSyncCount(pendingOps.length);
-      onPendingCountChange?.(cached.users.filter((u) => u.status === 'pending').length);
-
-      if (!isOnline || !authToken) {
-        return;
-      }
-
-      if (pendingOps.length > 0) {
-        const syncOutcome = await syncPendingAdminOps();
-        setPendingSyncCount(syncOutcome.remainingCount);
-        if (syncOutcome.syncedCount > 0) {
-          setFeedback({
-            type: 'ok',
-            text: `Synced ${syncOutcome.syncedCount} offline admin change${syncOutcome.syncedCount === 1 ? '' : 's'} with the server.`,
-          });
-        } else if (syncOutcome.lastError) {
-          setFeedback({type: 'err', text: syncOutcome.lastError});
-        }
-      }
-
       const res = await fetch(apiUrl('/api/admin/users'), {
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-          'X-Device-Id': getOrCreateClientDeviceId(),
-        },
+        credentials: 'include',
+        headers: buildAuthHeaders(false),
       });
       const data = await parseJsonSafe<{
         users?: AuthUser[];
         branches?: string[];
-        isEphemeralServerless?: boolean;
         appUsage?: AppUsageStats;
         connectedDevicesCount?: number;
         message?: string;
@@ -246,77 +163,29 @@ export function AdminUsersPanel({
               updatedAt: new Date().toISOString(),
             }
           : null;
-      const nextEphemeral = Boolean(data.isEphemeralServerless);
       setUsers(data.users);
       setKnownBranches(nextBranches);
       setAppUsage(nextUsage);
       setConnectedDevicesCount(nextConnected);
-      setIsEphemeralServerless(nextEphemeral);
       onPendingCountChange?.(data.users.filter((u) => u.status === 'pending').length);
-      await Promise.all([
-        syncUsersStatusesToLocalAuthStore(data.users),
-        saveCachedAdminUsersSnapshot({
-          users: data.users,
-          branches: nextBranches,
-          appUsage: nextUsage,
-          isEphemeralServerless: nextEphemeral,
-          cachedAt: new Date().toISOString(),
-        }),
-      ]);
+
       const reports = await getScopedShopReportsData(currentUser, isOnline);
       if (reports) {
         setShopReports(reports);
       }
     } catch {
-      const cachedReport = await getScopedShopReportsData(currentUser, false).catch(() => null);
-      if (cachedReport) {
-        setShopReports(cachedReport);
-      }
       setFeedback({
         type: 'err',
-        text: 'Server unreachable right now — showing cached offline store records.',
+        text: 'Unable to reach the server to load user accounts.',
       });
     } finally {
       setIsLoading(false);
     }
-  }, [authToken, currentUser, isOnline, onPendingCountChange]);
+  }, [buildAuthHeaders, currentUser, isOnline, onPendingCountChange]);
 
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
-
-  const handleReconnectLiveSession = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!isOnline || !reconnectPassword) return;
-    setFeedback(null);
-    setIsReconnecting(true);
-    try {
-      const res = await fetch(apiUrl('/api/auth/login'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Device-Id': getOrCreateClientDeviceId(),
-        },
-        body: JSON.stringify({
-          identifier: currentUser.username,
-          password: reconnectPassword,
-        }),
-      });
-      const data = await parseJsonSafe<Partial<AuthSessionResponse & AuthMessageResponse>>(res);
-      if (!res.ok || !data?.token || !data?.user) {
-        setFeedback({type: 'err', text: data?.message || 'Could not reconnect live session.'});
-        return;
-      }
-      setReconnectPassword('');
-      onSessionUpgraded?.(data.token, data.user);
-      setFeedback({type: 'ok', text: 'Connected to live server sync.'});
-    } catch {
-      setFeedback({type: 'err', text: 'Server unreachable right now — continuing in offline mode.'});
-    } finally {
-      setIsReconnecting(false);
-    }
-  };
 
   const getSignupShareUrl = () => {
     if (typeof window === 'undefined') return '';
@@ -338,7 +207,7 @@ export function AdminUsersPanel({
         return;
       }
     } catch {
-      // Fall through to legacy textarea copy fallback
+      // Fall through to legacy copy fallback
     }
 
     try {
@@ -372,8 +241,8 @@ export function AdminUsersPanel({
           title: 'Demaadi — Staff Signup',
           text:
             branchFilter !== 'all'
-              ? `Request Demaadi access for ${branchFilter}:`
-              : 'Request access to Demaadi using this signup link:',
+              ? `Create Demaadi account for ${branchFilter}:`
+              : 'Create an account on Demaadi using this link:',
           url: shareUrl,
         });
         setFeedback({type: 'ok', text: 'Signup link shared.'});
@@ -387,46 +256,13 @@ export function AdminUsersPanel({
     await handleCopySignupLink();
   };
 
-  const applyOfflineQuickStatus = async (user: AuthUser, nextStatus: UserStatus) => {
-    const now = new Date().toISOString();
-    const updatedUser: AuthUser = {...user, status: nextStatus, updatedAt: now};
-    const nextUsers = users.map((u) => (u.id === user.id ? updatedUser : u));
-    setUsers(nextUsers);
-    await persistOfflineSnapshot(nextUsers);
-    await updateRememberedUserStatus(user.username, nextStatus);
-    await updateLocalSignupStatus(user.username, nextStatus);
-    const queue = await enqueuePendingAdminOp({
-      id: `op-${Date.now()}`,
-      type: 'update',
-      userId: user.id,
-      payload: {status: nextStatus},
-      createdAt: now,
-    });
-    setPendingSyncCount(queue.length);
-    setFeedback({
-      type: 'ok',
-      text:
-        nextStatus === 'rejected'
-          ? `Cancelled and rejected signup for @${user.username} offline (queued to sync when connected).`
-          : nextStatus === 'approved'
-            ? `Approved and stored @${user.username} offline (queued to sync when connected).`
-            : `${user.username} marked ${nextStatus} offline (queued to sync when connected).`,
-    });
-  };
-
   const handleQuickStatus = async (user: AuthUser, nextStatus: UserStatus) => {
     setFeedback(null);
-    if (!hasLiveServerAuth) {
-      await applyOfflineQuickStatus(user, nextStatus);
-      return;
-    }
     try {
       const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}`), {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        credentials: 'include',
+        headers: buildAuthHeaders(true),
         body: JSON.stringify({status: nextStatus}),
       });
       const data = await parseJsonSafe<{user?: AuthUser; message?: string}>(res);
@@ -440,22 +276,18 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      await Promise.all([
-        persistOfflineSnapshot(nextUsers),
-        updateRememberedUserStatus(data.user.username, data.user.status),
-        updateLocalSignupStatus(data.user.username, data.user.status),
-      ]);
+      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
       setFeedback({
         type: 'ok',
         text:
           data.user.status === 'rejected'
-            ? `Cancelled and rejected signup for @${data.user.username}.`
+            ? `Revoked access for @${data.user.username}.`
             : data.user.status === 'approved'
-              ? `Approved and stored @${data.user.username} (${data.user.storeBranch || 'Store'}) in the database.`
+              ? `Approved @${data.user.username} (${data.user.storeBranch || 'Store'}).`
               : `${data.user.username} is now ${data.user.status}.`,
       });
     } catch {
-      await applyOfflineQuickStatus(user, nextStatus);
+      setFeedback({type: 'err', text: 'Unable to update user status right now.'});
     }
   };
 
@@ -472,73 +304,15 @@ export function AdminUsersPanel({
     setConfirmDeleteId(null);
   };
 
-  const applyOfflineEdit = async (userId: string) => {
-    const cleanFullName = editFullName.trim();
-    const cleanUsername = editUsername.trim().toLowerCase();
-    const cleanEmail = editEmail.trim().toLowerCase();
-    const cleanBranch = resolveSelectedShopBranch(editStoreBranch, editCustomBranch);
-    if (!/^[a-zA-Z0-9._-]{3,32}$/.test(cleanUsername)) {
-      setFeedback({type: 'err', text: 'Username must be 3–32 characters.'});
-      return;
-    }
-    const now = new Date().toISOString();
-    const nextUsers = users.map((u) =>
-      u.id === userId
-        ? {
-            ...u,
-            fullName: cleanFullName,
-            username: cleanUsername,
-            email: cleanEmail,
-            storeBranch: cleanBranch,
-            role: editRole,
-            status: editStatus,
-            updatedAt: now,
-          }
-        : u,
-    );
-    setUsers(nextUsers);
-    await Promise.all([
-      persistOfflineSnapshot(nextUsers),
-      updateRememberedUserStatus(cleanUsername, editStatus),
-      updateLocalSignupStatus(cleanUsername, editStatus),
-    ]);
-    const queue = await enqueuePendingAdminOp({
-      id: `op-${Date.now()}`,
-      type: 'update',
-      userId,
-      payload: {
-        fullName: cleanFullName,
-        username: cleanUsername,
-        email: cleanEmail,
-        storeBranch: cleanBranch,
-        role: editRole,
-        status: editStatus,
-      },
-      createdAt: now,
-    });
-    setPendingSyncCount(queue.length);
-    setEditingId(null);
-    setFeedback({
-      type: 'ok',
-      text: `Saved changes for ${cleanUsername} offline (queued to sync when connected).`,
-    });
-  };
-
   const handleSaveEdit = async (e: FormEvent, userId: string) => {
     e.preventDefault();
     setFeedback(null);
     const cleanBranch = resolveSelectedShopBranch(editStoreBranch, editCustomBranch);
-    if (!hasLiveServerAuth) {
-      await applyOfflineEdit(userId);
-      return;
-    }
     try {
       const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(userId)}`), {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        credentials: 'include',
+        headers: buildAuthHeaders(true),
         body: JSON.stringify({
           fullName: editFullName.trim(),
           username: editUsername.trim(),
@@ -559,54 +333,12 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      await Promise.all([
-        persistOfflineSnapshot(nextUsers),
-        updateRememberedUserStatus(data.user.username, data.user.status),
-        updateLocalSignupStatus(data.user.username, data.user.status),
-      ]);
+      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
       setEditingId(null);
       setFeedback({type: 'ok', text: `Saved changes for ${data.user.username}.`});
     } catch {
-      await applyOfflineEdit(userId);
+      setFeedback({type: 'err', text: 'Unable to save user changes right now.'});
     }
-  };
-
-  const applyOfflinePasswordReset = async (user: AuthUser) => {
-    const now = new Date().toISOString();
-    const nextUsers = users.map((u) =>
-      u.id === user.id ? {...u, adminResetRequested: false, updatedAt: now} : u,
-    );
-    setUsers(nextUsers);
-    await Promise.all([
-      persistOfflineSnapshot(nextUsers),
-      saveSignedUpUserCredentials(
-        {
-          id: user.id,
-          username: user.username,
-          email: user.email,
-          fullName: user.fullName,
-          storeBranch: user.storeBranch,
-          role: user.role,
-          status: user.status,
-          createdAt: user.createdAt,
-        },
-        resetPasswordValue,
-      ),
-    ]);
-    const queue = await enqueuePendingAdminOp({
-      id: `op-${Date.now()}`,
-      type: 'reset_password',
-      userId: user.id,
-      payload: {newPassword: resetPasswordValue},
-      createdAt: now,
-    });
-    setPendingSyncCount(queue.length);
-    setResetUserId(null);
-    setResetPasswordValue('');
-    setFeedback({
-      type: 'ok',
-      text: `Password reset for ${user.username} saved offline (queued to sync when connected).`,
-    });
   };
 
   const handleSetDirectPassword = async (e: FormEvent, user: AuthUser) => {
@@ -616,19 +348,16 @@ export function AdminUsersPanel({
       setFeedback({type: 'err', text: 'New password must be at least 8 characters.'});
       return;
     }
-    if (!hasLiveServerAuth) {
-      await applyOfflinePasswordReset(user);
-      return;
-    }
     try {
-      const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
+      const res = await fetch(
+        apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`),
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildAuthHeaders(true),
+          body: JSON.stringify({newPassword: resetPasswordValue}),
         },
-        body: JSON.stringify({newPassword: resetPasswordValue}),
-      });
+      );
       const data = await parseJsonSafe<{user?: AuthUser; message?: string}>(res);
       if (!data) {
         setFeedback({type: 'err', text: `Server returned HTTP ${res.status} resetting password.`});
@@ -638,110 +367,22 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: data.message || 'Could not reset password.'});
         return;
       }
-      const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
-      setUsers(nextUsers);
-      await Promise.all([
-        persistOfflineSnapshot(nextUsers),
-        saveSignedUpUserCredentials(
-          {
-            id: data.user.id,
-            username: data.user.username,
-            email: data.user.email,
-            fullName: data.user.fullName,
-            storeBranch: data.user.storeBranch,
-            role: data.user.role,
-            status: data.user.status,
-            createdAt: data.user.createdAt,
-          },
-          resetPasswordValue,
-        ),
-      ]);
+      setUsers((prev) => prev.map((u) => (u.id === data.user!.id ? data.user! : u)));
       setResetUserId(null);
       setResetPasswordValue('');
       setFeedback({type: 'ok', text: `Password updated for ${user.username}.`});
     } catch {
-      await applyOfflinePasswordReset(user);
+      setFeedback({type: 'err', text: 'Unable to reset password right now.'});
     }
-  };
-
-  const handleIssueRecoveryCode = async (user: AuthUser) => {
-    setFeedback(null);
-    if (!hasLiveServerAuth) {
-      setFeedback({
-        type: 'err',
-        text: 'Connect to live server sync to issue a one-time recovery code, or set a direct password offline.',
-      });
-      return;
-    }
-    try {
-      const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({generateRecoveryCode: true}),
-      });
-      const data = await parseJsonSafe<{
-        recoveryCode?: string;
-        user?: AuthUser;
-        message?: string;
-      }>(res);
-      if (!data) {
-        setFeedback({
-          type: 'err',
-          text: `Server returned HTTP ${res.status} generating recovery code.`,
-        });
-        return;
-      }
-      if (!res.ok || !data.recoveryCode) {
-        setFeedback({type: 'err', text: data.message || 'Could not generate recovery code.'});
-        return;
-      }
-      if (data.user) {
-        const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
-        setUsers(nextUsers);
-        await persistOfflineSnapshot(nextUsers);
-      }
-      setIssuedCodeInfo({username: user.username, code: data.recoveryCode});
-      setResetUserId(null);
-    } catch {
-      setFeedback({type: 'err', text: 'Failed to generate recovery code.'});
-    }
-  };
-
-  const applyOfflineDeleteUser = async (user: AuthUser) => {
-    const now = new Date().toISOString();
-    const nextUsers = users.filter((u) => u.id !== user.id);
-    setUsers(nextUsers);
-    await Promise.all([
-      persistOfflineSnapshot(nextUsers),
-      removeUserFromLocalAuthStore(user.username),
-    ]);
-    const queue = await enqueuePendingAdminOp({
-      id: `op-${Date.now()}`,
-      type: 'delete',
-      userId: user.id,
-      createdAt: now,
-    });
-    setPendingSyncCount(queue.length);
-    setConfirmDeleteId(null);
-    setFeedback({
-      type: 'ok',
-      text: `Deleted ${user.username} offline (queued to sync when connected).`,
-    });
   };
 
   const handleDeleteUser = async (user: AuthUser) => {
     setFeedback(null);
-    if (!hasLiveServerAuth) {
-      await applyOfflineDeleteUser(user);
-      return;
-    }
     try {
       const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}`), {
         method: 'DELETE',
-        headers: {Authorization: `Bearer ${authToken}`},
+        credentials: 'include',
+        headers: buildAuthHeaders(false),
       });
       const data = await parseJsonSafe<{ok?: boolean; message?: string}>(res);
       if (!data) {
@@ -754,103 +395,12 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.filter((u) => u.id !== user.id);
       setUsers(nextUsers);
-      await Promise.all([
-        persistOfflineSnapshot(nextUsers),
-        removeUserFromLocalAuthStore(user.username),
-      ]);
+      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
       setConfirmDeleteId(null);
       setFeedback({type: 'ok', text: `Deleted account ${user.username}.`});
     } catch {
-      await applyOfflineDeleteUser(user);
+      setFeedback({type: 'err', text: 'Unable to delete user right now.'});
     }
-  };
-
-  const applyOfflineCreateUser = async () => {
-    const cleanFullName = addFullName.trim();
-    const cleanBranch = resolveSelectedShopBranch(addStoreBranch, addCustomBranch);
-    const cleanUsername = addUsername.trim().toLowerCase();
-    const cleanEmail = addEmail.trim().toLowerCase();
-    if (cleanBranch.length < 2) {
-      setFeedback({type: 'err', text: 'Please select a shop or add a store name.'});
-      return;
-    }
-    if (!/^[a-zA-Z0-9._-]{3,32}$/.test(cleanUsername)) {
-      setFeedback({
-        type: 'err',
-        text: 'Username must be 3–32 characters (letters, numbers, ., _, -).',
-      });
-      return;
-    }
-    if (
-      users.some(
-        (u) =>
-          u.username.toLowerCase() === cleanUsername ||
-          (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail),
-      )
-    ) {
-      setFeedback({type: 'err', text: 'A user with that username or email already exists.'});
-      return;
-    }
-    const now = new Date().toISOString();
-    const tempId = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const newUser: AuthUser = {
-      id: tempId,
-      username: cleanUsername,
-      email: cleanEmail,
-      fullName: cleanFullName,
-      storeBranch: cleanBranch,
-      role: addRole,
-      status: addStatus,
-      createdAt: now,
-      updatedAt: now,
-      signInCount: 0,
-      useCount: 0,
-    };
-    const nextUsers = [newUser, ...users];
-    setUsers(nextUsers);
-    await Promise.all([
-      persistOfflineSnapshot(nextUsers),
-      saveSignedUpUserCredentials(
-        {
-          id: newUser.id,
-          username: newUser.username,
-          email: newUser.email,
-          fullName: newUser.fullName,
-          storeBranch: newUser.storeBranch,
-          role: newUser.role,
-          status: newUser.status,
-          createdAt: newUser.createdAt,
-        },
-        addPassword,
-      ),
-    ]);
-    const queue = await enqueuePendingAdminOp({
-      id: `op-${Date.now()}`,
-      type: 'create',
-      tempId,
-      payload: {
-        fullName: cleanFullName,
-        storeBranch: cleanBranch,
-        username: cleanUsername,
-        email: cleanEmail,
-        password: addPassword,
-        role: addRole,
-        status: addStatus,
-      },
-      createdAt: now,
-    });
-    setPendingSyncCount(queue.length);
-    setFeedback({
-      type: 'ok',
-      text: `Added @${newUser.username} (${cleanBranch || 'Store'}) offline — queued to sync when connected.`,
-    });
-    setAddFullName('');
-    setAddStoreBranch('');
-    setAddCustomBranch('');
-    setAddUsername('');
-    setAddEmail('');
-    setAddPassword('');
-    setShowAddUser(false);
   };
 
   const handleCreateStoreUser = async (e: FormEvent) => {
@@ -861,26 +411,20 @@ export function AdminUsersPanel({
       setFeedback({type: 'err', text: 'Please select a shop or add a store name.'});
       return;
     }
+    if (!addEmail.trim()) {
+      setFeedback({type: 'err', text: 'Please enter a valid email address.'});
+      return;
+    }
     if (addPassword.length < 8) {
       setFeedback({type: 'err', text: 'Password must be at least 8 characters.'});
       return;
     }
     setIsCreatingUser(true);
-    if (!hasLiveServerAuth) {
-      try {
-        await applyOfflineCreateUser();
-      } finally {
-        setIsCreatingUser(false);
-      }
-      return;
-    }
     try {
       const res = await fetch(apiUrl('/api/admin/users'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        credentials: 'include',
+        headers: buildAuthHeaders(true),
         body: JSON.stringify({
           fullName: addFullName.trim(),
           storeBranch: cleanBranch,
@@ -902,22 +446,7 @@ export function AdminUsersPanel({
       }
       const nextUsers = [data.user, ...users];
       setUsers(nextUsers);
-      await Promise.all([
-        persistOfflineSnapshot(nextUsers),
-        saveSignedUpUserCredentials(
-          {
-            id: data.user.id,
-            username: data.user.username,
-            email: data.user.email,
-            fullName: data.user.fullName,
-            storeBranch: data.user.storeBranch,
-            role: data.user.role,
-            status: data.user.status,
-            createdAt: data.user.createdAt,
-          },
-          addPassword,
-        ),
-      ]);
+      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
       setFeedback({
         type: 'ok',
         text: `Added @${data.user.username} (${data.user.storeBranch || 'Store'}) as ${data.user.status}.`,
@@ -930,41 +459,19 @@ export function AdminUsersPanel({
       setAddPassword('');
       setShowAddUser(false);
     } catch {
-      await applyOfflineCreateUser();
+      setFeedback({type: 'err', text: 'Unable to create store user right now.'});
     } finally {
       setIsCreatingUser(false);
     }
   };
 
   const pendingCount = users.filter((u) => u.status === 'pending').length;
-  const remindedPendingUsers = users
-    .filter(
-      (u) =>
-        u.status === 'pending' &&
-        ((u.reminderCount ?? 0) > 0 || Boolean(u.lastReminderAt)),
-    )
-    .sort((a, b) =>
-      (b.lastReminderAt || b.updatedAt || b.createdAt).localeCompare(
-        a.lastReminderAt || a.updatedAt || a.createdAt,
-      ),
-    );
   const approvedCount = users.filter((u) => u.status === 'approved').length;
   const rejectedCount = users.filter((u) => u.status === 'rejected').length;
   const suspendedCount = users.filter((u) => u.status === 'suspended').length;
   const activeDirectoryCount = users.filter((u) => u.status !== 'rejected').length;
-  const resetCount = users.filter((u) => u.adminResetRequested).length;
 
-  const handleEnableBrowserAlerts = async () => {
-    if (typeof window === 'undefined' || typeof Notification === 'undefined') return;
-    try {
-      const perm = await Notification.requestPermission();
-      setNotificationPermission(perm);
-    } catch {
-      // Ignore browser notification permission restrictions
-    }
-  };
-
-  // Build store branch summary counts (exclude rejected signups)
+  // Build store branch summary counts (exclude rejected)
   const storeCounts = new Map<string, number>();
   for (const b of knownBranches) {
     if (b.trim()) storeCounts.set(b.trim(), 0);
@@ -987,7 +494,6 @@ export function AdminUsersPanel({
     if (filter === 'approved' && u.status !== 'approved') return false;
     if (filter === 'rejected' && u.status !== 'rejected') return false;
     if (filter === 'suspended' && u.status !== 'suspended') return false;
-    if (filter === 'resets' && !u.adminResetRequested) return false;
     if (
       branchFilter !== 'all' &&
       (u.storeBranch || '').trim().toLowerCase() !== branchFilter.toLowerCase()
@@ -1014,7 +520,7 @@ export function AdminUsersPanel({
               <span>Admin User Control</span>
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Store user records, branch approvals, sign-in history, password resets, and access control
+              Store user records, branch roles, sign-in history, password resets, and access control
             </p>
           </div>
 
@@ -1062,13 +568,13 @@ export function AdminUsersPanel({
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#040D1E] px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>{hasLiveServerAuth ? 'Refresh' : 'Reload Cache'}</span>
+              <span>Refresh</span>
             </button>
           </div>
         </div>
 
         {/* Summary Counters */}
-        <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-100 pt-3 sm:grid-cols-6">
+        <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-100 pt-3 sm:grid-cols-5">
           <div>
             <p className="text-[11px] font-medium text-slate-500">No. of Users</p>
             <p
@@ -1081,8 +587,8 @@ export function AdminUsersPanel({
             </p>
           </div>
           <div>
-            <p className="text-[11px] font-medium text-slate-500">Pending</p>
-            <p className="font-mono text-base font-bold text-amber-700">{pendingCount}</p>
+            <p className="text-[11px] font-medium text-slate-500">Accounts</p>
+            <p className="font-mono text-base font-bold text-slate-900">{activeDirectoryCount}</p>
           </div>
           <div>
             <p className="text-[11px] font-medium text-slate-500">Approved</p>
@@ -1093,10 +599,6 @@ export function AdminUsersPanel({
             <p className="font-mono text-base font-bold text-red-700">{suspendedCount}</p>
           </div>
           <div>
-            <p className="text-[11px] font-medium text-slate-500">Resets</p>
-            <p className="font-mono text-base font-bold text-[#0B63B8]">{resetCount}</p>
-          </div>
-          <div>
             <p className="text-[11px] font-medium text-slate-500">App Uses</p>
             <p className="font-mono text-base font-bold text-[#C8161D]">
               {appUsage ? appUsage.totalUses.toLocaleString() : '—'}
@@ -1104,146 +606,6 @@ export function AdminUsersPanel({
           </div>
         </div>
       </section>
-
-      {remindedPendingUsers.length > 0 && (
-        <section className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Bell className="h-4 w-4 shrink-0 text-[#C8161D]" />
-              <h3 className="font-display text-sm font-bold text-amber-950">
-                Pushed Approval Reminders ({remindedPendingUsers.length})
-              </h3>
-            </div>
-            {notificationPermission === 'default' && (
-              <button
-                type="button"
-                onClick={() => void handleEnableBrowserAlerts()}
-                className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-bold text-amber-950 hover:bg-amber-100"
-              >
-                Enable Browser Alerts
-              </button>
-            )}
-          </div>
-          <ul className="mt-2.5 space-y-2">
-            {remindedPendingUsers.map((ru) => (
-              <li
-                key={`rem-${ru.id}`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-bold text-slate-900">
-                      {ru.fullName || ru.username}
-                    </span>
-                    <span className="font-mono text-[11px] text-slate-600">
-                      @{ru.username}
-                    </span>
-                    {ru.storeBranch && (
-                      <span className="rounded bg-[#EAF5FF] px-1.5 py-0.5 text-[10px] font-bold text-[#0B4A8A]">
-                        {ru.storeBranch}
-                      </span>
-                    )}
-                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-900 uppercase">
-                      Reminder ×{Math.max(1, ru.reminderCount ?? 1)}
-                    </span>
-                    {ru.lastReminderAt && (
-                      <span className="text-[11px] text-slate-500">
-                        · {formatRecordTimestamp(ru.lastReminderAt)}
-                      </span>
-                    )}
-                  </div>
-                  {ru.reminderNote && (
-                    <p className="mt-0.5 text-[11px] font-medium text-amber-900">
-                      Note: &ldquo;{ru.reminderNote}&rdquo;
-                    </p>
-                  )}
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleQuickStatus(ru, 'approved')}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-bold text-white hover:bg-emerald-700"
-                  >
-                    <UserCheck className="h-3 w-3" />
-                    <span>Approve</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleQuickStatus(ru, 'rejected')}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-[11px] font-bold text-white hover:bg-red-700"
-                  >
-                    <X className="h-3 w-3" />
-                    <span>Cancel</span>
-                  </button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {!hasLiveServerAuth && (
-        <div className="space-y-2.5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
-          <div className="flex items-start gap-2.5">
-            <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-            <div>
-              <p className="font-bold">
-                {isOnline
-                  ? 'Offline Admin Mode (Cached Store Records)'
-                  : 'Offline Admin Mode Active'}
-              </p>
-              <p className="mt-0.5 leading-relaxed text-amber-900">
-                You can view, add, approve, edit, reset passwords, or delete store user records
-                offline.
-                {pendingSyncCount > 0
-                  ? ` ${pendingSyncCount} offline change${pendingSyncCount === 1 ? '' : 's'} queued to sync automatically.`
-                  : ' Any changes made offline will sync automatically once connected.'}
-              </p>
-            </div>
-          </div>
-
-          {isOnline && !authToken && onSessionUpgraded && (
-            <form
-              onSubmit={(e) => void handleReconnectLiveSession(e)}
-              className="flex flex-wrap items-center gap-2 border-t border-amber-200/80 pt-2.5"
-            >
-              <input
-                type="password"
-                value={reconnectPassword}
-                onChange={(e) => setReconnectPassword(e.target.value)}
-                placeholder={`Enter password for @${currentUser.username} to sync live`}
-                className="h-9 min-w-[200px] flex-1 rounded-xl border border-amber-300 bg-white px-3 text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={isReconnecting || !reconnectPassword}
-                className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#040D1E] px-3 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${isReconnecting ? 'animate-spin' : ''}`} />
-                <span>{isReconnecting ? 'Syncing...' : 'Sync Live Now'}</span>
-              </button>
-            </form>
-          )}
-        </div>
-      )}
-
-      {isEphemeralServerless && (
-        <div className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-          <div>
-            <p className="font-bold">Shared Cloud Database Sync Needed on Vercel</p>
-            <p className="mt-0.5 leading-relaxed text-amber-900">
-              Your deployment is currently saving users only in temporary container storage. To see
-              store sign-ups across all devices and deployments, add{' '}
-              <span className="font-mono font-semibold">GITHUB_TOKEN</span> +{' '}
-              <span className="font-mono font-semibold">GITHUB_REPO</span> (or{' '}
-              <span className="font-mono font-semibold">KV_REST_API_URL</span> +{' '}
-              <span className="font-mono font-semibold">KV_REST_API_TOKEN</span>) in Vercel
-              Environment Variables.
-            </p>
-          </div>
-        </div>
-      )}
 
       {showAddUser && (
         <form
@@ -1290,17 +652,17 @@ export function AdminUsersPanel({
             </div>
             <input
               type="text"
-              required
               value={addUsername}
               onChange={(e) => setAddUsername(e.target.value)}
-              placeholder="Username (e.g. kwame.m)"
+              placeholder="Username (optional, e.g. kwame.m)"
               className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
             />
             <input
               type="email"
+              required
               value={addEmail}
               onChange={(e) => setAddEmail(e.target.value)}
-              placeholder="Recovery Email (optional)"
+              placeholder="Email (required)"
               className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
             />
             <input
@@ -1351,26 +713,6 @@ export function AdminUsersPanel({
           }`}
         >
           {feedback.text}
-        </div>
-      )}
-
-      {issuedCodeInfo && (
-        <div className="flex items-center justify-between gap-3 rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] px-4 py-3 text-xs text-[#0B4A8A]">
-          <div>
-            <p className="font-bold">
-              One-Time Recovery Code for {issuedCodeInfo.username} (valid 30 mins):
-            </p>
-            <p className="mt-1 font-mono text-base font-extrabold tracking-widest text-[#0B1220]">
-              {issuedCodeInfo.code}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setIssuedCodeInfo(null)}
-            className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-sky-100"
-          >
-            <X className="h-4 w-4" />
-          </button>
         </div>
       )}
 
@@ -1573,13 +915,14 @@ export function AdminUsersPanel({
           {(
             [
               ['all', `All (${activeDirectoryCount})`],
-              ['pending', `Pending (${pendingCount})`],
+              ...(pendingCount > 0 || filter === 'pending'
+                ? ([['pending', `Pending (${pendingCount})`]] as Array<[FilterTab, string]>)
+                : []),
               ['approved', `Approved (${approvedCount})`],
               ...(rejectedCount > 0 || filter === 'rejected'
                 ? ([['rejected', `Rejected (${rejectedCount})`]] as Array<[FilterTab, string]>)
                 : []),
               ['suspended', `Suspended (${suspendedCount})`],
-              ['resets', `Reset Requests (${resetCount})`],
             ] as Array<[FilterTab, string]>
           ).map(([key, label]) => (
             <button
@@ -1651,22 +994,12 @@ export function AdminUsersPanel({
                             Admin
                           </span>
                         )}
-                        {u.adminResetRequested && (
-                          <span className="rounded-md bg-sky-100 px-2 py-0.5 text-[10px] font-extrabold text-sky-800 uppercase">
-                            Reset Requested
-                          </span>
-                        )}
-                        {u.status === 'pending' &&
-                          ((u.reminderCount ?? 0) > 0 || Boolean(u.lastReminderAt)) && (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-950 uppercase">
-                              <Bell className="h-3 w-3 text-[#C8161D]" />
-                              <span>Reminder ×{Math.max(1, u.reminderCount ?? 1)}</span>
-                            </span>
-                          )}
                       </div>
 
                       <p className="mt-0.5 truncate text-xs text-slate-600">
-                        <span className="font-mono font-semibold text-slate-800">@{u.username}</span>
+                        <span className="font-mono font-semibold text-slate-800">
+                          @{u.username}
+                        </span>
                         {u.email ? ` · ${u.email}` : ''}
                       </p>
 
@@ -1675,11 +1008,6 @@ export function AdminUsersPanel({
                           <Clock className="h-3 w-3 text-slate-400" />
                           <span>Registered {formatRecordTimestamp(u.createdAt)}</span>
                         </span>
-                        {u.status === 'pending' && u.lastReminderAt && (
-                          <span className="font-semibold text-amber-900">
-                            Reminded {formatRecordTimestamp(u.lastReminderAt)}
-                          </span>
-                        )}
                         <span>
                           Last sign-in:{' '}
                           <strong className="font-semibold text-slate-700">
@@ -1698,18 +1026,6 @@ export function AdminUsersPanel({
                           app use{(u.useCount ?? signInCount) === 1 ? '' : 's'}
                         </span>
                       </div>
-
-                      {u.status === 'pending' && u.reminderNote && (
-                        <p className="mt-1 text-xs font-medium text-amber-900">
-                          Reminder note: {u.reminderNote}
-                        </p>
-                      )}
-
-                      {u.adminResetRequested && u.resetRequestNote && (
-                        <p className="mt-1 text-xs font-medium text-sky-800">
-                          Note: {u.resetRequestNote}
-                        </p>
-                      )}
                     </div>
 
                     {/* Action Buttons */}
@@ -1717,7 +1033,6 @@ export function AdminUsersPanel({
                       {u.status !== 'approved' && (
                         <button
                           type="button"
-                          title="Approve and store this account in the database"
                           onClick={() => void handleQuickStatus(u, 'approved')}
                           className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-xs font-bold text-white hover:bg-emerald-700"
                         >
@@ -1729,7 +1044,6 @@ export function AdminUsersPanel({
                       {u.status === 'pending' && (
                         <button
                           type="button"
-                          title="Cancel and reject this signup"
                           onClick={() => void handleQuickStatus(u, 'rejected')}
                           className="inline-flex h-8 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-xs font-bold text-white hover:bg-red-700"
                         >
@@ -1818,6 +1132,7 @@ export function AdminUsersPanel({
                         />
                         <input
                           type="email"
+                          required
                           value={editEmail}
                           onChange={(e) => setEditEmail(e.target.value)}
                           placeholder="Email"
@@ -1884,7 +1199,7 @@ export function AdminUsersPanel({
 
                   {/* Inline Admin Password Reset Form */}
                   {isResetting && (
-                    <div className="mt-3 space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
                       <form
                         onSubmit={(e) => void handleSetDirectPassword(e, u)}
                         className="flex flex-wrap items-center gap-2"
@@ -1906,18 +1221,6 @@ export function AdminUsersPanel({
                           <span>Set Password</span>
                         </button>
                       </form>
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2">
-                        <span className="text-[11px] text-slate-500">
-                          Or generate a 30-minute one-time recovery code:
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleIssueRecoveryCode(u)}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#8FCBFF] bg-[#EAF5FF] px-3 text-xs font-bold text-[#0B63B8] hover:bg-sky-100"
-                        >
-                          <span>Generate Recovery Code</span>
-                        </button>
-                      </div>
                     </div>
                   )}
 

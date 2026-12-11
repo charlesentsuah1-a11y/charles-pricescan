@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Bell,
   CheckCircle2,
+  ClipboardList,
   Database,
   LogOut,
   Maximize2,
@@ -47,31 +48,27 @@ const ProfileView = lazy(() =>
 const ScanHistoryList = lazy(() =>
   import('./components/ScanHistoryList.tsx').then((m) => ({default: m.ScanHistoryList})),
 );
+const StoreRecordsPanel = lazy(() =>
+  import('./components/StoreRecordsPanel.tsx').then((m) => ({default: m.StoreRecordsPanel})),
+);
 import {
+  clearScanHistoryInRedis,
   ensureCatalogSeeded,
-  getCachedAdminUsersSnapshot,
+  fetchScanHistoryFromRedis,
   getDatabaseStats,
   getOrCreateClientDeviceId,
-  getRememberedActiveSession,
   getTodayDateString,
   linkBarcodeToItem,
   lookupItemSmart,
-  markRememberedSignedOut,
   recordLocalAppUse,
   runDailyDatabaseSync,
-  saveCachedAdminUsersSnapshot,
-  saveRememberedLogin,
+  saveScanHistoryToRedis,
   setCatalogAuthCallbacks,
   syncAppUsageWithServer,
   syncBarcodesSnapshot,
-  syncPendingAdminOps,
-  syncUsersStatusesToLocalAuthStore,
-  updateLocalSignupStatus,
-  updateRememberedUserStatus,
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
 import type {
-  AppUsageStats,
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
@@ -81,76 +78,28 @@ import type {
   ScanHistoryEntry,
 } from './types/catalog.ts';
 
-type ActivePanel = 'scanner' | 'database' | 'profile' | 'admin';
+type ActivePanel = 'scanner' | 'records' | 'database' | 'profile' | 'admin';
 
-const HISTORY_STORAGE_KEY_PREFIX = 'stock_query_history_v1';
-const AUTH_STATUS_CACHE_KEY = 'demaadi_auth_status_cache_v1';
 const MAX_HISTORY_ITEMS = 15;
 const SCALE_STEPS = [0.85, 1, 1.15, 1.3];
-
-function getHistoryStorageKey(user: AuthUser | null): string | null {
-  if (!user) return null;
-  const branchSlug = (user.storeBranch || 'unassigned')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  return `${HISTORY_STORAGE_KEY_PREFIX}:${branchSlug || 'unassigned'}`;
-}
-
-function loadCachedAuthStatus(): AuthStatusResponse | null {
-  try {
-    const raw = window.localStorage.getItem(AUTH_STATUS_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<AuthStatusResponse>;
-    if (typeof parsed.bootstrapRequired === 'boolean') {
-      return parsed as AuthStatusResponse;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function saveCachedAuthStatus(status: AuthStatusResponse): void {
-  try {
-    window.localStorage.setItem(AUTH_STATUS_CACHE_KEY, JSON.stringify(status));
-  } catch {
-    // Ignore storage errors
-  }
-}
 
 async function fetchWithTimeout(
   input: string,
   init: RequestInit = {},
-  timeoutMs = 2200,
+  timeoutMs = 5000,
 ): Promise<Response> {
   const target = apiUrl(input);
   const headers = new Headers(init.headers);
   headers.set('X-Device-Id', getOrCreateClientDeviceId());
   if (typeof AbortController === 'undefined') {
-    return fetch(target, {...init, headers});
+    return fetch(target, {credentials: 'include', ...init, headers});
   }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(target, {...init, headers, signal: controller.signal});
+    return await fetch(target, {credentials: 'include', ...init, headers, signal: controller.signal});
   } finally {
     window.clearTimeout(timer);
-  }
-}
-
-function loadStoredHistory(storageKey: string | null): ScanHistoryEntry[] {
-  if (!storageKey) return [];
-  try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (!raw) {
-      return [];
-    }
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ScanHistoryEntry[]) : [];
-  } catch {
-    return [];
   }
 }
 
@@ -202,12 +151,11 @@ function lockPortraitOrientation(): void {
 export default function App() {
   const isOnline = useOnlineStatus();
 
-  // Authentication & role state (token kept strictly in JS/React memory)
-  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(() => loadCachedAuthStatus());
+  // Authentication & role state backed by Upstash Redis session cookie
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authStatusLoaded, setAuthStatusLoaded] = useState(false);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
-  const [isOfflineSession, setIsOfflineSession] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [pendingAdminCount, setPendingAdminCount] = useState(0);
 
@@ -238,12 +186,14 @@ export default function App() {
   const hasRecordedSessionUseRef = useRef(false);
   const prevOnlineRef = useRef(isOnline);
   const lastPendingCountRef = useRef<number | null>(null);
-  const lastReminderStampRef = useRef<string | null>(null);
   const feedbackModeRef = useRef<ScanFeedbackMode>(feedbackMode);
   feedbackModeRef.current = feedbackMode;
 
   const isApprovedSession = Boolean(
-    currentUser && currentUser.status === 'approved' && (authToken || isOfflineSession),
+    currentUser &&
+      currentUser.status !== 'suspended' &&
+      currentUser.status !== 'rejected' &&
+      authToken,
   );
   const textScale = SCALE_STEPS[scaleIndex] ?? 1;
 
@@ -309,16 +259,13 @@ export default function App() {
 
   const refreshAuthStatus = useCallback(async () => {
     try {
-      const res = await fetchWithTimeout('/api/auth/status', {}, 2200);
+      const res = await fetchWithTimeout('/api/auth/status', {}, 4000);
       if (res.ok) {
         const data = (await res.json()) as AuthStatusResponse;
         setAuthStatus(data);
-        saveCachedAuthStatus(data);
       }
     } catch {
-      // Offline or timed out before auth status loaded
-    } finally {
-      setAuthStatusLoaded(true);
+      // Offline or timed out
     }
   }, []);
 
@@ -328,11 +275,10 @@ export default function App() {
     authTokenRef.current = null;
     setAuthToken(null);
     setCurrentUser(null);
-    setIsOfflineSession(false);
     setIsScanning(false);
     setActivePanel('scanner');
     setPendingAdminCount(0);
-    setAuthNotice('Your session expired or account access changed. Please sign in again.');
+    setAuthNotice('Your session expired. Please sign in again.');
     void refreshAuthStatus();
   }, [refreshAuthStatus]);
 
@@ -343,255 +289,70 @@ export default function App() {
     });
   }, [handleUnauthorized]);
 
-  // On startup, bootstrap auth status & remembered session in parallel without blocking on slow networks
+  // On page load: check session token in cookie against Redis (/api/auth/session). If found, keep user logged in.
   useEffect(() => {
     let active = true;
     const bootstrapEpoch = authEpochRef.current;
 
-    const online = typeof navigator === 'undefined' ? true : navigator.onLine;
-    const statusPromise = refreshAuthStatus();
-    const rememberedPromise = getRememberedActiveSession();
-    const sessionPromise: Promise<Response | null> = online
-      ? fetchWithTimeout(
+    async function checkSessionOnLoad() {
+      const [statusResult, sessionRes] = await Promise.all([
+        refreshAuthStatus().catch(() => {}),
+        fetchWithTimeout(
           '/api/auth/session',
           {
-            method: 'POST',
+            method: 'GET',
             credentials: 'include',
-            headers: {'X-Requested-With': 'XMLHttpRequest'},
           },
-          2200,
-        ).catch(() => null)
-      : Promise.resolve(null);
+          5000,
+        ).catch(() => null),
+      ]);
+      void statusResult;
+      if (!active || bootstrapEpoch !== authEpochRef.current) return;
 
-    // Never keep the initial loading splash up longer than 500ms (0ms when offline or cached)
-    const revealTimer = window.setTimeout(
-      () => {
-        if (active) {
+      if (sessionRes?.ok) {
+        const data = (await sessionRes.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
+        if (
+          active &&
+          bootstrapEpoch === authEpochRef.current &&
+          data.token &&
+          data.user &&
+          data.user.status !== 'suspended' &&
+          data.user.status !== 'rejected'
+        ) {
+          hasRecordedSessionUseRef.current = true;
+          authTokenRef.current = data.token;
+          setAuthToken(data.token);
+          setCurrentUser(data.user);
+          setAuthNotice(null);
           setAuthStatusLoaded(true);
+          void recordLocalAppUse('session', false);
+          return;
         }
-      },
-      online ? 500 : 0,
-    );
-
-    async function bootstrapSessionAndStatus() {
-      const rememberedUser = await rememberedPromise;
-      if (!active) return;
-
-      const applySessionResponse = async (res: Response | null): Promise<boolean> => {
-        if (!res || !active || bootstrapEpoch !== authEpochRef.current) return false;
-        if (res.ok) {
-          const data = (await res.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
-          if (
-            active &&
-            bootstrapEpoch === authEpochRef.current &&
-            data.token &&
-            data.user &&
-            data.user.status === 'approved'
-          ) {
-            hasRecordedSessionUseRef.current = true;
-            authTokenRef.current = data.token;
-            setAuthToken(data.token);
-            setCurrentUser(data.user);
-            setIsOfflineSession(false);
-            setAuthNotice(null);
-            setAuthStatusLoaded(true);
-            void recordLocalAppUse('session', false);
-            void saveRememberedLogin(data.user);
-            return true;
-          }
-        } else if (res.status === 403) {
-          const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-          if (
-            rememberedUser &&
-            (errData.status === 'suspended' ||
-              errData.status === 'pending' ||
-              errData.status === 'rejected')
-          ) {
-            await updateRememberedUserStatus(rememberedUser.username, errData.status);
-            await updateLocalSignupStatus(rememberedUser.username, errData.status);
-          }
-          if (active && bootstrapEpoch === authEpochRef.current) {
-            authTokenRef.current = null;
-            setAuthToken(null);
-            setCurrentUser(null);
-            setIsOfflineSession(false);
-            if (errData.message) {
-              setAuthNotice(errData.message);
-            }
-            setAuthStatusLoaded(true);
-          }
-          return true;
-        } else if (res.status === 401 && rememberedUser && rememberedUser.hasSignedInBefore) {
-          const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-          const msg = (errData.message || '').toLowerCase();
-          if (msg.includes('no longer valid')) {
-            if (active && bootstrapEpoch === authEpochRef.current) {
-              authTokenRef.current = null;
-              setAuthToken(null);
-              setCurrentUser(null);
-              setIsOfflineSession(false);
-              setAuthStatusLoaded(true);
-            }
-            return true;
-          }
-          // Cookie absent (e.g. PWA or cleared cookies): keep approved remembered session unless server revoked it
-          return false;
-        }
-        return false;
-      };
-
-      if (online) {
-        const fastWaitMs = rememberedUser ? 600 : 500;
-        const firstOutcome = await Promise.race([
-          sessionPromise.then((res) => ({settled: true as const, res})),
-          new Promise<{settled: false}>((resolve) =>
-            window.setTimeout(() => resolve({settled: false}), fastWaitMs),
-          ),
-        ]);
-        if (!active) return;
-
-        if (firstOutcome.settled) {
-          const handled = await applySessionResponse(firstOutcome.res);
-          if (handled) {
-            await statusPromise;
-            return;
-          }
-        } else {
-          // Slow/cold network: reveal remembered offline session or AuthGate right away,
-          // and apply the server response when it finishes.
-          void sessionPromise.then((res) => applySessionResponse(res));
+      } else if (sessionRes && sessionRes.status === 403) {
+        const errData = (await sessionRes.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
+        if (errData.message) {
+          setAuthNotice(errData.message);
         }
       }
 
-      if (
-        active &&
-        bootstrapEpoch === authEpochRef.current &&
-        rememberedUser &&
-        rememberedUser.status === 'approved'
-      ) {
+      if (active && bootstrapEpoch === authEpochRef.current) {
         authTokenRef.current = null;
         setAuthToken(null);
-        setCurrentUser(rememberedUser);
-        setIsOfflineSession(true);
-        setAuthNotice(null);
-        setAuthStatusLoaded(true);
-      } else if (active && bootstrapEpoch === authEpochRef.current) {
+        setCurrentUser(null);
         setAuthStatusLoaded(true);
       }
-
-      await statusPromise;
     }
 
-    void bootstrapSessionAndStatus();
+    void checkSessionOnLoad();
     return () => {
       active = false;
-      window.clearTimeout(revealTimer);
     };
   }, [refreshAuthStatus]);
 
-  // Pre-seed the bundled default catalog into IndexedDB immediately on install/open
+  // Pre-seed the bundled default catalog into IndexedDB for offline barcode search speed
   useEffect(() => {
     void ensureCatalogSeeded().catch(() => {});
   }, []);
-
-  // Upgrade an offline remembered session to a live server token once connectivity returns
-  useEffect(() => {
-    if (!isOnline || !isOfflineSession || authToken || !currentUser) {
-      return;
-    }
-    const rememberedUsername = currentUser.username;
-    const upgradeEpoch = authEpochRef.current;
-    let active = true;
-    async function upgradeOfflineSession() {
-      try {
-        const res = await fetch(apiUrl('/api/auth/session'), {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-Device-Id': getOrCreateClientDeviceId(),
-          },
-        });
-        if (!active || upgradeEpoch !== authEpochRef.current) return;
-        if (res.ok) {
-          const data = (await res.json()) as Partial<AuthSessionResponse>;
-          if (
-            active &&
-            upgradeEpoch === authEpochRef.current &&
-            data.token &&
-            data.user &&
-            data.user.status === 'approved'
-          ) {
-            authTokenRef.current = data.token;
-            setAuthToken(data.token);
-            setCurrentUser(data.user);
-            setIsOfflineSession(false);
-            void saveRememberedLogin(data.user);
-          }
-        } else if (res.status === 401) {
-          const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-          const msg = (errData.message || '').toLowerCase();
-          if (msg.includes('no longer valid')) {
-            if (active && upgradeEpoch === authEpochRef.current) {
-              handleUnauthorized();
-            }
-          } else {
-            // Cookie missing or expired: verify account is still approved before keeping offline access
-            try {
-              const statusRes = await fetch(apiUrl('/api/auth/signup-status'), {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-Device-Id': getOrCreateClientDeviceId(),
-                },
-                body: JSON.stringify({identifier: rememberedUsername}),
-              });
-              if (statusRes.ok && active && upgradeEpoch === authEpochRef.current) {
-                const statusData = (await statusRes.json()) as {found?: boolean; status?: string};
-                if (!statusData.found || statusData.status !== 'approved') {
-                  if (
-                    statusData.status === 'suspended' ||
-                    statusData.status === 'pending' ||
-                    statusData.status === 'rejected'
-                  ) {
-                    await updateRememberedUserStatus(rememberedUsername, statusData.status);
-                    await updateLocalSignupStatus(rememberedUsername, statusData.status);
-                  }
-                  if (active && upgradeEpoch === authEpochRef.current) {
-                    handleUnauthorized();
-                  }
-                }
-              }
-            } catch {
-              // Keep offline session if status check fails transiently
-            }
-          }
-        } else if (res.status === 403) {
-          const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-          if (
-            errData.status === 'suspended' ||
-            errData.status === 'pending' ||
-            errData.status === 'rejected'
-          ) {
-            await updateRememberedUserStatus(rememberedUsername, errData.status);
-            await updateLocalSignupStatus(rememberedUsername, errData.status);
-          }
-          if (active && upgradeEpoch === authEpochRef.current) {
-            handleUnauthorized();
-            if (errData.message) {
-              setAuthNotice(errData.message);
-            }
-          }
-        }
-      } catch {
-        // Remain in offline mode until server becomes reachable
-      }
-    }
-    void upgradeOfflineSession();
-    return () => {
-      active = false;
-    };
-  }, [isOnline, isOfflineSession, authToken, currentUser, handleUnauthorized]);
 
   const triggerDailySyncIfDue = useCallback(
     async (force = false) => {
@@ -645,50 +406,37 @@ export default function App() {
     }
   }, [isOnline, isApprovedSession, refreshAuthStatus, triggerDailySyncIfDue]);
 
-  const handleAuthenticated = useCallback(
-    (token: string | null, user: AuthUser, passwordUsed?: string, offlineOnly = false) => {
-      authEpochRef.current += 1;
-      const isOfflineAuth = offlineOnly || !token;
-      hasRecordedSessionUseRef.current = true;
-      authTokenRef.current = token;
-      setAuthToken(token);
-      setCurrentUser(user);
-      setIsOfflineSession(isOfflineAuth);
-      setAuthNotice(null);
-      setActivePanel('scanner');
-      void recordLocalAppUse('session', isOfflineAuth);
-      if (token && !offlineOnly) {
-        void saveRememberedLogin(user, passwordUsed);
-      }
-    },
-    [],
-  );
+  const handleAuthenticated = useCallback((token: string | null, user: AuthUser) => {
+    authEpochRef.current += 1;
+    hasRecordedSessionUseRef.current = true;
+    authTokenRef.current = token;
+    setAuthToken(token);
+    setCurrentUser(user);
+    setAuthNotice(null);
+    setActivePanel('scanner');
+    void recordLocalAppUse('session', false);
+  }, []);
 
-  const handleUserUpdated = useCallback(
-    (updatedUser: AuthUser, nextToken?: string, updatedPassword?: string) => {
-      setCurrentUser(updatedUser);
-      if (nextToken) {
-        authTokenRef.current = nextToken;
-        setAuthToken(nextToken);
-      }
-      void saveRememberedLogin(updatedUser, updatedPassword);
-    },
-    [],
-  );
+  const handleUserUpdated = useCallback((updatedUser: AuthUser, nextToken?: string) => {
+    setCurrentUser(updatedUser);
+    if (nextToken) {
+      authTokenRef.current = nextToken;
+      setAuthToken(nextToken);
+    }
+  }, []);
 
-  const handleLogout = useCallback(() => {
+  const handleLogout = useCallback(async () => {
     const tokenToRevoke = authTokenRef.current;
-    const prevUsername = currentUser?.username;
     authEpochRef.current += 1;
     activeRequestIdRef.current += 1;
     hasRecordedSessionUseRef.current = false;
     authTokenRef.current = null;
     setAuthToken(null);
     setCurrentUser(null);
-    setIsOfflineSession(false);
     setIsScanning(false);
     setBarcode('');
     setLookupResult(null);
+    setHistory([]);
     setActivePanel('scanner');
     setPendingAdminCount(0);
     setAdminApprovalAlert(null);
@@ -696,9 +444,7 @@ export default function App() {
     setSyncDoneBanner(null);
     setAuthNotice('You have been signed out.');
 
-    void markRememberedSignedOut(prevUsername);
-
-    if (navigator.onLine) {
+    try {
       const headers: Record<string, string> = {
         'X-Requested-With': 'XMLHttpRequest',
         'X-Device-Id': getOrCreateClientDeviceId(),
@@ -706,13 +452,15 @@ export default function App() {
       if (tokenToRevoke) {
         headers.Authorization = `Bearer ${tokenToRevoke}`;
       }
-      void fetch(apiUrl('/api/auth/logout'), {
+      await fetch(apiUrl('/api/auth/logout'), {
         method: 'POST',
         credentials: 'include',
         headers,
-      }).catch(() => {});
+      });
+    } catch {
+      // Cookie & session cleanup best-effort
     }
-  }, [currentUser?.username]);
+  }, []);
 
   const handleExitApp = useCallback(async () => {
     setIsScanning(false);
@@ -730,42 +478,30 @@ export default function App() {
     } catch {
       // Ignore fullscreen exit error
     }
-    handleLogout();
+    await handleLogout();
   }, [handleLogout]);
 
-  // Keep pending admin approvals badge, reminders, notifications & offline admin cache synced whenever admin is online or offline
+  // Keep admin user notification count synced directly from Redis
   useEffect(() => {
-    if (!isApprovedSession || currentUser?.role !== 'admin') {
+    if (!isApprovedSession || currentUser?.role !== 'admin' || !isOnline) {
       lastPendingCountRef.current = null;
-      lastReminderStampRef.current = null;
       return;
     }
     let active = true;
-    async function syncAndCacheAdminUsers() {
-      if (!isOnline || !authToken) {
-        const cached = await getCachedAdminUsersSnapshot(currentUser);
-        if (active) {
-          const nextPending = cached.users.filter((u) => u.status === 'pending').length;
-          setPendingAdminCount(nextPending);
-          lastPendingCountRef.current = nextPending;
-        }
-        return;
-      }
+    async function syncAdminPendingStatus() {
       try {
-        await syncPendingAdminOps();
+        const headers: Record<string, string> = {
+          'X-Device-Id': getOrCreateClientDeviceId(),
+        };
+        if (authTokenRef.current) {
+          headers.Authorization = `Bearer ${authTokenRef.current}`;
+        }
         const res = await fetch(apiUrl('/api/admin/users'), {
-          headers: {
-            Authorization: `Bearer ${authToken}`,
-            'X-Device-Id': getOrCreateClientDeviceId(),
-          },
+          credentials: 'include',
+          headers,
         });
         if (!res.ok) return;
-        const data = (await res.json()) as {
-          users?: AuthUser[];
-          branches?: string[];
-          appUsage?: AppUsageStats;
-          isEphemeralServerless?: boolean;
-        };
+        const data = (await res.json()) as {users?: AuthUser[]};
         if (active && Array.isArray(data.users)) {
           const pendingUsers = data.users.filter((u) => u.status === 'pending');
           const nextPending = pendingUsers.length;
@@ -773,116 +509,48 @@ export default function App() {
           setPendingAdminCount(nextPending);
           lastPendingCountRef.current = nextPending;
 
-          const remindedPending = pendingUsers
-            .filter((u) => (u.reminderCount ?? 0) > 0 || Boolean(u.lastReminderAt))
-            .sort((a, b) =>
-              (b.lastReminderAt || b.updatedAt || b.createdAt).localeCompare(
-                a.lastReminderAt || a.updatedAt || a.createdAt,
-              ),
+          if (nextPending > 0 && (prevPending === null || nextPending > prevPending)) {
+            const latest = pendingUsers[0];
+            setAdminApprovalAlert(
+              nextPending === 1 && latest
+                ? `Account pending: ${latest.fullName || latest.username}`
+                : `${nextPending} accounts pending review.`,
             );
-          const totalPendingReminders = remindedPending.reduce(
-            (sum, u) => sum + Math.max(1, u.reminderCount ?? 0),
-            0,
-          );
-          const latestReminderAt = remindedPending[0]?.lastReminderAt || '';
-          const nextReminderStamp = `${totalPendingReminders}|${latestReminderAt}`;
-          const prevReminderStamp = lastReminderStampRef.current;
-          const hasNewReminder =
-            prevReminderStamp !== null &&
-            totalPendingReminders > 0 &&
-            nextReminderStamp !== prevReminderStamp;
-          lastReminderStampRef.current = nextReminderStamp;
-
-          if (
-            nextPending > 0 &&
-            (prevPending === null || nextPending > prevPending || hasNewReminder)
-          ) {
-            let alertText: string;
-            if (remindedPending.length > 0 && (hasNewReminder || prevPending === null)) {
-              const latestReminded = remindedPending[0];
-              const who = latestReminded.fullName || `@${latestReminded.username}`;
-              const branch = latestReminded.storeBranch ? ` (${latestReminded.storeBranch})` : '';
-              const countTag =
-                (latestReminded.reminderCount ?? 0) > 1
-                  ? ` ×${latestReminded.reminderCount}`
-                  : '';
-              const noteText = latestReminded.reminderNote
-                ? ` — "${latestReminded.reminderNote}"`
-                : '';
-              alertText = `Approval reminder${countTag} from ${who}${branch}${noteText}`;
-            } else {
-              const latest = pendingUsers[0];
-              alertText =
-                nextPending === 1 && latest
-                  ? `New signup awaiting approval: ${latest.fullName || latest.username}${latest.storeBranch ? ` (${latest.storeBranch})` : ''}`
-                  : `${nextPending} staff signups awaiting admin approval.`;
-            }
-
-            setAdminApprovalAlert(alertText);
-            if (hasNewReminder || (prevPending !== null && nextPending > prevPending)) {
-              executeScanFeedback(feedbackModeRef.current);
-              if (
-                typeof window !== 'undefined' &&
-                typeof Notification !== 'undefined' &&
-                Notification.permission === 'granted'
-              ) {
-                try {
-                  new Notification(
-                    hasNewReminder
-                      ? 'Demaadi — Approval Reminder'
-                      : 'Demaadi — Signup Approval Needed',
-                    {
-                      body: alertText,
-                    },
-                  );
-                } catch {
-                  // Ignore notification errors
-                }
-              }
-            }
           } else if (nextPending === 0) {
             setAdminApprovalAlert(null);
           }
-
-          await Promise.all([
-            syncUsersStatusesToLocalAuthStore(data.users),
-            saveCachedAdminUsersSnapshot({
-              users: data.users,
-              branches: Array.isArray(data.branches) ? data.branches : [],
-              appUsage: data.appUsage ?? null,
-              isEphemeralServerless: Boolean(data.isEphemeralServerless),
-              cachedAt: new Date().toISOString(),
-            }),
-          ]);
         }
       } catch {
-        // Ignore transient network error; cached snapshot remains available offline
+        // Ignore transient network error
       }
     }
-    void syncAndCacheAdminUsers();
 
-    const intervalId =
-      isOnline && authToken
-        ? window.setInterval(() => {
-            void syncAndCacheAdminUsers();
-          }, 12000)
-        : null;
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void syncAndCacheAdminUsers();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisible);
-
+    void syncAdminPendingStatus();
+    const intervalId = window.setInterval(() => {
+      void syncAdminPendingStatus();
+    }, 30000);
     return () => {
       active = false;
-      if (intervalId !== null) {
-        window.clearInterval(intervalId);
-      }
-      document.removeEventListener('visibilitychange', onVisible);
+      window.clearInterval(intervalId);
     };
-  }, [isApprovedSession, currentUser, isOnline, authToken]);
+  }, [isApprovedSession, currentUser?.role, isOnline]);
 
+  // Load scan history from Upstash Redis when authenticated
+  useEffect(() => {
+    if (!isApprovedSession) {
+      setHistory([]);
+      return;
+    }
+    let active = true;
+    void fetchScanHistoryFromRedis().then((entries) => {
+      if (active) {
+        setHistory(entries.slice(0, MAX_HISTORY_ITEMS));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isApprovedSession, currentUser?.id]);
 
   // Seed embedded catalog, record session usage, sync usage totals, and run daily sync once when approved
   useEffect(() => {
@@ -896,7 +564,7 @@ export default function App() {
         await ensureCatalogSeeded();
         if (!hasRecordedSessionUseRef.current) {
           hasRecordedSessionUseRef.current = true;
-          await recordLocalAppUse('session', !navigator.onLine && !authTokenRef.current);
+          await recordLocalAppUse('session', false);
         }
         if (navigator.onLine && authTokenRef.current) {
           await syncAppUsageWithServer(true);
@@ -960,22 +628,6 @@ export default function App() {
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [isApprovedSession, triggerDailySyncIfDue]);
-
-  // Load shop-isolated history on user/branch change
-  useEffect(() => {
-    const key = getHistoryStorageKey(currentUser);
-    setHistory(loadStoredHistory(key));
-  }, [currentUser]);
-
-  useEffect(() => {
-    const key = getHistoryStorageKey(currentUser);
-    if (!key) return;
-    try {
-      window.localStorage.setItem(key, JSON.stringify(history));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [history, currentUser]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -1048,6 +700,11 @@ export default function App() {
         setHistory((prev) => {
           const filtered = prev.filter((item) => item.barcode !== normalized);
           return [entry, ...filtered].slice(0, MAX_HISTORY_ITEMS);
+        });
+        void saveScanHistoryToRedis(entry).then((serverEntries) => {
+          if (serverEntries) {
+            setHistory(serverEntries.slice(0, MAX_HISTORY_ITEMS));
+          }
         });
 
         void refreshStats();
@@ -1170,7 +827,7 @@ export default function App() {
     }
   };
 
-  // Support phone built-in hardware barcode scanners & Bluetooth/USB wedges when approved & on scanner
+  // Support phone built-in hardware barcode scanners & Bluetooth/USB wedges
   useEffect(() => {
     if (!isApprovedSession || activePanel !== 'scanner') {
       return;
@@ -1246,7 +903,7 @@ export default function App() {
     };
   }, [isApprovedSession, activePanel, executeLookup]);
 
-  // Brief initial auth status check before rendering gate
+  // Brief initial auth session check before rendering gate
   if (!authStatusLoaded && !isApprovedSession) {
     return (
       <div className="min-h-screen-safe flex w-full flex-col items-center justify-center bg-[#F6F7F9] px-4 text-center">
@@ -1256,12 +913,12 @@ export default function App() {
           className="h-14 w-14 animate-pulse rounded-2xl object-cover shadow-sm"
         />
         <p className="mt-3 font-display text-sm font-bold text-slate-800">Demaadi</p>
-        <p className="mt-1 text-xs text-slate-500">Checking authorization...</p>
+        <p className="mt-1 text-xs text-slate-500">Checking session...</p>
       </div>
     );
   }
 
-  // Enforce full-screen access gate over the entire app until an approved user (online or remembered offline) signs in
+  // Enforce full-screen access gate until signed in with an active Redis session
   if (!isApprovedSession || !currentUser) {
     return (
       <AuthGate
@@ -1269,9 +926,6 @@ export default function App() {
         isOnline={isOnline}
         externalNotice={authNotice}
         onAuthenticated={handleAuthenticated}
-        onBootstrapCompleted={() => {
-          void refreshAuthStatus();
-        }}
       />
     );
   }
@@ -1312,6 +966,23 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+            {/* Store Records Hub (Products, Sales, Expenses, Customers, Staff, Officers) */}
+            <button
+              type="button"
+              onClick={() => {
+                setIsScanning(false);
+                setActivePanel((prev) => (prev === 'records' ? 'scanner' : 'records'));
+              }}
+              aria-label="Open store records"
+              title="Store Records (Products, Sales, Expenses, Customers, Staff, Officers)"
+              className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3 ${
+                activePanel === 'records' ? 'bg-white/25 text-white' : 'text-white hover:bg-white/15'
+              }`}
+            >
+              <ClipboardList className="h-4 w-4 shrink-0 sm:h-5 sm:w-5" />
+              <span className="hidden text-xs font-bold sm:inline">Records</span>
+            </button>
+
             {/* Offline Mode Indicator + Database Icon (Active ONLY for Admin) */}
             {(() => {
               const isAdmin = currentUser.role === 'admin';
@@ -1511,7 +1182,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Admin Signup Approval Notification Banner */}
+      {/* Admin Notification Banner */}
       {currentUser.role === 'admin' && adminApprovalAlert && activePanel !== 'admin' && (
         <div
           role="status"
@@ -1537,7 +1208,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAdminApprovalAlert(null)}
-                aria-label="Dismiss approval notification"
+                aria-label="Dismiss notification"
                 className="flex h-6 w-6 items-center justify-center rounded text-amber-800 hover:bg-amber-100"
               >
                 <X className="h-3.5 w-3.5" />
@@ -1611,7 +1282,11 @@ export default function App() {
             </div>
           }
         >
-          {activePanel === 'database' && currentUser.role === 'admin' ? (
+          {activePanel === 'records' ? (
+            <div className="mx-auto h-full w-full max-w-3xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
+              <StoreRecordsPanel currentUser={currentUser} />
+            </div>
+          ) : activePanel === 'database' && currentUser.role === 'admin' ? (
             <div className="mx-auto h-full w-full max-w-2xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
               <ScanHistoryList
                 entries={history}
@@ -1624,7 +1299,10 @@ export default function App() {
                   setIsScanning(false);
                   void executeLookup(selectedBarcode);
                 }}
-                onClearHistory={() => setHistory([])}
+                onClearHistory={() => {
+                  setHistory([]);
+                  void clearScanHistoryInRedis();
+                }}
                 onLinkBarcode={handleLinkBarcode}
               />
             </div>
@@ -1634,7 +1312,7 @@ export default function App() {
                 user={currentUser}
                 authToken={authToken}
                 isOnline={isOnline}
-                isOfflineSession={isOfflineSession}
+                isOfflineSession={false}
                 envAdminOverride={Boolean(authStatus?.envAdminOverride)}
                 defaultAdminUsername={authStatus?.defaultAdminUsername}
                 dbStats={dbStats}
@@ -1644,7 +1322,7 @@ export default function App() {
                   setIsScanning(false);
                   void executeLookup(selectedCode);
                 }}
-                onLogout={handleLogout}
+                onLogout={() => void handleLogout()}
               />
             </div>
           ) : activePanel === 'admin' && currentUser.role === 'admin' ? (
@@ -1654,13 +1332,6 @@ export default function App() {
                 currentUser={currentUser}
                 isOnline={isOnline}
                 onPendingCountChange={setPendingAdminCount}
-                onSessionUpgraded={(token, user) => {
-                  authTokenRef.current = token;
-                  setAuthToken(token);
-                  setCurrentUser(user);
-                  setIsOfflineSession(false);
-                  void saveRememberedLogin(user);
-                }}
               />
             </div>
           ) : (

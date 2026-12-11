@@ -6,30 +6,40 @@ import path from 'path';
 import {fileURLToPath} from 'url';
 import zlib from 'zlib';
 import {
-  type AuthenticatedRequest,
-  createAuthRouter,
-  ensureAuthStoreLoadedAsync,
+  clearScanHistory,
+  deleteCollectionItem,
+  getAllBarcodeMappingsFromRedis,
   getAppUsageSummary,
+  getCollectionItem,
+  getCollectionsSummary,
+  getItemBarcodesFromRedis,
+  getScanHistory,
   getScopedShopReports,
-  isTrustedOriginUrl,
+  isAppCollectionName,
+  isDistinctBarcode,
+  listCollectionItems,
+  pushScanHistoryEntry,
   recordAppUsageEvent,
   recordOfflineShopLookups,
   recordShopBarcodeLinkEvent,
   recordShopLookupDetail,
+  registerItemBarcodesInRedis,
+  resolveMappedItemCodeFromRedis,
+  saveCollectionItem,
+} from './lib/redis.ts';
+import {
+  type AuthenticatedRequest,
+  createAuthRouter,
+  isTrustedOriginUrl,
   requireApprovedUser,
 } from './server/auth.ts';
-import {
-  getActivePersistenceMode,
-  readLocalOrTmpJson,
-  readRemoteJson,
-  writeLocalOrTmpJson,
-  writeRemoteJson,
-} from './server/remoteStore.ts';
 import type {
+  AppEntityRecord,
   BarcodeSyncResponse,
   CatalogItem,
   CatalogSeedPayload,
   LookupResponse,
+  ScanHistoryEntry,
   SyncStatusResponse,
 } from './src/types/catalog.ts';
 
@@ -42,220 +52,78 @@ const INTERNAL_PORTAL_REFERER = `http://${UPSTREAM_HOST}/`;
 const PUBLIC_SOURCE_LABEL = 'Company Live Catalog';
 const BARCODE_PATTERN = /^[A-Z0-9\-_./]{1,64}$/;
 
-const BARCODE_STORE_PATH = path.resolve(__dirname, 'data/barcode_mappings.json');
-const BARCODE_STORE_OPTIONS = {
-  primaryFilePath: BARCODE_STORE_PATH,
-  bundledSeedPaths: [path.resolve(process.cwd(), 'data/barcode_mappings.json')],
-  tmpFileName: 'barcode_mappings.json',
-  kvKey: 'demaadi:barcode_mappings',
-  githubDefaultPath: process.env.GITHUB_BARCODES_PATH?.trim() || 'data/barcode_mappings.json',
-};
-
-interface EmbeddedCatalogCache {
-  version: string;
-  count: number;
-  byCode: Map<string, CatalogItem>;
-  rawJson: string;
-  gzippedJson: Buffer;
-}
-
-interface PersistedBarcodeStore {
-  version: number;
-  updatedAt: string;
-  byItemCode: Record<string, string[]>;
-}
-
-let cachedCatalog: EmbeddedCatalogCache | null = null;
-let barcodeStoreLoaded = false;
-const itemCodeToBarcodes = new Map<string, string[]>();
-const barcodeToItemCode = new Map<string, string>();
-
 function normalizeCode(raw: string): string {
   return raw.trim().toUpperCase();
 }
 
-function isDistinctBarcode(candidate: string, itemCode: string): boolean {
-  const normCandidate = normalizeCode(candidate);
-  const normItemCode = normalizeCode(itemCode);
-  if (!normCandidate || !normItemCode || !BARCODE_PATTERN.test(normCandidate)) {
-    return false;
-  }
-  if (normCandidate === normItemCode) {
-    return false;
-  }
-  const strippedCandidate = normCandidate.replace(/^0+/, '');
-  const strippedItemCode = normItemCode.replace(/^0+/, '');
-  if (strippedCandidate && strippedCandidate === strippedItemCode) {
-    return false;
-  }
-  return true;
-}
+function readBundledCatalogFile(): {rawJson: string; parsed: CatalogSeedPayload} | null {
+  const candidatePaths = [
+    path.resolve(__dirname, 'data/company_catalog.json'),
+    path.resolve(process.cwd(), 'data/company_catalog.json'),
+    path.resolve(__dirname, 'public/default-catalog.json'),
+    path.resolve(process.cwd(), 'public/default-catalog.json'),
+    path.resolve(__dirname, 'dist/default-catalog.json'),
+  ];
 
-function addBarcodeToMemoryMaps(itemCode: string, candidates: string[]): boolean {
-  const normItem = normalizeCode(itemCode);
-  if (!normItem || !BARCODE_PATTERN.test(normItem)) {
-    return false;
-  }
-
-  const existing = itemCodeToBarcodes.get(normItem) ?? [];
-  const merged = [...existing];
-  let changed = false;
-
-  for (const raw of candidates) {
-    if (typeof raw !== 'string') continue;
-    const normBc = normalizeCode(raw);
-    if (!isDistinctBarcode(normBc, normItem)) {
-      continue;
-    }
-    if (!merged.includes(normBc)) {
-      merged.push(normBc);
-      changed = true;
-    }
-    if (barcodeToItemCode.get(normBc) !== normItem) {
-      barcodeToItemCode.set(normBc, normItem);
-      changed = true;
-    }
-  }
-
-  if (merged.length > 0) {
-    itemCodeToBarcodes.set(normItem, merged);
-  }
-  return changed;
-}
-
-function ensureBarcodeStoreLoaded(): void {
-  if (barcodeStoreLoaded) {
-    return;
-  }
-  barcodeStoreLoaded = true;
-
-  try {
-    const raw = readLocalOrTmpJson(BARCODE_STORE_OPTIONS);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedBarcodeStore>;
-      if (parsed.byItemCode && typeof parsed.byItemCode === 'object') {
-        for (const [itemCode, list] of Object.entries(parsed.byItemCode)) {
-          if (Array.isArray(list)) {
-            addBarcodeToMemoryMaps(
-              itemCode,
-              list.filter((b): b is string => typeof b === 'string'),
-            );
-          }
-        }
-      }
-    }
-  } catch {
-    // Ignore malformed persisted barcode map and start clean
-  }
-}
-
-function buildBarcodePayloadJson(): string {
-  const byItemCode: Record<string, string[]> = {};
-  for (const [itemCode, barcodes] of itemCodeToBarcodes.entries()) {
-    if (barcodes.length > 0) {
-      byItemCode[itemCode] = barcodes;
-    }
-  }
-  const payload: PersistedBarcodeStore = {
-    version: 1,
-    updatedAt: new Date().toISOString(),
-    byItemCode,
-  };
-  return JSON.stringify(payload);
-}
-
-function persistBarcodeStore(): void {
-  try {
-    writeLocalOrTmpJson(BARCODE_STORE_OPTIONS, buildBarcodePayloadJson());
-  } catch {
-    // Ignore filesystem write errors in read-only environments
-  }
-}
-
-let lastBarcodeRemoteSyncAt = 0;
-
-async function ensureBarcodeStoreLoadedAsync(): Promise<void> {
-  ensureBarcodeStoreLoaded();
-  const mode = getActivePersistenceMode(BARCODE_STORE_OPTIONS.githubDefaultPath);
-  if (mode === 'file') {
-    return;
-  }
-  const now = Date.now();
-  if (lastBarcodeRemoteSyncAt > 0 && now - lastBarcodeRemoteSyncAt < 30000) {
-    return;
-  }
-  try {
-    const raw = await readRemoteJson(BARCODE_STORE_OPTIONS);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedBarcodeStore>;
-      if (parsed.byItemCode && typeof parsed.byItemCode === 'object') {
-        for (const [itemCode, list] of Object.entries(parsed.byItemCode)) {
-          if (Array.isArray(list)) {
-            addBarcodeToMemoryMaps(
-              itemCode,
-              list.filter((b): b is string => typeof b === 'string'),
-            );
-          }
-        }
-      }
-    }
-    lastBarcodeRemoteSyncAt = Date.now();
-  } catch {
-    // Keep in-memory / local barcode mappings on transient remote error
-  }
-}
-
-async function persistBarcodeStoreAsync(): Promise<void> {
-  try {
-    await writeRemoteJson(BARCODE_STORE_OPTIONS, buildBarcodePayloadJson());
-    lastBarcodeRemoteSyncAt = Date.now();
-  } catch {
-    // Keep local/tmp copy
-  }
-}
-
-function registerItemBarcodes(
-  itemCode: string,
-  candidates: string[],
-  persistImmediately = true,
-): boolean {
-  ensureBarcodeStoreLoaded();
-  const changed = addBarcodeToMemoryMaps(itemCode, candidates);
-  if (changed && persistImmediately) {
-    persistBarcodeStore();
-  }
-  return changed;
-}
-
-function resolveMappedItemCode(rawQuery: string): string | null {
-  ensureBarcodeStoreLoaded();
-  const norm = normalizeCode(rawQuery);
-  if (!norm) return null;
-
-  const candidates = [norm];
-  const stripped = norm.replace(/^0+/, '');
-  if (stripped && stripped !== norm) {
-    candidates.push(stripped);
-  }
-  if (/^\d{12}$/.test(norm)) {
-    candidates.push(`0${norm}`);
-  } else if (/^0\d{12}$/.test(norm)) {
-    candidates.push(norm.slice(1));
-  }
-
-  for (const candidate of candidates) {
-    const mapped = barcodeToItemCode.get(candidate);
-    if (mapped) {
-      return mapped;
+  for (const filePath of candidatePaths) {
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const rawJson = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(rawJson) as CatalogSeedPayload;
+      return {rawJson, parsed};
+    } catch {
+      // Try next candidate
     }
   }
   return null;
 }
 
-function enrichItemWithBarcodes(item: CatalogItem): CatalogItem {
-  ensureBarcodeStoreLoaded();
+function findInBundledCatalog(queryCode: string, altCode?: string | null): CatalogItem | null {
+  const catalog = readBundledCatalogFile();
+  if (!catalog || !Array.isArray(catalog.parsed.items)) {
+    return null;
+  }
+  const targets = new Set([normalizeCode(queryCode)]);
+  if (altCode) targets.add(normalizeCode(altCode));
+
+  for (const tuple of catalog.parsed.items) {
+    const [code, itemName, displayArea, sellingPrice, closingQty, rawBarcode] = tuple;
+    if (!code) continue;
+    const normalizedCode = code.trim().toUpperCase();
+    const tupleBarcodes = Array.isArray(rawBarcode)
+      ? rawBarcode.filter((b): b is string => typeof b === 'string').map((b) => normalizeCode(b))
+      : typeof rawBarcode === 'string' && rawBarcode.trim()
+        ? [normalizeCode(rawBarcode)]
+        : [];
+
+    const matched =
+      targets.has(normalizedCode) || tupleBarcodes.some((bc) => targets.has(bc));
+    if (!matched) continue;
+
+    return {
+      itemCode: normalizedCode,
+      itemName: itemName || '',
+      barcode: tupleBarcodes[0],
+      barcodes: tupleBarcodes.length > 0 ? tupleBarcodes : undefined,
+      department: displayArea || '',
+      sellingPrice: sellingPrice || '',
+      promoPrice: '',
+      packSize: '',
+      type: '',
+      grnDate: '',
+      penPo: '0',
+      wh: '0',
+      shop: closingQty || '0',
+      sales: '0',
+      origin: 'embedded',
+    };
+  }
+  return null;
+}
+
+async function enrichItemWithBarcodes(item: CatalogItem): Promise<CatalogItem> {
   const normItem = normalizeCode(item.itemCode);
-  const stored = itemCodeToBarcodes.get(normItem) ?? [];
+  const stored = await getItemBarcodesFromRedis(normItem);
   const combined: string[] = [];
 
   const pushUnique = (raw?: string) => {
@@ -281,89 +149,6 @@ function enrichItemWithBarcodes(item: CatalogItem): CatalogItem {
     barcode: combined[0],
     barcodes: combined,
   };
-}
-
-function buildBarcodeMappingsObject(): {mappings: Record<string, string[]>; totalBarcodes: number} {
-  ensureBarcodeStoreLoaded();
-  const mappings: Record<string, string[]> = {};
-  let totalBarcodes = 0;
-  for (const [itemCode, barcodes] of itemCodeToBarcodes.entries()) {
-    if (barcodes.length > 0) {
-      mappings[itemCode] = [...barcodes];
-      totalBarcodes += barcodes.length;
-    }
-  }
-  return {mappings, totalBarcodes};
-}
-
-function loadEmbeddedCatalog(): EmbeddedCatalogCache | null {
-  if (cachedCatalog) {
-    return cachedCatalog;
-  }
-
-  ensureBarcodeStoreLoaded();
-
-  const candidatePaths = [
-    path.resolve(__dirname, 'data/company_catalog.json'),
-    path.resolve(process.cwd(), 'data/company_catalog.json'),
-    path.resolve(__dirname, 'public/default-catalog.json'),
-    path.resolve(process.cwd(), 'public/default-catalog.json'),
-    path.resolve(__dirname, 'dist/default-catalog.json'),
-  ];
-
-  for (const filePath of candidatePaths) {
-    if (!fs.existsSync(filePath)) {
-      continue;
-    }
-    try {
-      const rawJson = fs.readFileSync(filePath, 'utf8');
-      const parsed = JSON.parse(rawJson) as CatalogSeedPayload;
-      const byCode = new Map<string, CatalogItem>();
-      if (Array.isArray(parsed.items)) {
-        for (const tuple of parsed.items) {
-          const [code, itemName, displayArea, sellingPrice, closingQty, rawBarcode] = tuple;
-          if (!code) continue;
-          const normalizedCode = code.trim().toUpperCase();
-          const tupleBarcodes = Array.isArray(rawBarcode)
-            ? rawBarcode.filter((b): b is string => typeof b === 'string')
-            : typeof rawBarcode === 'string' && rawBarcode.trim()
-              ? [rawBarcode]
-              : [];
-          if (tupleBarcodes.length > 0) {
-            addBarcodeToMemoryMaps(normalizedCode, tupleBarcodes);
-          }
-          const baseItem: CatalogItem = {
-            itemCode: normalizedCode,
-            itemName: itemName || '',
-            department: displayArea || '',
-            sellingPrice: sellingPrice || '',
-            promoPrice: '',
-            packSize: '',
-            type: '',
-            grnDate: '',
-            penPo: '0',
-            wh: '0',
-            shop: closingQty || '0',
-            sales: '0',
-            origin: 'embedded',
-          };
-          byCode.set(normalizedCode, enrichItemWithBarcodes(baseItem));
-        }
-      }
-      cachedCatalog = {
-        version: parsed.version || 'csv-seed-2',
-        count: byCode.size,
-        byCode,
-        rawJson,
-        gzippedJson: zlib.gzipSync(rawJson),
-      };
-      return cachedCatalog;
-    } catch {
-      // Ignore malformed catalog candidate
-    }
-  }
-
-  return null;
 }
 
 function resolveSafeLookupUrl(): URL {
@@ -401,11 +186,10 @@ function asCleanString(value: unknown): string {
   return String(value).trim();
 }
 
-function mapCatalogRow(
+async function mapCatalogRow(
   row: Record<string, unknown>,
   fallbackCode: string,
-  persistImmediately = true,
-): CatalogItem {
+): Promise<CatalogItem> {
   const itemCode = asCleanString(row['VC_ITEM_CODE']).toUpperCase() || fallbackCode;
   const upstreamBarcodeRaw =
     asCleanString(row['BARCODE']) ||
@@ -426,12 +210,15 @@ function mapCatalogRow(
       }
     }
   }
-  if (isDistinctBarcode(fallbackCode, itemCode) && !candidateBarcodes.includes(normalizeCode(fallbackCode))) {
+  if (
+    isDistinctBarcode(fallbackCode, itemCode) &&
+    !candidateBarcodes.includes(normalizeCode(fallbackCode))
+  ) {
     candidateBarcodes.push(normalizeCode(fallbackCode));
   }
 
   if (candidateBarcodes.length > 0) {
-    registerItemBarcodes(itemCode, candidateBarcodes, persistImmediately);
+    await registerItemBarcodesInRedis(itemCode, candidateBarcodes);
   }
 
   return enrichItemWithBarcodes({
@@ -454,10 +241,7 @@ function mapCatalogRow(
   });
 }
 
-async function queryUpstreamCatalog(
-  queryCode: string,
-  persistImmediately = true,
-): Promise<LookupResponse> {
+async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> {
   const checkedAt = new Date().toISOString();
   const targetUrl = resolveSafeLookupUrl();
   targetUrl.searchParams.set('itemCode', queryCode);
@@ -501,12 +285,13 @@ async function queryUpstreamCatalog(
       };
     }
 
-    if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
-      const item = mapCatalogRow(
-        parsed[0] as Record<string, unknown>,
-        queryCode,
-        persistImmediately,
-      );
+    if (
+      Array.isArray(parsed) &&
+      parsed.length > 0 &&
+      typeof parsed[0] === 'object' &&
+      parsed[0] !== null
+    ) {
+      const item = await mapCatalogRow(parsed[0] as Record<string, unknown>, queryCode);
       return {
         status: 'found',
         queryCode,
@@ -527,7 +312,8 @@ async function queryUpstreamCatalog(
       checkedAt,
     };
   } catch (error) {
-    const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    const isTimeout =
+      error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
     return {
       status: 'upstream_error',
       queryCode,
@@ -540,11 +326,43 @@ async function queryUpstreamCatalog(
   }
 }
 
+function sanitizeEntityInput(
+  rawBody: Record<string, unknown>,
+  username: string,
+): Omit<AppEntityRecord, 'id' | 'createdAt' | 'updatedAt'> {
+  const cleanStr = (v: unknown, max = 160) =>
+    typeof v === 'string' ? v.trim().slice(0, max) : undefined;
+  const cleanNum = (v: unknown) => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  return {
+    title: cleanStr(rawBody.title),
+    name: cleanStr(rawBody.name),
+    code: cleanStr(rawBody.code, 64)?.toUpperCase(),
+    barcode: cleanStr(rawBody.barcode, 64)?.toUpperCase(),
+    category: cleanStr(rawBody.category, 80),
+    amount: cleanNum(rawBody.amount),
+    price: cleanNum(rawBody.price),
+    quantity: cleanNum(rawBody.quantity),
+    phone: cleanStr(rawBody.phone, 40),
+    email: cleanStr(rawBody.email, 120)?.toLowerCase(),
+    role: cleanStr(rawBody.role, 80),
+    department: cleanStr(rawBody.department, 80),
+    storeBranch: cleanStr(rawBody.storeBranch, 80),
+    status: cleanStr(rawBody.status, 40),
+    notes: cleanStr(rawBody.notes, 400),
+    date: cleanStr(rawBody.date, 40),
+    createdBy: username,
+  };
+}
+
 export async function createExpressApp(options?: {
   httpServer?: http.Server;
   enableStaticAndVite?: boolean;
 }): Promise<express.Express> {
-  ensureBarcodeStoreLoaded();
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({limit: '2mb'}));
@@ -569,248 +387,488 @@ export async function createExpressApp(options?: {
   });
 
   app.get(['/health', '/api/health'], (_req, res) => {
-    res.json({ok: true, status: 'ready'});
+    res.json({ok: true, status: 'ready', database: 'upstash-redis'});
   });
 
   app.use('/api', createAuthRouter());
 
-  app.get('/api/catalog/lookup', requireApprovedUser, async (req: AuthenticatedRequest, res) => {
-    const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
-    const queryCode = rawCode.trim().toUpperCase();
-    const checkedAt = new Date().toISOString();
-    const activeShopBranch = req.authUser?.storeBranch || '';
-    const activeUsername = req.authUser?.username || 'staff';
+  // --- Redis App Data CRUD APIs (products, sales, expenses, customers, staff, officers) ---
 
-    if (!queryCode || !BARCODE_PATTERN.test(queryCode)) {
-      res.status(400).json({
-        status: 'upstream_error',
-        queryCode,
-        sourceUrl: PUBLIC_SOURCE_LABEL,
-        message: 'Enter a valid barcode or item code (letters, numbers, -, _, ., / up to 64 characters).',
-        checkedAt,
-      } satisfies LookupResponse);
-      return;
+  app.get('/api/data/summary', requireApprovedUser, async (_req, res, next) => {
+    try {
+      const counts = await getCollectionsSummary();
+      res.json({counts, checkedAt: new Date().toISOString()});
+    } catch (err) {
+      next(err);
     }
+  });
 
-    void recordAppUsageEvent(req.authUser?.id, 'lookup', 1, 1);
-    await ensureBarcodeStoreLoadedAsync();
-
-    const recordAndRespond = (payload: LookupResponse) => {
-      if (payload.status === 'found' && payload.item && activeShopBranch) {
-        recordShopLookupDetail({
-          storeBranch: activeShopBranch,
-          itemCode: payload.item.itemCode,
-          itemName: payload.item.itemName,
-          barcode: payload.item.barcode || (queryCode !== payload.item.itemCode ? queryCode : undefined),
-          sellingPrice: payload.item.promoPrice || payload.item.sellingPrice,
-          shopQty: payload.item.shop,
-          dataSource: payload.dataSource ?? 'live',
-          username: activeUsername,
-        });
+  app.get('/api/data/:collection', requireApprovedUser, async (req, res, next) => {
+    try {
+      const {collection} = req.params;
+      if (!isAppCollectionName(collection)) {
+        res.status(400).json({ok: false, message: 'Unsupported data collection.'});
+        return;
       }
-      res.json(payload);
-    };
-
-    let upstreamResult = await queryUpstreamCatalog(queryCode);
-    if (upstreamResult.status === 'found' && upstreamResult.item) {
-      if (upstreamResult.item.barcodes && upstreamResult.item.barcodes.length > 0) {
-        void persistBarcodeStoreAsync();
-      }
-      recordAndRespond({
-        ...upstreamResult,
-        item: enrichItemWithBarcodes(upstreamResult.item),
-      });
-      return;
+      const items = await listCollectionItems(collection);
+      items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      res.json({collection, items, total: items.length});
+    } catch (err) {
+      next(err);
     }
+  });
 
-    // If not found directly by scanned barcode, check if local barcode registry maps it to an itemCode
-    const mappedItemCode = resolveMappedItemCode(queryCode);
-    if (upstreamResult.status === 'not_found' && mappedItemCode && mappedItemCode !== queryCode) {
-      const mappedUpstream = await queryUpstreamCatalog(mappedItemCode);
-      if (mappedUpstream.status === 'found' && mappedUpstream.item) {
-        registerItemBarcodes(mappedUpstream.item.itemCode, [queryCode]);
-        void persistBarcodeStoreAsync();
-        recordAndRespond({
-          ...mappedUpstream,
-          queryCode,
-          item: enrichItemWithBarcodes(mappedUpstream.item),
+  app.post('/api/data/:collection', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const {collection} = req.params;
+      if (!isAppCollectionName(collection)) {
+        res.status(400).json({ok: false, message: 'Unsupported data collection.'});
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const sanitized = sanitizeEntityInput(body, req.authUser?.email || 'staff');
+      const id =
+        typeof body.id === 'string' && body.id.trim()
+          ? body.id.trim().slice(0, 80)
+          : collection === 'products' && sanitized.code
+            ? sanitized.code
+            : undefined;
+
+      if (
+        !sanitized.name &&
+        !sanitized.title &&
+        !sanitized.code &&
+        sanitized.amount === undefined &&
+        sanitized.price === undefined
+      ) {
+        res.status(400).json({
+          ok: false,
+          message: 'Provide a name, title, code, or amount to save this record.',
         });
         return;
       }
-      upstreamResult = mappedUpstream;
-    }
 
-    // Check UPC-A / EAN-13 leading-zero variant if direct upstream lookup missed
-    if (upstreamResult.status === 'not_found') {
-      const altVariant = /^\d{12}$/.test(queryCode)
-        ? `0${queryCode}`
-        : /^0\d{12}$/.test(queryCode)
-          ? queryCode.slice(1)
-          : null;
-      if (altVariant) {
-        const altUpstream = await queryUpstreamCatalog(altVariant);
-        if (altUpstream.status === 'found' && altUpstream.item) {
-          registerItemBarcodes(altUpstream.item.itemCode, [queryCode, altVariant]);
-          void persistBarcodeStoreAsync();
-          recordAndRespond({
-            ...altUpstream,
+      if (collection === 'products' && sanitized.code && sanitized.barcode) {
+        await registerItemBarcodesInRedis(sanitized.code, [sanitized.barcode]);
+      }
+
+      const saved = await saveCollectionItem(collection, {
+        ...sanitized,
+        ...(id ? {id} : {}),
+      });
+      res.status(201).json({ok: true, collection, item: saved});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch(
+    '/api/data/:collection/:id',
+    requireApprovedUser,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const {collection, id} = req.params;
+        if (!isAppCollectionName(collection)) {
+          res.status(400).json({ok: false, message: 'Unsupported data collection.'});
+          return;
+        }
+        const existing = await getCollectionItem(collection, id);
+        if (!existing) {
+          res.status(404).json({ok: false, message: 'Record not found.'});
+          return;
+        }
+        const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+          string,
+          unknown
+        >;
+        const updates = sanitizeEntityInput(body, req.authUser?.email || 'staff');
+        const cleanedUpdates: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(updates)) {
+          if (v !== undefined && k !== 'createdBy') {
+            cleanedUpdates[k] = v;
+          }
+        }
+        const saved = await saveCollectionItem(collection, {
+          ...existing,
+          ...cleanedUpdates,
+          id: existing.id,
+        });
+        res.json({ok: true, collection, item: saved});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.delete('/api/data/:collection/:id', requireApprovedUser, async (req, res, next) => {
+    try {
+      const {collection, id} = req.params;
+      if (!isAppCollectionName(collection)) {
+        res.status(400).json({ok: false, message: 'Unsupported data collection.'});
+        return;
+      }
+      const deleted = await deleteCollectionItem(collection, id);
+      if (!deleted) {
+        res.status(404).json({ok: false, message: 'Record not found.'});
+        return;
+      }
+      res.json({ok: true, collection, deletedId: id});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Scan History in Redis ---
+
+  app.get('/api/catalog/history', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const entries = await getScanHistory(req.authUser!);
+      res.json({entries});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/catalog/history', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const entry = req.body as Partial<ScanHistoryEntry>;
+      if (!entry || typeof entry.barcode !== 'string' || !entry.barcode.trim()) {
+        res.status(400).json({ok: false, message: 'Invalid scan history entry.'});
+        return;
+      }
+      const cleanEntry: ScanHistoryEntry = {
+        id: typeof entry.id === 'string' && entry.id ? entry.id : `${entry.barcode}-${Date.now()}`,
+        barcode: entry.barcode.trim().toUpperCase(),
+        status:
+          entry.status === 'found' || entry.status === 'not_found' || entry.status === 'upstream_error'
+            ? entry.status
+            : 'found',
+        item: entry.item,
+        message: typeof entry.message === 'string' ? entry.message : undefined,
+        scannedAt: typeof entry.scannedAt === 'string' ? entry.scannedAt : new Date().toISOString(),
+        dataSource: entry.dataSource,
+        syncChange: entry.syncChange,
+        storeBranch: req.authUser?.storeBranch,
+        username: req.authUser?.username,
+      };
+      const entries = await pushScanHistoryEntry(req.authUser!, cleanEntry);
+      res.json({ok: true, entries});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/catalog/history', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      await clearScanHistory(req.authUser!);
+      res.json({ok: true, entries: []});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Catalog Lookup & Barcodes (backed by Upstash Redis) ---
+
+  app.get('/api/catalog/lookup', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
+      const queryCode = rawCode.trim().toUpperCase();
+      const checkedAt = new Date().toISOString();
+      const activeShopBranch = req.authUser?.storeBranch || '';
+      const activeUsername = req.authUser?.username || 'staff';
+
+      if (!queryCode || !BARCODE_PATTERN.test(queryCode)) {
+        res.status(400).json({
+          status: 'upstream_error',
+          queryCode,
+          sourceUrl: PUBLIC_SOURCE_LABEL,
+          message:
+            'Enter a valid barcode or item code (letters, numbers, -, _, ., / up to 64 characters).',
+          checkedAt,
+        } satisfies LookupResponse);
+        return;
+      }
+
+      await recordAppUsageEvent(req.authUser?.email, 'lookup', 1, 1);
+
+      const recordAndRespond = async (payload: LookupResponse) => {
+        if (payload.status === 'found' && payload.item) {
+          const parsedPrice = Number(payload.item.promoPrice || payload.item.sellingPrice || 0);
+          const parsedQty = Number(payload.item.shop || 0);
+          await saveCollectionItem('products', {
+            id: payload.item.itemCode,
+            code: payload.item.itemCode,
+            barcode: payload.item.barcode,
+            name: payload.item.itemName || payload.item.itemCode,
+            category: payload.item.department || undefined,
+            price: Number.isFinite(parsedPrice) ? parsedPrice : undefined,
+            quantity: Number.isFinite(parsedQty) ? parsedQty : undefined,
+            storeBranch: activeShopBranch || undefined,
+            createdBy: req.authUser?.email || activeUsername,
+          });
+          if (activeShopBranch) {
+            await recordShopLookupDetail({
+              storeBranch: activeShopBranch,
+              itemCode: payload.item.itemCode,
+              itemName: payload.item.itemName,
+              barcode:
+                payload.item.barcode ||
+                (queryCode !== payload.item.itemCode ? queryCode : undefined),
+              sellingPrice: payload.item.promoPrice || payload.item.sellingPrice,
+              shopQty: payload.item.shop,
+              dataSource: payload.dataSource ?? 'live',
+              username: activeUsername,
+            });
+          }
+        }
+        res.json(payload);
+      };
+
+      let upstreamResult = await queryUpstreamCatalog(queryCode);
+      if (upstreamResult.status === 'found' && upstreamResult.item) {
+        await recordAndRespond({
+          ...upstreamResult,
+          item: await enrichItemWithBarcodes(upstreamResult.item),
+        });
+        return;
+      }
+
+      const mappedItemCode = await resolveMappedItemCodeFromRedis(queryCode);
+      if (upstreamResult.status === 'not_found' && mappedItemCode && mappedItemCode !== queryCode) {
+        const mappedUpstream = await queryUpstreamCatalog(mappedItemCode);
+        if (mappedUpstream.status === 'found' && mappedUpstream.item) {
+          await registerItemBarcodesInRedis(mappedUpstream.item.itemCode, [queryCode]);
+          await recordAndRespond({
+            ...mappedUpstream,
             queryCode,
-            item: enrichItemWithBarcodes(altUpstream.item),
+            item: await enrichItemWithBarcodes(mappedUpstream.item),
           });
           return;
         }
+        upstreamResult = mappedUpstream;
       }
-    }
 
-    // Fall back to server-side embedded catalog snapshot if live upstream didn't return a match
-    const catalog = loadEmbeddedCatalog();
-    const lookupKey = mappedItemCode || queryCode;
-    const fallbackItem = catalog?.byCode.get(queryCode) || catalog?.byCode.get(lookupKey);
-    if (fallbackItem && upstreamResult.status === 'upstream_error') {
-      recordAndRespond({
-        status: 'found',
-        queryCode,
-        sourceUrl: PUBLIC_SOURCE_LABEL,
-        upstreamStatus: upstreamResult.upstreamStatus,
-        item: enrichItemWithBarcodes(fallbackItem),
-        message: upstreamResult.message,
-        checkedAt,
-        dataSource: 'database',
-      } satisfies LookupResponse);
-      return;
-    }
-
-    res.json(upstreamResult);
-  });
-
-  app.get('/api/catalog/sync-status', requireApprovedUser, async (_req, res) => {
-    const catalog = loadEmbeddedCatalog();
-    const probe = await queryUpstreamCatalog('170036');
-    res.json({
-      version: catalog?.version || 'csv-seed-2',
-      count: catalog?.count || 0,
-      upstreamReachable: probe.status !== 'upstream_error',
-      upstreamStatus: probe.upstreamStatus,
-      checkedAt: new Date().toISOString(),
-    } satisfies SyncStatusResponse);
-  });
-
-  app.post('/api/catalog/sync-batch', requireApprovedUser, async (req, res) => {
-    const rawCodes = Array.isArray((req.body as {codes?: unknown})?.codes)
-      ? ((req.body as {codes: unknown[]}).codes ?? [])
-      : [];
-
-    const validCodes = Array.from(
-      new Set(
-        rawCodes
-          .filter((c): c is string => typeof c === 'string')
-          .map((c) => c.trim().toUpperCase())
-          .filter((c) => BARCODE_PATTERN.test(c)),
-      ),
-    ).slice(0, 150);
-
-    if (validCodes.length === 0) {
-      res.status(400).json({
-        items: [],
-        notFoundCodes: [],
-        errorCodes: [],
-        checkedAt: new Date().toISOString(),
-      });
-      return;
-    }
-
-    const items: CatalogItem[] = [];
-    const notFoundCodes: string[] = [];
-    const errorCodes: string[] = [];
-
-    const CONCURRENCY = 20;
-    let index = 0;
-    let discoveredBarcodes = false;
-
-    async function worker() {
-      while (index < validCodes.length) {
-        const currentIndex = index;
-        index += 1;
-        const code = validCodes[currentIndex];
-        const result = await queryUpstreamCatalog(code, false);
-        if (result.status === 'found' && result.item) {
-          if (result.item.barcodes && result.item.barcodes.length > 0) {
-            discoveredBarcodes = true;
+      if (upstreamResult.status === 'not_found') {
+        const altVariant = /^\d{12}$/.test(queryCode)
+          ? `0${queryCode}`
+          : /^0\d{12}$/.test(queryCode)
+            ? queryCode.slice(1)
+            : null;
+        if (altVariant) {
+          const altUpstream = await queryUpstreamCatalog(altVariant);
+          if (altUpstream.status === 'found' && altUpstream.item) {
+            await registerItemBarcodesInRedis(altUpstream.item.itemCode, [queryCode, altVariant]);
+            await recordAndRespond({
+              ...altUpstream,
+              queryCode,
+              item: await enrichItemWithBarcodes(altUpstream.item),
+            });
+            return;
           }
-          items.push(enrichItemWithBarcodes(result.item));
-        } else if (result.status === 'not_found') {
-          notFoundCodes.push(code);
-        } else {
-          errorCodes.push(code);
         }
       }
-    }
 
-    await Promise.all(
-      Array.from({length: Math.min(CONCURRENCY, validCodes.length)}, () => worker()),
-    );
-
-    if (discoveredBarcodes) {
-      persistBarcodeStore();
-    }
-
-    res.json({
-      items,
-      notFoundCodes,
-      errorCodes,
-      checkedAt: new Date().toISOString(),
-    });
-  });
-
-  app.get('/api/catalog/usage', requireApprovedUser, (req: AuthenticatedRequest, res) => {
-    res.json(getAppUsageSummary(req.authUser?.id));
-  });
-
-  app.post('/api/catalog/usage/sync', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
-    try {
-      const body = req.body as {offlineUsesDelta?: unknown; offlineLookupsDelta?: unknown};
-      const rawUses = Number(body?.offlineUsesDelta ?? 0);
-      const rawLookups = Number(body?.offlineLookupsDelta ?? 0);
-      const usesDelta = Number.isFinite(rawUses) ? Math.max(0, Math.min(10000, Math.floor(rawUses))) : 0;
-      const lookupsDelta = Number.isFinite(rawLookups)
-        ? Math.max(0, Math.min(10000, Math.floor(rawLookups)))
-        : 0;
-      if (lookupsDelta > 0 && req.authUser?.storeBranch) {
-        recordOfflineShopLookups(req.authUser.storeBranch, lookupsDelta);
-      }
-      const summary = await recordAppUsageEvent(req.authUser?.id, 'sync', usesDelta, lookupsDelta);
-      res.json(summary);
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  app.get('/api/catalog/shop-report', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
-    try {
-      await ensureAuthStoreLoadedAsync();
-      const requestedBranch = typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
-      const user = req.authUser!;
-      if (
-        requestedBranch &&
-        user.role !== 'admin' &&
-        requestedBranch.toLowerCase() !== (user.storeBranch || '').trim().toLowerCase()
-      ) {
-        res.status(403).json({
-          ok: false,
-          message: 'Access restricted: users can only view reports for their assigned shop.',
+      const redisProduct = await getCollectionItem('products', mappedItemCode || queryCode);
+      if (redisProduct && upstreamResult.status === 'upstream_error') {
+        const productAsItem: CatalogItem = {
+          itemCode: redisProduct.code || redisProduct.id,
+          itemName: redisProduct.name || redisProduct.title || redisProduct.id,
+          barcode: redisProduct.barcode,
+          sellingPrice: redisProduct.price !== undefined ? String(redisProduct.price) : '',
+          promoPrice: '',
+          department: redisProduct.category || '',
+          packSize: '',
+          type: '',
+          grnDate: '',
+          penPo: '0',
+          wh: '0',
+          shop: redisProduct.quantity !== undefined ? String(redisProduct.quantity) : '0',
+          sales: '0',
+          origin: 'embedded',
+        };
+        await recordAndRespond({
+          status: 'found',
+          queryCode,
+          sourceUrl: PUBLIC_SOURCE_LABEL,
+          upstreamStatus: upstreamResult.upstreamStatus,
+          item: await enrichItemWithBarcodes(productAsItem),
+          message: upstreamResult.message,
+          checkedAt,
+          dataSource: 'database',
         });
         return;
       }
-      res.json(getScopedShopReports(user, requestedBranch || undefined));
+
+      const fallbackItem = findInBundledCatalog(queryCode, mappedItemCode);
+      if (fallbackItem && upstreamResult.status === 'upstream_error') {
+        await recordAndRespond({
+          status: 'found',
+          queryCode,
+          sourceUrl: PUBLIC_SOURCE_LABEL,
+          upstreamStatus: upstreamResult.upstreamStatus,
+          item: await enrichItemWithBarcodes(fallbackItem),
+          message: upstreamResult.message,
+          checkedAt,
+          dataSource: 'database',
+        });
+        return;
+      }
+
+      res.json(upstreamResult);
     } catch (err) {
       next(err);
     }
   });
+
+  app.get('/api/catalog/sync-status', requireApprovedUser, async (_req, res, next) => {
+    try {
+      const catalog = readBundledCatalogFile();
+      const probe = await queryUpstreamCatalog('170036');
+      res.json({
+        version: catalog?.parsed.version || 'csv-seed-2',
+        count: Array.isArray(catalog?.parsed.items) ? catalog.parsed.items.length : 0,
+        upstreamReachable: probe.status !== 'upstream_error',
+        upstreamStatus: probe.upstreamStatus,
+        checkedAt: new Date().toISOString(),
+      } satisfies SyncStatusResponse);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/catalog/sync-batch', requireApprovedUser, async (req, res, next) => {
+    try {
+      const rawCodes = Array.isArray((req.body as {codes?: unknown})?.codes)
+        ? ((req.body as {codes: unknown[]}).codes ?? [])
+        : [];
+
+      const validCodes = Array.from(
+        new Set(
+          rawCodes
+            .filter((c): c is string => typeof c === 'string')
+            .map((c) => c.trim().toUpperCase())
+            .filter((c) => BARCODE_PATTERN.test(c)),
+        ),
+      ).slice(0, 150);
+
+      if (validCodes.length === 0) {
+        res.status(400).json({
+          items: [],
+          notFoundCodes: [],
+          errorCodes: [],
+          checkedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const items: CatalogItem[] = [];
+      const notFoundCodes: string[] = [];
+      const errorCodes: string[] = [];
+
+      const CONCURRENCY = 20;
+      let index = 0;
+
+      async function worker() {
+        while (index < validCodes.length) {
+          const currentIndex = index;
+          index += 1;
+          const code = validCodes[currentIndex];
+          const result = await queryUpstreamCatalog(code);
+          if (result.status === 'found' && result.item) {
+            items.push(await enrichItemWithBarcodes(result.item));
+          } else if (result.status === 'not_found') {
+            notFoundCodes.push(code);
+          } else {
+            errorCodes.push(code);
+          }
+        }
+      }
+
+      await Promise.all(
+        Array.from({length: Math.min(CONCURRENCY, validCodes.length)}, () => worker()),
+      );
+
+      res.json({
+        items,
+        notFoundCodes,
+        errorCodes,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/catalog/usage', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      res.json(await getAppUsageSummary(req.authUser?.email));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post(
+    '/api/catalog/usage/sync',
+    requireApprovedUser,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const body = req.body as {offlineUsesDelta?: unknown; offlineLookupsDelta?: unknown};
+        const rawUses = Number(body?.offlineUsesDelta ?? 0);
+        const rawLookups = Number(body?.offlineLookupsDelta ?? 0);
+        const usesDelta = Number.isFinite(rawUses)
+          ? Math.max(0, Math.min(10000, Math.floor(rawUses)))
+          : 0;
+        const lookupsDelta = Number.isFinite(rawLookups)
+          ? Math.max(0, Math.min(10000, Math.floor(rawLookups)))
+          : 0;
+        if (lookupsDelta > 0 && req.authUser?.storeBranch) {
+          await recordOfflineShopLookups(req.authUser.storeBranch, lookupsDelta);
+        }
+        const summary = await recordAppUsageEvent(
+          req.authUser?.email,
+          'sync',
+          usesDelta,
+          lookupsDelta,
+        );
+        res.json(summary);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.get(
+    '/api/catalog/shop-report',
+    requireApprovedUser,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const requestedBranch =
+          typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
+        const user = req.authUser!;
+        if (
+          requestedBranch &&
+          user.role !== 'admin' &&
+          requestedBranch.toLowerCase() !== (user.storeBranch || '').trim().toLowerCase()
+        ) {
+          res.status(403).json({
+            ok: false,
+            message: 'Access restricted: users can only view reports for their assigned shop.',
+          });
+          return;
+        }
+        res.json(await getScopedShopReports(user, requestedBranch || undefined));
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   app.get('/api/catalog/barcodes', requireApprovedUser, async (_req, res, next) => {
     try {
-      await ensureBarcodeStoreLoadedAsync();
-      const {mappings, totalBarcodes} = buildBarcodeMappingsObject();
+      const {mappings, totalBarcodes} = await getAllBarcodeMappingsFromRedis();
       res.json({
         mappings,
         totalBarcodes,
@@ -821,52 +879,50 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.post('/api/catalog/sync-barcodes', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
-    try {
-      await ensureBarcodeStoreLoadedAsync();
-    const rawMappings = (req.body as {mappings?: unknown})?.mappings;
-    let changed = false;
-    let linkedCount = 0;
+  app.post(
+    '/api/catalog/sync-barcodes',
+    requireApprovedUser,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const rawMappings = (req.body as {mappings?: unknown})?.mappings;
+        let linkedCount = 0;
 
-    if (rawMappings && typeof rawMappings === 'object' && !Array.isArray(rawMappings)) {
-      const entries = Object.entries(rawMappings as Record<string, unknown>).slice(0, 50000);
-      for (const [rawItemCode, rawVal] of entries) {
-        const itemCode = normalizeCode(rawItemCode);
-        if (!itemCode || !BARCODE_PATTERN.test(itemCode)) {
-          continue;
+        if (rawMappings && typeof rawMappings === 'object' && !Array.isArray(rawMappings)) {
+          const entries = Object.entries(rawMappings as Record<string, unknown>).slice(0, 50000);
+          for (const [rawItemCode, rawVal] of entries) {
+            const itemCode = normalizeCode(rawItemCode);
+            if (!itemCode || !BARCODE_PATTERN.test(itemCode)) {
+              continue;
+            }
+            const candidates = Array.isArray(rawVal)
+              ? rawVal.filter((v): v is string => typeof v === 'string')
+              : typeof rawVal === 'string'
+                ? [rawVal]
+                : [];
+            if (candidates.length > 0 && (await registerItemBarcodesInRedis(itemCode, candidates))) {
+              linkedCount += 1;
+            }
+          }
         }
-        const candidates = Array.isArray(rawVal)
-          ? rawVal.filter((v): v is string => typeof v === 'string')
-          : typeof rawVal === 'string'
-            ? [rawVal]
-            : [];
-        if (candidates.length > 0 && addBarcodeToMemoryMaps(itemCode, candidates)) {
-          changed = true;
-          linkedCount += 1;
+
+        if (req.authUser?.storeBranch && linkedCount > 0) {
+          await recordShopBarcodeLinkEvent(req.authUser.storeBranch, linkedCount);
         }
-      }
-    }
 
-    if (changed) {
-      await persistBarcodeStoreAsync();
-      if (req.authUser?.storeBranch && linkedCount > 0) {
-        recordShopBarcodeLinkEvent(req.authUser.storeBranch, linkedCount);
+        const {mappings, totalBarcodes} = await getAllBarcodeMappingsFromRedis();
+        res.json({
+          mappings,
+          totalBarcodes,
+          checkedAt: new Date().toISOString(),
+        } satisfies BarcodeSyncResponse);
+      } catch (err) {
+        next(err);
       }
-    }
-
-      const {mappings, totalBarcodes} = buildBarcodeMappingsObject();
-      res.json({
-        mappings,
-        totalBarcodes,
-        checkedAt: new Date().toISOString(),
-      } satisfies BarcodeSyncResponse);
-    } catch (err) {
-      next(err);
-    }
-  });
+    },
+  );
 
   app.get('/api/catalog/data', requireApprovedUser, (req, res) => {
-    const catalog = loadEmbeddedCatalog();
+    const catalog = readBundledCatalogFile();
     if (!catalog) {
       res.status(404).json({error: 'Embedded catalog not found.'});
       return;
@@ -877,14 +933,14 @@ export async function createExpressApp(options?: {
     const acceptEncoding = String(req.headers['accept-encoding'] || '');
     if (acceptEncoding.includes('gzip')) {
       res.setHeader('Content-Encoding', 'gzip');
-      res.send(catalog.gzippedJson);
+      res.send(zlib.gzipSync(catalog.rawJson));
       return;
     }
     res.send(catalog.rawJson);
   });
 
   // Block direct HTTP access to private server-side data and source files
-  app.use(['/data', '/server', '/server.ts'], (_req, res) => {
+  app.use(['/data', '/server', '/lib', '/server.ts'], (_req, res) => {
     res.status(403).json({error: 'Forbidden'});
   });
 
@@ -904,47 +960,6 @@ export async function createExpressApp(options?: {
       app.use(vite.middlewares);
     } else {
       const distDir = path.resolve(__dirname, 'dist');
-      const assetsDir = path.resolve(distDir, 'assets');
-      const gzipAssetCache = new Map<string, {gzipped: Buffer; contentType: string}>();
-
-      app.get('/assets/*', (req, res, next) => {
-        const acceptEncoding = String(req.headers['accept-encoding'] || '');
-        if (!acceptEncoding.includes('gzip')) {
-          next();
-          return;
-        }
-        const rel = req.path.replace(/^\/assets\//, '');
-        const resolved = path.resolve(assetsDir, rel);
-        if (!resolved.startsWith(assetsDir + path.sep)) {
-          res.status(403).end();
-          return;
-        }
-        if (!resolved.endsWith('.js') && !resolved.endsWith('.css')) {
-          next();
-          return;
-        }
-        let cached = gzipAssetCache.get(resolved);
-        if (!cached && fs.existsSync(resolved)) {
-          const rawBuf = fs.readFileSync(resolved);
-          cached = {
-            gzipped: zlib.gzipSync(rawBuf),
-            contentType: resolved.endsWith('.css')
-              ? 'text/css; charset=utf-8'
-              : 'application/javascript; charset=utf-8',
-          };
-          gzipAssetCache.set(resolved, cached);
-        }
-        if (!cached) {
-          next();
-          return;
-        }
-        res.setHeader('Content-Type', cached.contentType);
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Vary', 'Accept-Encoding');
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-        res.send(cached.gzipped);
-      });
-
       app.use(
         express.static(distDir, {
           setHeaders: (res, filePath) => {
@@ -977,7 +992,8 @@ export async function createExpressApp(options?: {
     ) => {
       console.error('Unhandled API error:', err);
       if (!res.headersSent) {
-        res.status(500).json({ok: false, message: 'Internal server error.'});
+        const message = err instanceof Error ? err.message : 'Internal server error.';
+        res.status(500).json({ok: false, message});
       }
     },
   );

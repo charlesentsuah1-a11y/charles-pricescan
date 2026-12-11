@@ -1,4 +1,6 @@
 import type {
+  AppCollectionName,
+  AppEntityRecord,
   AppUsageStats,
   AuthUser,
   BarcodeSyncResponse,
@@ -6,15 +8,12 @@ import type {
   CatalogSeedPayload,
   DatabaseStats,
   DatabaseSyncProgress,
-  LocalSignupRecord,
   LookupResponse,
   LookupSyncChange,
-  RememberedAuthSummary,
+  ScanHistoryEntry,
   ShopReportsResponse,
   SyncBatchResponse,
   SyncStatusResponse,
-  UserRole,
-  UserStatus,
 } from '../types/catalog.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
 
@@ -23,9 +22,6 @@ const DB_VERSION = 3;
 const STORE_ITEMS = 'items';
 const STORE_ALIASES = 'aliases';
 const STORE_META = 'meta';
-const STORE_AUTH_RECORDS = 'auth_records';
-const STORE_SIGNUP_HISTORY = 'signup_history';
-const DEVICE_ID_STORAGE_KEY = 'demaadi_device_id_v1';
 
 const META_SEED_VERSION = 'seedVersion';
 const META_LAST_SYNC_DATE = 'lastDailySyncDate';
@@ -35,67 +31,12 @@ const META_SYNC_TARGET_DATE = 'syncTargetDate';
 const META_SYNC_CURSOR = 'syncCursor';
 const META_SYNC_UPDATED_COUNT = 'syncUpdatedCount';
 const META_SYNC_ADDED_COUNT = 'syncAddedCount';
-const META_ACTIVE_AUTH_USER = 'activeRememberedUsername';
 const META_LOCAL_APP_USES = 'localAppUses';
 const META_PENDING_USAGE_USES = 'pendingUsageUses';
 const META_PENDING_USAGE_LOOKUPS = 'pendingUsageLookups';
 const META_SERVER_TOTAL_USES = 'serverTotalUses';
 const META_SERVER_TOTAL_LOOKUPS = 'serverTotalLookups';
 const META_SERVER_TOTAL_SIGNINS = 'serverTotalSignIns';
-const META_ADMIN_USERS_CACHE = 'adminUsersCache';
-const META_ADMIN_PENDING_OPS = 'adminPendingOps';
-
-export interface AdminUsersCachePayload {
-  users: AuthUser[];
-  branches: string[];
-  appUsage: AppUsageStats | null;
-  isEphemeralServerless: boolean;
-  cachedAt: string;
-}
-
-export type AdminPendingOp =
-  | {
-      id: string;
-      type: 'create';
-      tempId: string;
-      payload: {
-        fullName: string;
-        storeBranch: string;
-        username: string;
-        email: string;
-        password: string;
-        role: UserRole;
-        status: UserStatus;
-      };
-      createdAt: string;
-    }
-  | {
-      id: string;
-      type: 'update';
-      userId: string;
-      payload: {
-        fullName?: string;
-        username?: string;
-        email?: string;
-        storeBranch?: string;
-        role?: UserRole;
-        status?: UserStatus;
-      };
-      createdAt: string;
-    }
-  | {
-      id: string;
-      type: 'reset_password';
-      userId: string;
-      payload: {newPassword: string};
-      createdAt: string;
-    }
-  | {
-      id: string;
-      type: 'delete';
-      userId: string;
-      createdAt: string;
-    };
 
 const SYNC_BATCH_SIZE = 100;
 
@@ -118,20 +59,6 @@ interface MetaRecord {
   value: unknown;
 }
 
-interface StoredRememberedAuthRecord {
-  username: string;
-  email: string;
-  user: AuthUser;
-  hasSignedInBefore: boolean;
-  activeSession: boolean;
-  signedOutExplicitly: boolean;
-  offlineSalt?: string;
-  offlineVerifier?: string;
-  verifierAlgo?: 'pbkdf2-sha256' | 'fnv1a-salted';
-  lastSignedInAt: string;
-  lastVerifiedOnlineAt: string;
-}
-
 let dbPromise: Promise<IDBDatabase> | null = null;
 let seedPromise: Promise<void> | null = null;
 let dailySyncPromise: Promise<DatabaseStats> | null = null;
@@ -143,32 +70,11 @@ export function getOrCreateClientDeviceId(): string {
   if (inMemoryDeviceId) {
     return inMemoryDeviceId;
   }
-  if (typeof window !== 'undefined') {
-    try {
-      const existing = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY)?.trim();
-      if (existing && /^[a-zA-Z0-9._:-]{6,80}$/.test(existing)) {
-        inMemoryDeviceId = existing;
-        return existing;
-      }
-    } catch {
-      // Ignore storage read errors
-    }
-  }
-
-  let generated = '';
-  if (typeof window !== 'undefined' && window.crypto?.randomUUID) {
-    generated = `dev_${window.crypto.randomUUID()}`;
-  } else {
-    generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
-  }
+  const generated =
+    typeof window !== 'undefined' && window.crypto?.randomUUID
+      ? `dev_${window.crypto.randomUUID()}`
+      : `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
   inMemoryDeviceId = generated;
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, generated);
-    } catch {
-      // Ignore storage write errors
-    }
-  }
   return generated;
 }
 
@@ -193,25 +99,26 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
   }
   headers.set('X-Device-Id', getOrCreateClientDeviceId());
 
-  const response = await fetch(apiUrl(input), {...fetchInit, headers});
+  const response = await fetch(apiUrl(input), {
+    credentials: 'include',
+    ...fetchInit,
+    headers,
+  });
 
   if (
     !skipUnauthorizedRedirect &&
     (response.status === 401 || response.status === 403) &&
     unauthorizedHandler
   ) {
-    // Never kick user out if a newer token has already been set in memory
     if (authTokenGetter() !== tokenUsed) {
       return response;
     }
-    // Check if the cookie session can silently confirm or recover before invalidating the user
     if (response.status === 401) {
       try {
         const sessionRes = await fetch(apiUrl('/api/auth/session'), {
-          method: 'POST',
+          method: 'GET',
           credentials: 'include',
           headers: {
-            'X-Requested-With': 'XMLHttpRequest',
             'X-Device-Id': getOrCreateClientDeviceId(),
           },
         });
@@ -221,20 +128,20 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
             const retryHeaders = new Headers(fetchInit.headers);
             retryHeaders.set('Authorization', `Bearer ${sessionBody.token}`);
             retryHeaders.set('X-Device-Id', getOrCreateClientDeviceId());
-            return fetch(apiUrl(input), {...fetchInit, headers: retryHeaders});
+            return fetch(apiUrl(input), {
+              credentials: 'include',
+              ...fetchInit,
+              headers: retryHeaders,
+            });
           }
         }
-        // Only bounce to Sign In if account is actually suspended/pending/revoked
-        if (sessionRes.status === 403) {
-          unauthorizedHandler();
-        }
+        unauthorizedHandler();
       } catch {
-        // Network error during verification: do not falsely log the user out
+        // Network error during verification
       }
       return response;
     }
 
-    // For 403 on an endpoint, only sign out if the user's account access was revoked/suspended
     try {
       const cloned = response.clone();
       const errBody = (await cloned.json().catch(() => ({}))) as {status?: string};
@@ -419,12 +326,6 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_META)) {
         db.createObjectStore(STORE_META, {keyPath: 'key'});
-      }
-      if (!db.objectStoreNames.contains(STORE_AUTH_RECORDS)) {
-        db.createObjectStore(STORE_AUTH_RECORDS, {keyPath: 'username'});
-      }
-      if (!db.objectStoreNames.contains(STORE_SIGNUP_HISTORY)) {
-        db.createObjectStore(STORE_SIGNUP_HISTORY, {keyPath: 'username'});
       }
 
       // Migrate any previously recorded non-itemCode aliases into items.barcode / items.barcodes
@@ -1350,73 +1251,24 @@ export async function getScopedShopReportsData(
   isOnline: boolean,
   requestedBranch?: string,
 ): Promise<ShopReportsResponse | null> {
-  if (isOnline && authTokenGetter()) {
-    try {
-      const query =
-        user.role === 'admin' && requestedBranch
-          ? `?branch=${encodeURIComponent(requestedBranch)}`
-          : '';
-      const res = await authedFetch(`/api/catalog/shop-report${query}`, {
-        skipUnauthorizedRedirect: true,
-      });
-      if (res.ok) {
-        return (await res.json()) as ShopReportsResponse;
-      }
-    } catch {
-      // Fall back to offline cached report below
-    }
-  }
-
-  try {
-    const snapshot = await getCachedAdminUsersSnapshot(user);
-    const userBranch = (user.storeBranch || 'Head Office / Unassigned').trim();
-    const isAdmin = user.role === 'admin';
-    const ownUsers = snapshot.users.filter((u) => {
-      const b = (u.storeBranch || '').trim().toLowerCase();
-      return isAdmin ? true : b === userBranch.toLowerCase();
-    });
-    const branches = isAdmin
-      ? Array.from(new Set([...snapshot.branches, userBranch].filter(Boolean)))
-      : [userBranch];
-
-    const shops = branches.map((branch) => {
-      const members = ownUsers.filter(
-        (u) => (u.storeBranch || '').trim().toLowerCase() === branch.toLowerCase(),
-      );
-      return {
-        storeBranch: branch,
-        userCount: members.length,
-        approvedUserCount: members.filter((m) => m.status === 'approved').length,
-        pendingUserCount: members.filter((m) => m.status === 'pending').length,
-        totalSignIns: members.reduce((acc, m) => acc + (m.signInCount ?? 0), 0),
-        totalUses: members.reduce((acc, m) => acc + (m.useCount ?? m.signInCount ?? 0), 0),
-        totalLookups: 0,
-        totalBarcodesLinked: 0,
-        lastActivityAt: '',
-        recentLookups: [],
-      };
-    });
-
-    const stats = snapshot.appUsage ?? {
-      totalUses: user.useCount ?? 0,
-      totalLookups: 0,
-      totalSignIns: user.signInCount ?? 0,
-      updatedAt: new Date().toISOString(),
-    };
-
-    return {
-      scope: isAdmin ? 'all' : 'shop',
-      userBranch,
-      companyUsage: stats,
-      companyTotalBranchesActive: Math.max(1, shops.filter((s) => s.approvedUserCount > 0).length),
-      companyTotalLookups: stats.totalLookups,
-      companyTotalBarcodesLinked: 0,
-      shops,
-      generatedAt: new Date().toISOString(),
-    };
-  } catch {
+  if (!isOnline) {
     return null;
   }
+  try {
+    const query =
+      user.role === 'admin' && requestedBranch
+        ? `?branch=${encodeURIComponent(requestedBranch)}`
+        : '';
+    const res = await authedFetch(`/api/catalog/shop-report${query}`, {
+      skipUnauthorizedRedirect: true,
+    });
+    if (res.ok) {
+      return (await res.json()) as ShopReportsResponse;
+    }
+  } catch {
+    // Return null if server is unreachable
+  }
+  return null;
 }
 
 export async function getDatabaseStats(): Promise<DatabaseStats> {
@@ -1660,1030 +1512,145 @@ export async function runDailyDatabaseSync(
   }
 }
 
-// --- Offline & Online Remembered Credentials + Signup History ---
+// --- Upstash Redis App Data & Scan History API Clients ---
 
-function randomSaltHex(): string {
-  const bytes = new Uint8Array(16);
-  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
-    window.crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
+export async function fetchScanHistoryFromRedis(): Promise<ScanHistoryEntry[]> {
+  try {
+    const res = await authedFetch('/api/catalog/history', {
+      skipUnauthorizedRedirect: true,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {entries?: ScanHistoryEntry[]};
+    return Array.isArray(data.entries) ? data.entries : [];
+  } catch {
+    return [];
   }
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function legacySaltedDigest(password: string, salt: string): string {
-  // Pure JS fallback only used on legacy non-HTTPS WebViews without crypto.subtle
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  const input = `${salt}:${password}:${salt}`;
-  for (let round = 0; round < 64; round += 1) {
-    for (let i = 0; i < input.length; i += 1) {
-      const ch = input.charCodeAt(i);
-      h1 = Math.imul(h1 ^ (ch + round), 0x01000193) >>> 0;
-      h2 = Math.imul(h2 ^ (ch + i + round), 0x85ebca6b) >>> 0;
-    }
+export async function saveScanHistoryToRedis(
+  entry: ScanHistoryEntry,
+): Promise<ScanHistoryEntry[] | null> {
+  try {
+    const res = await authedFetch('/api/catalog/history', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(entry),
+      skipUnauthorizedRedirect: true,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {entries?: ScanHistoryEntry[]};
+    return Array.isArray(data.entries) ? data.entries : null;
+  } catch {
+    return null;
   }
-  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
-async function computeOfflineVerifier(
-  password: string,
-  saltHex: string,
-  preferredAlgo?: 'pbkdf2-sha256' | 'fnv1a-salted',
-): Promise<{verifier: string; algo: 'pbkdf2-sha256' | 'fnv1a-salted'}> {
-  if (
-    preferredAlgo !== 'fnv1a-salted' &&
-    typeof window !== 'undefined' &&
-    window.crypto?.subtle &&
-    typeof TextEncoder !== 'undefined'
-  ) {
-    try {
-      const encoder = new TextEncoder();
-      const keyMaterial = await window.crypto.subtle.importKey(
-        'raw',
-        encoder.encode(password),
-        'PBKDF2',
-        false,
-        ['deriveBits'],
-      );
-      const saltBytes = encoder.encode(saltHex);
-      const derived = await window.crypto.subtle.deriveBits(
-        {
-          name: 'PBKDF2',
-          salt: saltBytes,
-          iterations: 100000,
-          hash: 'SHA-256',
-        },
-        keyMaterial,
-        256,
-      );
-      const hex = Array.from(new Uint8Array(derived), (b) => b.toString(16).padStart(2, '0')).join('');
-      return {verifier: hex, algo: 'pbkdf2-sha256'};
-    } catch {
-      // Fallback for restricted WebViews
-    }
-  }
-  return {verifier: legacySaltedDigest(password, saltHex), algo: 'fnv1a-salted'};
-}
-
-function constantTimeHexMatch(a: string, b: string): boolean {
-  if (a.length !== b.length || a.length === 0) {
+export async function clearScanHistoryInRedis(): Promise<boolean> {
+  try {
+    const res = await authedFetch('/api/catalog/history', {
+      method: 'DELETE',
+      skipUnauthorizedRedirect: true,
+    });
+    return res.ok;
+  } catch {
     return false;
   }
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
 }
 
-export async function saveRememberedLogin(
-  user: AuthUser,
-  passwordPlaintext?: string,
-): Promise<void> {
-  try {
-    const db = await openDatabase();
-    const normUsername = user.username.trim().toLowerCase();
-    const existingTx = db.transaction(STORE_AUTH_RECORDS, 'readonly');
-    const existing = (await idbRequest(
-      existingTx.objectStore(STORE_AUTH_RECORDS).get(normUsername),
-    )) as StoredRememberedAuthRecord | undefined;
-
-    let offlineSalt = existing?.offlineSalt;
-    let offlineVerifier = existing?.offlineVerifier;
-    let verifierAlgo = existing?.verifierAlgo;
-
-    if (passwordPlaintext) {
-      offlineSalt = randomSaltHex();
-      const derived = await computeOfflineVerifier(passwordPlaintext, offlineSalt);
-      offlineVerifier = derived.verifier;
-      verifierAlgo = derived.algo;
-    }
-
-    const now = new Date().toISOString();
-    const record: StoredRememberedAuthRecord = {
-      username: normUsername,
-      email: (user.email || '').trim().toLowerCase(),
-      user: {
-        ...user,
-        username: normUsername,
-        hasSignedInBefore: true,
-      },
-      hasSignedInBefore: true,
-      activeSession: user.status === 'approved',
-      signedOutExplicitly: false,
-      offlineSalt,
-      offlineVerifier,
-      verifierAlgo,
-      lastSignedInAt: now,
-      lastVerifiedOnlineAt: now,
-    };
-
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_META, STORE_SIGNUP_HISTORY], 'readwrite');
-      tx.objectStore(STORE_AUTH_RECORDS).put(record);
-      if (user.status === 'approved') {
-        tx.objectStore(STORE_META).put({
-          key: META_ACTIVE_AUTH_USER,
-          value: normUsername,
-        } satisfies MetaRecord);
-      }
-      if (user.role === 'user') {
-        tx.objectStore(STORE_SIGNUP_HISTORY).put({
-          username: normUsername,
-          email: (user.email || '').trim().toLowerCase(),
-          fullName: user.fullName,
-          storeBranch: user.storeBranch || '',
-          status: user.status,
-          submittedAt: user.createdAt || now,
-          updatedAt: now,
-        } satisfies LocalSignupRecord);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage errors in restricted browsing contexts
-  }
-}
-
-export async function saveSignedUpUserCredentials(
-  user: {
-    id?: string;
-    username: string;
-    email?: string;
-    fullName: string;
-    storeBranch?: string;
-    role?: UserRole;
-    status: UserStatus;
-    createdAt?: string;
-  },
-  passwordPlaintext?: string,
-): Promise<void> {
-  try {
-    const normUsername = user.username.trim().toLowerCase();
-    if (!normUsername) return;
-    const db = await openDatabase();
-    const existingTx = db.transaction(STORE_AUTH_RECORDS, 'readonly');
-    const existing = (await idbRequest(
-      existingTx.objectStore(STORE_AUTH_RECORDS).get(normUsername),
-    )) as StoredRememberedAuthRecord | undefined;
-
-    let offlineSalt = existing?.offlineSalt;
-    let offlineVerifier = existing?.offlineVerifier;
-    let verifierAlgo = existing?.verifierAlgo;
-
-    if (passwordPlaintext) {
-      offlineSalt = randomSaltHex();
-      const derived = await computeOfflineVerifier(passwordPlaintext, offlineSalt);
-      offlineVerifier = derived.verifier;
-      verifierAlgo = derived.algo;
-    }
-
-    const now = new Date().toISOString();
-    const cleanEmail = (user.email ?? existing?.email ?? '').trim().toLowerCase();
-    const cleanBranch = (user.storeBranch ?? existing?.user.storeBranch ?? '').trim();
-    const role: UserRole = user.role ?? existing?.user.role ?? 'user';
-
-    const record: StoredRememberedAuthRecord = {
-      username: normUsername,
-      email: cleanEmail,
-      user: {
-        id: user.id || existing?.user.id || `local-${normUsername}`,
-        username: normUsername,
-        email: cleanEmail,
-        fullName: user.fullName.trim() || existing?.user.fullName || normUsername,
-        storeBranch: cleanBranch || undefined,
-        role,
-        status: user.status,
-        createdAt: user.createdAt || existing?.user.createdAt || now,
-        updatedAt: now,
-        hasSignedInBefore: existing?.hasSignedInBefore ?? false,
-      },
-      hasSignedInBefore: existing?.hasSignedInBefore ?? false,
-      activeSession: user.status === 'approved' ? (existing?.activeSession ?? false) : false,
-      signedOutExplicitly: existing?.signedOutExplicitly ?? false,
-      offlineSalt,
-      offlineVerifier,
-      verifierAlgo,
-      lastSignedInAt: existing?.lastSignedInAt || now,
-      lastVerifiedOnlineAt: now,
-    };
-
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY], 'readwrite');
-      tx.objectStore(STORE_AUTH_RECORDS).put(record);
-      if (role === 'user') {
-        tx.objectStore(STORE_SIGNUP_HISTORY).put({
-          username: normUsername,
-          email: cleanEmail,
-          fullName: record.user.fullName,
-          storeBranch: cleanBranch,
-          status: user.status,
-          submittedAt: record.user.createdAt || now,
-          updatedAt: now,
-        } satisfies LocalSignupRecord);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage errors in restricted browsing contexts
-  }
-}
-
-export async function syncUsersStatusesToLocalAuthStore(serverUsers: AuthUser[]): Promise<void> {
-  if (!Array.isArray(serverUsers) || serverUsers.length === 0) return;
-  try {
-    const db = await openDatabase();
-    const byUsername = new Map<string, AuthUser>();
-    for (const u of serverUsers) {
-      if (u?.username) {
-        byUsername.set(u.username.trim().toLowerCase(), u);
-      }
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY, STORE_META], 'readwrite');
-      const authStore = tx.objectStore(STORE_AUTH_RECORDS);
-      const signupStore = tx.objectStore(STORE_SIGNUP_HISTORY);
-      const now = new Date().toISOString();
-
-      const authReq = authStore.getAll();
-      authReq.onsuccess = () => {
-        const records = (authReq.result as StoredRememberedAuthRecord[]) || [];
-        for (const rec of records) {
-          const match = byUsername.get(rec.username.toLowerCase());
-          if (match) {
-            const isRejected = match.status === 'rejected';
-            authStore.put({
-              ...rec,
-              email: (match.email || rec.email).trim().toLowerCase(),
-              activeSession: match.status === 'approved' ? rec.activeSession : false,
-              hasSignedInBefore: isRejected ? false : rec.hasSignedInBefore,
-              offlineSalt: isRejected ? undefined : rec.offlineSalt,
-              offlineVerifier: isRejected ? undefined : rec.offlineVerifier,
-              verifierAlgo: isRejected ? undefined : rec.verifierAlgo,
-              user: {
-                ...rec.user,
-                ...match,
-                username: match.username.toLowerCase(),
-                hasSignedInBefore: isRejected ? false : rec.hasSignedInBefore,
-              },
-              lastVerifiedOnlineAt: now,
-            } satisfies StoredRememberedAuthRecord);
-            if (match.status !== 'approved' && rec.activeSession) {
-              tx.objectStore(STORE_META).delete(META_ACTIVE_AUTH_USER);
-            }
-          }
-        }
-      };
-
-      const signupReq = signupStore.getAll();
-      signupReq.onsuccess = () => {
-        const signups = (signupReq.result as LocalSignupRecord[]) || [];
-        for (const s of signups) {
-          const match = byUsername.get(s.username.toLowerCase());
-          if (match && s.status !== match.status) {
-            signupStore.put({
-              ...s,
-              email: (match.email || s.email).trim().toLowerCase(),
-              fullName: match.fullName || s.fullName,
-              storeBranch: match.storeBranch || s.storeBranch,
-              status: match.status,
-              updatedAt: now,
-            } satisfies LocalSignupRecord);
-          }
-        }
-      };
-
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export async function getRememberedActiveSession(): Promise<AuthUser | null> {
-  try {
-    const db = await openDatabase();
-    const activeUsername = await getMeta<string>(db, META_ACTIVE_AUTH_USER);
-    if (activeUsername) {
-      const tx = db.transaction(STORE_AUTH_RECORDS, 'readonly');
-      const rec = (await idbRequest(
-        tx.objectStore(STORE_AUTH_RECORDS).get(activeUsername.toLowerCase()),
-      )) as StoredRememberedAuthRecord | undefined;
-      if (
-        rec &&
-        rec.activeSession &&
-        !rec.signedOutExplicitly &&
-        rec.hasSignedInBefore &&
-        rec.user.status === 'approved'
-      ) {
-        return rec.user;
-      }
-    }
-
-    const txAll = db.transaction(STORE_AUTH_RECORDS, 'readonly');
-    const all = (await idbRequest(
-      txAll.objectStore(STORE_AUTH_RECORDS).getAll(),
-    )) as StoredRememberedAuthRecord[];
-    const activeMatches = all
-      .filter(
-        (r) =>
-          r.activeSession &&
-          !r.signedOutExplicitly &&
-          r.hasSignedInBefore &&
-          r.user.status === 'approved',
-      )
-      .sort((a, b) => b.lastSignedInAt.localeCompare(a.lastSignedInAt));
-    return activeMatches[0]?.user ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export async function getRememberedAuthSummary(
-  identifier?: string,
-): Promise<RememberedAuthSummary | null> {
-  try {
-    const db = await openDatabase();
-    const tx = db.transaction(STORE_AUTH_RECORDS, 'readonly');
-    const all = (await idbRequest(
-      tx.objectStore(STORE_AUTH_RECORDS).getAll(),
-    )) as StoredRememberedAuthRecord[];
-    const approved = all
-      .filter(
-        (r) =>
-          r.user.status === 'approved' &&
-          (r.hasSignedInBefore || Boolean(r.offlineSalt && r.offlineVerifier)),
-      )
-      .sort((a, b) => b.lastSignedInAt.localeCompare(a.lastSignedInAt));
-
-    const norm = (identifier || '').trim().toLowerCase();
-    const match = norm
-      ? approved.find((r) => r.username === norm || (r.email && r.email === norm))
-      : approved[0];
-    if (!match) return null;
-
-    return {
-      username: match.user.username,
-      email: match.user.email,
-      fullName: match.user.fullName,
-      storeBranch: match.user.storeBranch,
-      role: match.user.role,
-      status: match.user.status,
-      hasSignedInBefore: match.hasSignedInBefore,
-      hasOfflineVerifier: Boolean(match.offlineSalt && match.offlineVerifier),
-      lastSignedInAt: match.lastSignedInAt,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export async function verifyRememberedOfflineLogin(
-  identifier: string,
-  password: string,
-): Promise<{ok: true; user: AuthUser} | {ok: false; reason: string}> {
-  const norm = identifier.trim().toLowerCase();
-  if (!norm || !password) {
-    return {ok: false, reason: 'Enter your username/email and password.'};
-  }
-
-  try {
-    const db = await openDatabase();
-    const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY], 'readonly');
-    const all = (await idbRequest(
-      tx.objectStore(STORE_AUTH_RECORDS).getAll(),
-    )) as StoredRememberedAuthRecord[];
-    const match = all.find((r) => r.username === norm || (r.email && r.email === norm));
-
-    if (!match) {
-      const signups = (await idbRequest(
-        tx.objectStore(STORE_SIGNUP_HISTORY).getAll(),
-      )) as LocalSignupRecord[];
-      const localSignup = signups.find((r) => r.username === norm || (r.email && r.email === norm));
-      if (localSignup?.status === 'pending') {
-        return {
-          ok: false,
-          reason: 'Your signup is still awaiting administrator approval.',
-        };
-      }
-      if (localSignup?.status === 'suspended') {
-        return {
-          ok: false,
-          reason: 'Your account is marked as suspended. Contact your administrator.',
-        };
-      }
-      if (localSignup?.status === 'rejected') {
-        return {
-          ok: false,
-          reason: 'Your signup request was cancelled by the administrator.',
-        };
-      }
-      return {
-        ok: false,
-        reason:
-          'You are offline and this account has not been synced on this device yet. Connect to the internet once after approval to sync credentials.',
-      };
-    }
-
-    if (match.user.status !== 'approved') {
-      return {
-        ok: false,
-        reason:
-          match.user.status === 'suspended'
-            ? 'Your account is marked as suspended. Contact your administrator.'
-            : match.user.status === 'rejected'
-              ? 'Your signup request was cancelled by the administrator.'
-              : 'Your signup is still awaiting administrator approval.',
-      };
-    }
-
-    if (!match.offlineSalt || !match.offlineVerifier) {
-      return {
-        ok: false,
-        reason: 'Offline credential verifier unavailable. Connect once to refresh login.',
-      };
-    }
-
-    const derived = await computeOfflineVerifier(
-      password,
-      match.offlineSalt,
-      match.verifierAlgo,
-    );
-    if (!constantTimeHexMatch(derived.verifier, match.offlineVerifier)) {
-      return {ok: false, reason: 'Incorrect offline password for remembered account.'};
-    }
-
-    const now = new Date().toISOString();
-    const updatedUser: AuthUser = {
-      ...match.user,
-      hasSignedInBefore: true,
-    };
-    const updated: StoredRememberedAuthRecord = {
-      ...match,
-      hasSignedInBefore: true,
-      activeSession: true,
-      signedOutExplicitly: false,
-      lastSignedInAt: now,
-      user: updatedUser,
-    };
-
-    await new Promise<void>((resolve, reject) => {
-      const writeTx = db.transaction(
-        [STORE_AUTH_RECORDS, STORE_META, STORE_SIGNUP_HISTORY],
-        'readwrite',
-      );
-      writeTx.objectStore(STORE_AUTH_RECORDS).put(updated);
-      writeTx.objectStore(STORE_META).put({
-        key: META_ACTIVE_AUTH_USER,
-        value: updated.username,
-      } satisfies MetaRecord);
-      if (updatedUser.role === 'user') {
-        writeTx.objectStore(STORE_SIGNUP_HISTORY).put({
-          username: updated.username,
-          email: updated.email,
-          fullName: updatedUser.fullName,
-          storeBranch: updatedUser.storeBranch || '',
-          status: updatedUser.status,
-          submittedAt: updatedUser.createdAt || now,
-          updatedAt: now,
-        } satisfies LocalSignupRecord);
-      }
-      writeTx.oncomplete = () => resolve();
-      writeTx.onerror = () => reject(writeTx.error);
-    });
-
-    return {ok: true, user: updatedUser};
-  } catch {
-    return {ok: false, reason: 'Unable to check offline login store on this device.'};
-  }
-}
-
-export async function markRememberedSignedOut(username?: string): Promise<void> {
-  try {
-    const db = await openDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_META], 'readwrite');
-      const authStore = tx.objectStore(STORE_AUTH_RECORDS);
-      const metaStore = tx.objectStore(STORE_META);
-      metaStore.delete(META_ACTIVE_AUTH_USER);
-
-      const norm = (username || '').trim().toLowerCase();
-      if (norm) {
-        const req = authStore.get(norm);
-        req.onsuccess = () => {
-          const existing = req.result as StoredRememberedAuthRecord | undefined;
-          if (existing) {
-            authStore.put({
-              ...existing,
-              activeSession: false,
-              signedOutExplicitly: true,
-            } satisfies StoredRememberedAuthRecord);
-          }
-        };
-      } else {
-        const req = authStore.getAll();
-        req.onsuccess = () => {
-          const all = (req.result as StoredRememberedAuthRecord[]) || [];
-          for (const rec of all) {
-            if (rec.activeSession) {
-              authStore.put({
-                ...rec,
-                activeSession: false,
-                signedOutExplicitly: true,
-              } satisfies StoredRememberedAuthRecord);
-            }
-          }
-        };
-      }
-
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export async function updateRememberedUserStatus(
-  identifier: string,
-  status: UserStatus,
-): Promise<void> {
-  try {
-    const norm = identifier.trim().toLowerCase();
-    if (!norm) return;
-    const db = await openDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_META], 'readwrite');
-      const authStore = tx.objectStore(STORE_AUTH_RECORDS);
-      const req = authStore.getAll();
-      req.onsuccess = () => {
-        const all = (req.result as StoredRememberedAuthRecord[]) || [];
-        const isRejected = status === 'rejected';
-        for (const rec of all) {
-          if (rec.username === norm || (rec.email && rec.email === norm)) {
-            authStore.put({
-              ...rec,
-              activeSession: status === 'approved' ? rec.activeSession : false,
-              hasSignedInBefore: isRejected ? false : rec.hasSignedInBefore,
-              offlineSalt: isRejected ? undefined : rec.offlineSalt,
-              offlineVerifier: isRejected ? undefined : rec.offlineVerifier,
-              verifierAlgo: isRejected ? undefined : rec.verifierAlgo,
-              user: {
-                ...rec.user,
-                status,
-                hasSignedInBefore: isRejected ? false : rec.user.hasSignedInBefore,
-                updatedAt: new Date().toISOString(),
-              },
-            } satisfies StoredRememberedAuthRecord);
-            if (status !== 'approved') {
-              tx.objectStore(STORE_META).delete(META_ACTIVE_AUTH_USER);
-            }
-          }
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export async function removeUserFromLocalAuthStore(identifier: string): Promise<void> {
-  const norm = identifier.trim().toLowerCase();
-  if (!norm) return;
-  try {
-    const db = await openDatabase();
-    const activeUsername = await getMeta<string>(db, META_ACTIVE_AUTH_USER);
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY, STORE_META], 'readwrite');
-      const authStore = tx.objectStore(STORE_AUTH_RECORDS);
-      const signupStore = tx.objectStore(STORE_SIGNUP_HISTORY);
-
-      const authReq = authStore.getAll();
-      authReq.onsuccess = () => {
-        const all = (authReq.result as StoredRememberedAuthRecord[]) || [];
-        for (const rec of all) {
-          if (rec.username === norm || (rec.email && rec.email === norm)) {
-            authStore.delete(rec.username);
-            if (activeUsername && activeUsername.toLowerCase() === rec.username.toLowerCase()) {
-              tx.objectStore(STORE_META).delete(META_ACTIVE_AUTH_USER);
-            }
-          }
-        }
-      };
-
-      const signupReq = signupStore.getAll();
-      signupReq.onsuccess = () => {
-        const signups = (signupReq.result as LocalSignupRecord[]) || [];
-        for (const s of signups) {
-          if (s.username === norm || (s.email && s.email === norm)) {
-            signupStore.delete(s.username);
-          }
-        }
-      };
-
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export async function saveLocalSignupRecord(
-  record: Omit<LocalSignupRecord, 'submittedAt' | 'updatedAt'> & {
-    submittedAt?: string;
-    updatedAt?: string;
-  },
-): Promise<void> {
-  try {
-    const db = await openDatabase();
-    const now = new Date().toISOString();
-    const normUsername = record.username.trim().toLowerCase();
-    if (!normUsername) return;
-    const clean: LocalSignupRecord = {
-      username: normUsername,
-      email: record.email.trim().toLowerCase(),
-      fullName: record.fullName.trim(),
-      storeBranch: record.storeBranch.trim(),
-      status: record.status,
-      submittedAt: record.submittedAt || now,
-      updatedAt: record.updatedAt || now,
-    };
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_SIGNUP_HISTORY, 'readwrite');
-      tx.objectStore(STORE_SIGNUP_HISTORY).put(clean);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export async function getLatestLocalSignupRecord(): Promise<LocalSignupRecord | null> {
-  try {
-    const db = await openDatabase();
-    const tx = db.transaction(STORE_SIGNUP_HISTORY, 'readonly');
-    const all = (await idbRequest(
-      tx.objectStore(STORE_SIGNUP_HISTORY).getAll(),
-    )) as LocalSignupRecord[];
-    if (all.length === 0) return null;
-    all.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return all[0];
-  } catch {
-    return null;
-  }
-}
-
-export async function findLocalSignupRecord(identifier: string): Promise<LocalSignupRecord | null> {
-  const norm = identifier.trim().toLowerCase();
-  if (!norm) return null;
-  try {
-    const db = await openDatabase();
-    const tx = db.transaction(STORE_SIGNUP_HISTORY, 'readonly');
-    const all = (await idbRequest(
-      tx.objectStore(STORE_SIGNUP_HISTORY).getAll(),
-    )) as LocalSignupRecord[];
-    return all.find((r) => r.username === norm || (r.email && r.email === norm)) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export async function updateLocalSignupStatus(
-  identifier: string,
-  status: UserStatus,
-): Promise<void> {
-  const norm = identifier.trim().toLowerCase();
-  if (!norm) return;
-  try {
-    const db = await openDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_SIGNUP_HISTORY, 'readwrite');
-      const store = tx.objectStore(STORE_SIGNUP_HISTORY);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const all = (req.result as LocalSignupRecord[]) || [];
-        for (const rec of all) {
-          if (rec.username === norm || (rec.email && rec.email === norm)) {
-            store.put({
-              ...rec,
-              status,
-              updatedAt: new Date().toISOString(),
-            } satisfies LocalSignupRecord);
-          }
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-// --- Offline Admin User Control Cache & Sync Queue ---
-
-export async function getCachedAdminUsersSnapshot(
-  currentAdminUser?: AuthUser | null,
-): Promise<AdminUsersCachePayload> {
-  try {
-    const db = await openDatabase();
-    const cached = await getMeta<AdminUsersCachePayload>(db, META_ADMIN_USERS_CACHE);
-
-    // Always merge remembered local accounts & local signup records so new local signups are visible offline
-    const tx = db.transaction([STORE_AUTH_RECORDS, STORE_SIGNUP_HISTORY, STORE_META], 'readonly');
-    const authRecords = (await idbRequest(
-      tx.objectStore(STORE_AUTH_RECORDS).getAll(),
-    )) as StoredRememberedAuthRecord[];
-    const signupRecords = (await idbRequest(
-      tx.objectStore(STORE_SIGNUP_HISTORY).getAll(),
-    )) as LocalSignupRecord[];
-    const metaList = (await idbRequest(tx.objectStore(STORE_META).getAll())) as MetaRecord[];
-    const metaMap = new Map(metaList.map((m) => [m.key, m.value]));
-
-    const userMap = new Map<string, AuthUser>();
-    if (cached && Array.isArray(cached.users)) {
-      for (const u of cached.users) {
-        if (u?.username) {
-          userMap.set(u.username.toLowerCase(), u);
-        }
-      }
-    }
-    if (currentAdminUser) {
-      userMap.set(currentAdminUser.username.toLowerCase(), currentAdminUser);
-    }
-    for (const rec of authRecords) {
-      const key = rec.user?.username?.toLowerCase();
-      if (!key) continue;
-      const existing = userMap.get(key);
-      if (!existing || (rec.user.updatedAt && (!existing.updatedAt || rec.user.updatedAt > existing.updatedAt))) {
-        userMap.set(key, existing ? {...existing, ...rec.user, id: existing.id || rec.user.id} : rec.user);
-      }
-    }
-    for (const s of signupRecords) {
-      const key = s.username.toLowerCase();
-      const existing = userMap.get(key);
-      if (!existing) {
-        userMap.set(key, {
-          id: `local-${key}`,
-          username: s.username,
-          email: s.email,
-          fullName: s.fullName,
-          storeBranch: s.storeBranch,
-          role: 'user',
-          status: s.status,
-          createdAt: s.submittedAt,
-          updatedAt: s.updatedAt,
-          signInCount: 0,
-        });
-      } else if (s.updatedAt && (!existing.updatedAt || s.updatedAt > existing.updatedAt)) {
-        userMap.set(key, {
-          ...existing,
-          status: s.status,
-          updatedAt: s.updatedAt,
-        });
-      }
-    }
-
-    const users = Array.from(userMap.values());
-    const branches = Array.from(
-      new Set([
-        ...(cached?.branches ?? []),
-        ...users.map((u) => (u.storeBranch || '').trim()).filter(Boolean),
-      ]),
-    ).sort((a, b) => a.localeCompare(b));
-
-    const serverUses = Number(metaMap.get(META_SERVER_TOTAL_USES) ?? 0);
-    const localUses = Number(metaMap.get(META_LOCAL_APP_USES) ?? 0);
-    const pendingUses = Number(metaMap.get(META_PENDING_USAGE_USES) ?? 0);
-    const totalUses = Math.max(localUses, serverUses + pendingUses);
-    const fallbackAppUsage: AppUsageStats | null =
-      totalUses > 0
-        ? {
-            totalUses,
-            totalLookups:
-              Number(metaMap.get(META_SERVER_TOTAL_LOOKUPS) ?? 0) +
-              Number(metaMap.get(META_PENDING_USAGE_LOOKUPS) ?? 0),
-            totalSignIns: Number(metaMap.get(META_SERVER_TOTAL_SIGNINS) ?? 0),
-            updatedAt: new Date().toISOString(),
-          }
-        : null;
-
-    return {
-      users,
-      branches,
-      appUsage: cached?.appUsage ?? fallbackAppUsage,
-      isEphemeralServerless: Boolean(cached?.isEphemeralServerless),
-      cachedAt: cached?.cachedAt || new Date().toISOString(),
-    };
-  } catch {
-    return {
-      users: currentAdminUser ? [currentAdminUser] : [],
-      branches: [],
-      appUsage: null,
-      isEphemeralServerless: false,
-      cachedAt: new Date().toISOString(),
-    };
-  }
-}
-
-export async function saveCachedAdminUsersSnapshot(
-  payload: AdminUsersCachePayload,
-): Promise<void> {
-  try {
-    const db = await openDatabase();
-    await setMetaEntries(db, [[META_ADMIN_USERS_CACHE, payload]]);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export async function getPendingAdminOps(): Promise<AdminPendingOp[]> {
-  try {
-    const db = await openDatabase();
-    const list = await getMeta<AdminPendingOp[]>(db, META_ADMIN_PENDING_OPS);
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
-  }
-}
-
-export async function enqueuePendingAdminOp(op: AdminPendingOp): Promise<AdminPendingOp[]> {
-  try {
-    const db = await openDatabase();
-    const existing = await getPendingAdminOps();
-    let next = [...existing];
-
-    if (op.type === 'update') {
-      const createIdx = next.findIndex((item) => item.type === 'create' && item.tempId === op.userId);
-      if (createIdx >= 0 && next[createIdx].type === 'create') {
-        next[createIdx] = {
-          ...next[createIdx],
-          payload: {
-            ...next[createIdx].payload,
-            ...op.payload,
-          },
-        };
-      } else {
-        next.push(op);
-      }
-    } else if (op.type === 'reset_password') {
-      const createIdx = next.findIndex((item) => item.type === 'create' && item.tempId === op.userId);
-      if (createIdx >= 0 && next[createIdx].type === 'create') {
-        next[createIdx] = {
-          ...next[createIdx],
-          payload: {
-            ...next[createIdx].payload,
-            password: op.payload.newPassword,
-          },
-        };
-      } else {
-        next.push(op);
-      }
-    } else if (op.type === 'delete') {
-      const hadUnsyncedCreate = next.some(
-        (item) => item.type === 'create' && item.tempId === op.userId,
-      );
-      if (hadUnsyncedCreate) {
-        next = next.filter(
-          (item) =>
-            !(
-              (item.type === 'create' && item.tempId === op.userId) ||
-              (item.type !== 'create' && item.userId === op.userId)
-            ),
-        );
-      } else {
-        next = next.filter((item) => !(item.type !== 'create' && item.userId === op.userId));
-        next.push(op);
-      }
-    } else {
-      next.push(op);
-    }
-
-    await setMetaEntries(db, [[META_ADMIN_PENDING_OPS, next]]);
-    return next;
-  } catch {
-    return [];
-  }
-}
-
-export async function syncPendingAdminOps(): Promise<{
-  syncedCount: number;
-  failedCount: number;
-  remainingCount: number;
-  lastError?: string;
-}> {
-  if ((typeof navigator !== 'undefined' && !navigator.onLine) || !authTokenGetter()) {
-    const current = await getPendingAdminOps();
-    return {syncedCount: 0, failedCount: 0, remainingCount: current.length};
-  }
-
-  const db = await openDatabase();
-  let queue = await getPendingAdminOps();
-  if (queue.length === 0) {
-    return {syncedCount: 0, failedCount: 0, remainingCount: 0};
-  }
-
-  let syncedCount = 0;
-  let failedCount = 0;
-  let lastError: string | undefined;
-  const remaining: AdminPendingOp[] = [];
-  const tempIdMap = new Map<string, string>();
-
-  for (let i = 0; i < queue.length; i += 1) {
-    const rawOp = queue[i];
-    const resolvedUserId =
-      rawOp.type !== 'create' ? (tempIdMap.get(rawOp.userId) ?? rawOp.userId) : undefined;
-
-    try {
-      let res: Response;
-      if (rawOp.type === 'create') {
-        res = await authedFetch('/api/admin/users', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(rawOp.payload),
-          skipUnauthorizedRedirect: true,
-        });
-        if (res.ok) {
-          const body = (await res.json().catch(() => ({}))) as {user?: AuthUser};
-          if (body.user?.id) {
-            tempIdMap.set(rawOp.tempId, body.user.id);
-          }
-          syncedCount += 1;
-          continue;
-        }
-      } else if (rawOp.type === 'update' && resolvedUserId) {
-        res = await authedFetch(`/api/admin/users/${encodeURIComponent(resolvedUserId)}`, {
-          method: 'PATCH',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(rawOp.payload),
-          skipUnauthorizedRedirect: true,
-        });
-        if (res.ok) {
-          syncedCount += 1;
-          continue;
-        }
-      } else if (rawOp.type === 'reset_password' && resolvedUserId) {
-        res = await authedFetch(
-          `/api/admin/users/${encodeURIComponent(resolvedUserId)}/reset-password`,
-          {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(rawOp.payload),
-            skipUnauthorizedRedirect: true,
-          },
-        );
-        if (res.ok) {
-          syncedCount += 1;
-          continue;
-        }
-      } else if (rawOp.type === 'delete' && resolvedUserId) {
-        res = await authedFetch(`/api/admin/users/${encodeURIComponent(resolvedUserId)}`, {
-          method: 'DELETE',
-          skipUnauthorizedRedirect: true,
-        });
-        if (res.ok || res.status === 404) {
-          syncedCount += 1;
-          continue;
-        }
-      } else {
-        continue;
-      }
-
-      // Drop unrecoverable 4xx client validation/conflict ops so they don't block the queue forever
-      const errBody = (await res.json().catch(() => ({}))) as {message?: string};
-      lastError = errBody.message || `HTTP ${res.status}`;
-      if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 429) {
-        failedCount += 1;
-        continue;
-      }
-
-      remaining.push(rawOp, ...queue.slice(i + 1));
-      break;
-    } catch {
-      remaining.push(rawOp, ...queue.slice(i + 1));
-      lastError = 'Network interrupted while syncing offline admin changes.';
-      break;
-    }
-  }
-
-  await setMetaEntries(db, [[META_ADMIN_PENDING_OPS, remaining]]);
-  return {
-    syncedCount,
-    failedCount,
-    remainingCount: remaining.length,
-    lastError,
+export async function fetchCollectionsSummaryFromRedis(): Promise<
+  Record<AppCollectionName, number>
+> {
+  const empty: Record<AppCollectionName, number> = {
+    products: 0,
+    sales: 0,
+    expenses: 0,
+    customers: 0,
+    staff: 0,
+    officers: 0,
   };
+  try {
+    const res = await authedFetch('/api/data/summary', {skipUnauthorizedRedirect: true});
+    if (!res.ok) return empty;
+    const data = (await res.json()) as {counts?: Record<AppCollectionName, number>};
+    return data.counts ?? empty;
+  } catch {
+    return empty;
+  }
 }
+
+export async function fetchCollectionItemsFromRedis(
+  collection: AppCollectionName,
+): Promise<AppEntityRecord[]> {
+  const res = await authedFetch(`/api/data/${encodeURIComponent(collection)}`, {
+    skipUnauthorizedRedirect: true,
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as {message?: string};
+    throw new Error(err.message || `Failed to load ${collection} from Redis.`);
+  }
+  const data = (await res.json()) as {items?: AppEntityRecord[]};
+  return Array.isArray(data.items) ? data.items : [];
+}
+
+export async function createCollectionItemInRedis(
+  collection: AppCollectionName,
+  payload: Partial<AppEntityRecord>,
+): Promise<AppEntityRecord> {
+  const res = await authedFetch(`/api/data/${encodeURIComponent(collection)}`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+    skipUnauthorizedRedirect: true,
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    item?: AppEntityRecord;
+    message?: string;
+  };
+  if (!res.ok || !data.item) {
+    throw new Error(data.message || `Failed to save ${collection} record.`);
+  }
+  return data.item;
+}
+
+export async function updateCollectionItemInRedis(
+  collection: AppCollectionName,
+  id: string,
+  payload: Partial<AppEntityRecord>,
+): Promise<AppEntityRecord> {
+  const res = await authedFetch(
+    `/api/data/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+      skipUnauthorizedRedirect: true,
+    },
+  );
+  const data = (await res.json().catch(() => ({}))) as {
+    item?: AppEntityRecord;
+    message?: string;
+  };
+  if (!res.ok || !data.item) {
+    throw new Error(data.message || `Failed to update ${collection} record.`);
+  }
+  return data.item;
+}
+
+export async function deleteCollectionItemInRedis(
+  collection: AppCollectionName,
+  id: string,
+): Promise<void> {
+  const res = await authedFetch(
+    `/api/data/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+      skipUnauthorizedRedirect: true,
+    },
+  );
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as {message?: string};
+    throw new Error(data.message || `Failed to delete ${collection} record.`);
+  }
+}
+
 

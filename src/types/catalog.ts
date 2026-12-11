@@ -200,6 +200,7 @@ export interface AuthSessionResponse {
 export interface AuthMessageResponse {
   ok: boolean;
   message: string;
+  bootstrapRequired?: boolean;
   status?: UserStatus;
   existingAccount?: boolean;
   emailSent?: boolean;
@@ -239,3 +240,35 @@ export interface RememberedAuthSummary {
   hasOfflineVerifier: boolean;
   lastSignedInAt: string;
 }
+
+export type AppCollectionName =
+  | 'products'
+  | 'sales'
+  | 'expenses'
+  | 'customers'
+  | 'staff'
+  | 'officers';
+
+export interface AppEntityRecord {
+  id: string;
+  title?: string;
+  name?: string;
+  code?: string;
+  barcode?: string;
+  category?: string;
+  amount?: number;
+  price?: number;
+  quantity?: number;
+  phone?: string;
+  email?: string;
+  role?: string;
+  department?: string;
+  storeBranch?: string;
+  status?: string;
+  notes?: string;
+  date?: string;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
