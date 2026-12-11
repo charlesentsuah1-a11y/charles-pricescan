@@ -512,6 +512,60 @@ export function createAuthRouter(): express.Router {
     }
   });
 
+  // Forgot password: record an admin password reset request in Redis without sending emails
+  router.post('/auth/forgot-password', async (req, res, next) => {
+    try {
+      if (!(await checkRateLimit(req, res, 'forgot_password', 20))) return;
+
+      const body = req.body as {
+        email?: unknown;
+        identifier?: unknown;
+        username?: unknown;
+        note?: unknown;
+      };
+      const rawIdentifier =
+        typeof body.email === 'string'
+          ? body.email
+          : typeof body.identifier === 'string'
+            ? body.identifier
+            : typeof body.username === 'string'
+              ? body.username
+              : '';
+      const identifier = normalizeEmail(rawIdentifier);
+      const note =
+        typeof body.note === 'string' ? body.note.replace(/\s+/g, ' ').trim().slice(0, 160) : '';
+
+      if (!identifier) {
+        res.status(400).json({
+          ok: false,
+          message: 'Please enter your email or username.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      const user = await getUserByIdentifier(identifier);
+      if (user && user.status !== 'rejected') {
+        const now = new Date().toISOString();
+        await updateExistingUser(user, {
+          ...user,
+          adminResetRequested: true,
+          adminResetRequestedAt: now,
+          resetRequestNote: note || user.resetRequestNote,
+          updatedAt: now,
+        });
+      }
+
+      res.json({
+        ok: true,
+        adminResetRequested: true,
+        message:
+          'If an account matches that email or username, a password reset request has been sent to your administrator.',
+      } satisfies AuthMessageResponse);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Check session token in cookie against Redis on page load. If found, keep user logged in.
   const handleCheckSession = async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -679,6 +733,9 @@ export function createAuthRouter(): express.Router {
         const updatedUser = await updateExistingUser(user, {
           ...user,
           passwordHash: hashPassword(newPassword),
+          adminResetRequested: false,
+          adminResetRequestedAt: undefined,
+          resetRequestNote: undefined,
           updatedAt: new Date().toISOString(),
         });
 
@@ -951,6 +1008,9 @@ export function createAuthRouter(): express.Router {
         const updated = await updateExistingUser(target, {
           ...target,
           passwordHash: hashPassword(newPassword),
+          adminResetRequested: false,
+          adminResetRequestedAt: undefined,
+          resetRequestNote: undefined,
           updatedAt: new Date().toISOString(),
         });
 

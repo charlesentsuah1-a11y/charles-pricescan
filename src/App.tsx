@@ -504,18 +504,30 @@ export default function App() {
         const data = (await res.json()) as {users?: AuthUser[]};
         if (active && Array.isArray(data.users)) {
           const pendingUsers = data.users.filter((u) => u.status === 'pending');
-          const nextPending = pendingUsers.length;
+          const resetUsers = data.users.filter(
+            (u) => u.adminResetRequested && u.status !== 'rejected',
+          );
+          const nextPending = pendingUsers.length + resetUsers.length;
           const prevPending = lastPendingCountRef.current;
           setPendingAdminCount(nextPending);
           lastPendingCountRef.current = nextPending;
 
           if (nextPending > 0 && (prevPending === null || nextPending > prevPending)) {
-            const latest = pendingUsers[0];
-            setAdminApprovalAlert(
-              nextPending === 1 && latest
-                ? `Account pending: ${latest.fullName || latest.username}`
-                : `${nextPending} accounts pending review.`,
-            );
+            if (resetUsers.length > 0 && pendingUsers.length === 0) {
+              const latestReset = resetUsers[0];
+              setAdminApprovalAlert(
+                resetUsers.length === 1 && latestReset
+                  ? `Password reset requested: ${latestReset.fullName || latestReset.username}`
+                  : `${resetUsers.length} password reset requests waiting.`,
+              );
+            } else {
+              const latest = pendingUsers[0];
+              setAdminApprovalAlert(
+                nextPending === 1 && latest
+                  ? `Account pending: ${latest.fullName || latest.username}`
+                  : `${nextPending} admin items need review.`,
+              );
+            }
           } else if (nextPending === 0) {
             setAdminApprovalAlert(null);
           }

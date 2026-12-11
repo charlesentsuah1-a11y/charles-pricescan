@@ -49,6 +49,9 @@ export interface RedisUserRecord {
   lastUsedAt?: string;
   signInCount?: number;
   useCount?: number;
+  adminResetRequested?: boolean;
+  adminResetRequestedAt?: string;
+  resetRequestNote?: string;
 }
 
 export interface ConnectedDeviceRecord {
@@ -132,6 +135,16 @@ function asNonNegativeInt(val: unknown, fallback = 0): number {
   return Math.floor(n);
 }
 
+function asBoolean(val: unknown): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const norm = val.trim().toLowerCase();
+    return norm === 'true' || norm === '1' || norm === 'yes';
+  }
+  return false;
+}
+
 function safeJsonParse<T>(raw: unknown): T | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'object') return raw as T;
@@ -169,6 +182,7 @@ function hydrateUserRecord(raw: Record<string, unknown> | null): RedisUserRecord
       : 'approved';
   const createdAt = asString(raw.createdAt, new Date().toISOString());
   const updatedAt = asString(raw.updatedAt, createdAt);
+  const adminResetRequested = asBoolean(raw.adminResetRequested);
 
   return {
     id,
@@ -186,6 +200,11 @@ function hydrateUserRecord(raw: Record<string, unknown> | null): RedisUserRecord
     lastUsedAt: asOptionalString(raw.lastUsedAt),
     signInCount: asNonNegativeInt(raw.signInCount, 0),
     useCount: asNonNegativeInt(raw.useCount, 0),
+    adminResetRequested,
+    adminResetRequestedAt: adminResetRequested
+      ? asOptionalString(raw.adminResetRequestedAt)
+      : undefined,
+    resetRequestNote: adminResetRequested ? asOptionalString(raw.resetRequestNote) : undefined,
   };
 }
 
@@ -206,6 +225,9 @@ function serializeUserHashFields(user: RedisUserRecord): Record<string, string |
     lastUsedAt: user.lastUsedAt ?? '',
     signInCount: user.signInCount ?? 0,
     useCount: user.useCount ?? 0,
+    adminResetRequested: user.adminResetRequested ? '1' : '',
+    adminResetRequestedAt: user.adminResetRequested ? (user.adminResetRequestedAt ?? '') : '',
+    resetRequestNote: user.adminResetRequested ? (user.resetRequestNote ?? '') : '',
   };
 }
 
@@ -228,6 +250,9 @@ export function toPublicUser(user: RedisUserRecord): AuthUser {
     signInCount,
     useCount,
     hasSignedInBefore: Boolean(user.lastLoginAt || signInCount > 0),
+    adminResetRequested: Boolean(user.adminResetRequested),
+    adminResetRequestedAt: user.adminResetRequested ? user.adminResetRequestedAt : undefined,
+    resetRequestNote: user.adminResetRequested ? user.resetRequestNote : undefined,
   };
 }
 

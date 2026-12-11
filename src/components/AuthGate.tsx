@@ -1,7 +1,9 @@
 import {type FormEvent, useEffect, useState} from 'react';
 import {
+  ArrowLeft,
   Eye,
   EyeOff,
+  KeyRound,
   Lock,
   Share2,
   UserCheck,
@@ -23,7 +25,7 @@ import type {
   AuthUser,
 } from '../types/catalog.ts';
 
-type AuthMode = 'login' | 'signup';
+type AuthMode = 'login' | 'signup' | 'forgot';
 
 interface AuthGateProps {
   authStatus: AuthStatusResponse | null;
@@ -97,11 +99,16 @@ export function AuthGate({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(externalNotice ?? null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [linkShareNotice, setLinkShareNotice] = useState<string | null>(null);
 
   // Login fields
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+
+  // Forgot password fields
+  const [forgotIdentifier, setForgotIdentifier] = useState('');
+  const [forgotNote, setForgotNote] = useState('');
 
   // Signup fields
   const [signupName, setSignupName] = useState('');
@@ -120,9 +127,13 @@ export function AuthGate({
   }, [externalNotice]);
 
   const switchMode = (nextMode: AuthMode) => {
+    if (nextMode === 'forgot' && !forgotIdentifier.trim() && loginEmail.trim()) {
+      setForgotIdentifier(loginEmail.trim());
+    }
     setMode(nextMode);
     setErrorMsg(null);
     setInfoMsg(null);
+    setSuccessMsg(null);
     setLinkShareNotice(null);
   };
 
@@ -255,7 +266,48 @@ export function AuthGate({
     }
   };
 
-  const isLoginMode = mode === 'login';
+  const handleForgotPasswordSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setSuccessMsg(null);
+
+    const identifier = forgotIdentifier.trim();
+    if (!identifier) {
+      setErrorMsg('Please enter your email or username.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await fetchAuthWithTimeout('/api/auth/forgot-password', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          email: identifier,
+          note: forgotNote.trim() || undefined,
+        }),
+      });
+      const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server reset endpoint returned HTTP ${res.status}.`);
+        return;
+      }
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.message || 'Could not submit password reset request.');
+        return;
+      }
+      setSuccessMsg(data.message);
+      setForgotNote('');
+    } catch {
+      setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const isLoginMode = mode === 'login' || mode === 'forgot';
 
   return (
     <div className="h-screen-safe flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220]">
@@ -390,6 +442,18 @@ export function AuthGate({
               </div>
             )}
 
+            {successMsg && (
+              <div
+                className={
+                  isLoginMode
+                    ? 'mb-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 sm:mb-3'
+                    : 'mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-800'
+                }
+              >
+                {successMsg}
+              </div>
+            )}
+
             {mode === 'login' && (
               <form onSubmit={handleLoginSubmit} className="space-y-2.5 sm:space-y-3">
                 <div>
@@ -454,13 +518,89 @@ export function AuthGate({
                   <span>{isSubmitting ? 'Signing In...' : 'Sign In'}</span>
                 </button>
 
-                <div className="flex items-center justify-end pt-0.5 text-xs">
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => switchMode('forgot')}
+                    className="font-semibold text-slate-600 hover:text-[#C8161D] hover:underline"
+                  >
+                    Forgot password?
+                  </button>
                   <button
                     type="button"
                     onClick={() => switchMode('signup')}
                     className="font-semibold text-[#C8161D] hover:underline"
                   >
                     Need an account? Sign up
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {mode === 'forgot' && (
+              <form onSubmit={handleForgotPasswordSubmit} className="space-y-2.5 sm:space-y-3">
+                <div>
+                  <h2 className="font-display text-base font-bold text-slate-900 sm:text-lg">
+                    Forgot Password
+                  </h2>
+                  <p className="mt-0.5 text-[11px] text-slate-500 sm:text-xs">
+                    Request a password reset from your Demaadi administrator.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Registered Email or Username
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoComplete="email"
+                    value={forgotIdentifier}
+                    onChange={(e) => setForgotIdentifier(e.target.value)}
+                    placeholder="name@company.com"
+                    className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:h-11"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Note for Admin (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={forgotNote}
+                    onChange={(e) => setForgotNote(e.target.value)}
+                    placeholder="Branch or contact number"
+                    maxLength={160}
+                    className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:h-11"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#040D1E] px-4 text-sm font-bold text-white transition-colors hover:bg-slate-800 disabled:opacity-60 sm:h-11"
+                >
+                  <KeyRound className="h-4 w-4" />
+                  <span>{isSubmitting ? 'Sending Request...' : 'Request Password Reset'}</span>
+                </button>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => switchMode('login')}
+                    className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-slate-900 hover:underline"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Back to Sign In</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchMode('signup')}
+                    className="font-semibold text-[#C8161D] hover:underline"
+                  >
+                    Create account
                   </button>
                 </div>
               </form>
