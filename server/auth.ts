@@ -23,6 +23,7 @@ import {
   normalizeUsername,
   recordAppUsageEvent,
   recordConnectedDeviceInRedis,
+  refreshSession,
   registerKnownBranch,
   saveNewUser,
   toPublicUser,
@@ -257,6 +258,110 @@ async function resolveUniqueUsername(email: string, requestedUsername?: string):
   return `u_${crypto.randomBytes(6).toString('hex')}`;
 }
 
+function getConfiguredAdminSpec(): {
+  username: string;
+  email: string;
+  displayName: string;
+  password: string;
+} | null {
+  const password = process.env.ADMIN_PASSWORD ?? '';
+  if (!password) {
+    return null;
+  }
+  const rawIdentifier = process.env.ADMIN_USERNAME?.trim() || 'Admin';
+  if (rawIdentifier.includes('@')) {
+    const email = normalizeEmail(rawIdentifier);
+    const localPart = email.split('@')[0] || 'admin';
+    const cleanUsername = localPart.replace(/[^a-z0-9._-]/g, '').slice(0, 32) || 'admin';
+    return {
+      username: normalizeUsername(cleanUsername),
+      email,
+      displayName: 'Administrator',
+      password,
+    };
+  }
+  const cleanUsername =
+    normalizeUsername(rawIdentifier).replace(/[^a-z0-9._-]/g, '').slice(0, 32) || 'admin';
+  return {
+    username: cleanUsername,
+    email: `${cleanUsername}@demaadi.local`,
+    displayName: rawIdentifier,
+    password,
+  };
+}
+
+async function ensureConfiguredAdminInRedis(): Promise<ReturnType<typeof getConfiguredAdminSpec>> {
+  const spec = getConfiguredAdminSpec();
+  if (!spec) {
+    return null;
+  }
+
+  const [existingByEmail, existingByUsername] = await Promise.all([
+    getUserByEmail(spec.email),
+    getUserByUsername(spec.username),
+  ]);
+  const existing = existingByEmail ?? existingByUsername;
+  const now = new Date().toISOString();
+
+  if (!existing) {
+    await saveNewUser({
+      id: crypto.randomUUID(),
+      name: spec.displayName,
+      fullName: spec.displayName,
+      email: spec.email,
+      username: spec.username,
+      passwordHash: hashPassword(spec.password),
+      role: 'admin',
+      status: 'approved',
+      createdAt: now,
+      updatedAt: now,
+      signInCount: 0,
+      useCount: 0,
+    });
+    return spec;
+  }
+
+  const canClaimUsername = !existingByUsername || existingByUsername.id === existing.id;
+  const nextUsername = canClaimUsername ? spec.username : existing.username;
+  const needsPasswordSync =
+    !existing.passwordHash || !verifyPassword(spec.password, existing.passwordHash);
+  const needsRoleOrStatusSync = existing.role !== 'admin' || existing.status !== 'approved';
+  const needsUsernameSync = existing.username !== nextUsername;
+
+  if (needsPasswordSync || needsRoleOrStatusSync || needsUsernameSync) {
+    await updateExistingUser(existing, {
+      ...existing,
+      username: nextUsername,
+      passwordHash: needsPasswordSync ? hashPassword(spec.password) : existing.passwordHash,
+      role: 'admin',
+      status: 'approved',
+      updatedAt: now,
+    });
+  }
+
+  return spec;
+}
+
+function isEnvManagedAdminRecord(user: RedisUserRecord): boolean {
+  const spec = getConfiguredAdminSpec();
+  if (!spec) return false;
+  return (
+    user.role === 'admin' &&
+    (user.email === spec.email || user.username === spec.username)
+  );
+}
+
+const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateOneTimeRecoveryCode(length = 8): string {
+  const bytes = crypto.randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += RECOVERY_CODE_ALPHABET[bytes[i]! % RECOVERY_CODE_ALPHABET.length];
+  }
+  return out;
+}
+
 export async function requireApprovedUser(
   req: AuthenticatedRequest,
   res: Response,
@@ -321,12 +426,15 @@ export function createAuthRouter(): express.Router {
   router.get('/auth/status', async (req, res, next) => {
     try {
       await recordConnectedDeviceInRedis(extractClientDeviceInfo(req));
-      const availableBranches = await listKnownBranches();
+      const [availableBranches, adminSpec] = await Promise.all([
+        listKnownBranches(),
+        ensureConfiguredAdminInRedis(),
+      ]);
       res.json({
         bootstrapRequired: false,
-        defaultAdminUsername: 'Admin',
+        defaultAdminUsername: adminSpec?.username || 'Admin',
         emailDeliveryConfigured: false,
-        envAdminOverride: false,
+        envAdminOverride: Boolean(adminSpec),
         availableBranches,
         defaultBranch: '',
       } satisfies AuthStatusResponse);
@@ -340,6 +448,7 @@ export function createAuthRouter(): express.Router {
   router.post('/auth/signup', async (req, res, next) => {
     try {
       if (!(await checkRateLimit(req, res, 'signup', 30))) return;
+      await ensureConfiguredAdminInRedis();
 
       const body = req.body as {
         name?: unknown;
@@ -442,6 +551,7 @@ export function createAuthRouter(): express.Router {
   router.post('/auth/login', async (req, res, next) => {
     try {
       if (!(await checkRateLimit(req, res, 'login', 35))) return;
+      await ensureConfiguredAdminInRedis();
 
       const body = req.body as {email?: unknown; identifier?: unknown; username?: unknown; password?: unknown};
       const rawIdentifier =
@@ -488,6 +598,11 @@ export function createAuthRouter(): express.Router {
       const updatedUser = await updateExistingUser(user, {
         ...user,
         status: 'approved',
+        adminResetRequested: false,
+        adminResetRequestedAt: undefined,
+        resetRequestNote: undefined,
+        recoveryCodeHash: undefined,
+        recoveryCodeExpiresAt: undefined,
         lastLoginAt: now,
         lastUsedAt: now,
         signInCount: (user.signInCount ?? 0) + 1,
@@ -512,45 +627,53 @@ export function createAuthRouter(): express.Router {
     }
   });
 
-  // Forgot password: record an admin password reset request in Redis without sending emails
-  router.post('/auth/forgot-password', async (req, res, next) => {
+  // Account recovery step 1: request administrator reset or recovery code (no account enumeration)
+  router.post('/auth/recover-request', async (req, res, next) => {
     try {
-      if (!(await checkRateLimit(req, res, 'forgot_password', 20))) return;
+      if (!(await checkRateLimit(req, res, 'recover-request', 15))) return;
+      await ensureConfiguredAdminInRedis();
 
       const body = req.body as {
-        email?: unknown;
         identifier?: unknown;
+        email?: unknown;
         username?: unknown;
         note?: unknown;
       };
       const rawIdentifier =
-        typeof body.email === 'string'
-          ? body.email
-          : typeof body.identifier === 'string'
-            ? body.identifier
+        typeof body.identifier === 'string'
+          ? body.identifier
+          : typeof body.email === 'string'
+            ? body.email
             : typeof body.username === 'string'
               ? body.username
               : '';
-      const identifier = normalizeEmail(rawIdentifier);
-      const note =
-        typeof body.note === 'string' ? body.note.replace(/\s+/g, ' ').trim().slice(0, 160) : '';
+      const identifier = normalizeEmail(rawIdentifier.slice(0, 120));
+      const cleanNote =
+        typeof body.note === 'string'
+          ? body.note.replace(/\s+/g, ' ').trim().slice(0, 240)
+          : '';
 
       if (!identifier) {
         res.status(400).json({
           ok: false,
-          message: 'Please enter your email or username.',
+          message: 'Enter your registered email address or username.',
         } satisfies AuthMessageResponse);
         return;
       }
 
       const user = await getUserByIdentifier(identifier);
-      if (user && user.status !== 'rejected') {
+      if (
+        user &&
+        !isEnvManagedAdminRecord(user) &&
+        user.status !== 'suspended' &&
+        user.status !== 'rejected'
+      ) {
         const now = new Date().toISOString();
         await updateExistingUser(user, {
           ...user,
           adminResetRequested: true,
           adminResetRequestedAt: now,
-          resetRequestNote: note || user.resetRequestNote,
+          resetRequestNote: cleanNote || user.resetRequestNote,
           updatedAt: now,
         });
       }
@@ -559,8 +682,104 @@ export function createAuthRouter(): express.Router {
         ok: true,
         adminResetRequested: true,
         message:
-          'If an account matches that email or username, a password reset request has been sent to your administrator.',
+          'If an active account matches that email or username, your recovery request has been logged for your administrator. Ask your administrator for a temporary password or one-time recovery code.',
       } satisfies AuthMessageResponse);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Account recovery step 2: complete password reset with an admin-issued one-time recovery code
+  router.post('/auth/recover-complete', async (req, res, next) => {
+    try {
+      if (!(await checkRateLimit(req, res, 'recover-complete', 15))) return;
+      await ensureConfiguredAdminInRedis();
+
+      const body = req.body as {
+        identifier?: unknown;
+        email?: unknown;
+        recoveryCode?: unknown;
+        newPassword?: unknown;
+      };
+      const rawIdentifier =
+        typeof body.identifier === 'string'
+          ? body.identifier
+          : typeof body.email === 'string'
+            ? body.email
+            : '';
+      const identifier = normalizeEmail(rawIdentifier.slice(0, 120));
+      const recoveryCode =
+        typeof body.recoveryCode === 'string'
+          ? body.recoveryCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+          : '';
+      const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+      if (!identifier || recoveryCode.length < 6 || recoveryCode.length > 32) {
+        res.status(400).json({
+          ok: false,
+          message: 'Enter your email or username and a valid recovery code.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      if (newPassword.length < 8 || newPassword.length > 128) {
+        res.status(400).json({
+          ok: false,
+          message: 'New password must be between 8 and 128 characters.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      const user = await getUserByIdentifier(identifier);
+      const expiresMs = user?.recoveryCodeExpiresAt ? Date.parse(user.recoveryCodeExpiresAt) : 0;
+      const isCodeValid = Boolean(
+        user &&
+          !isEnvManagedAdminRecord(user) &&
+          user.status !== 'suspended' &&
+          user.status !== 'rejected' &&
+          user.recoveryCodeHash &&
+          Number.isFinite(expiresMs) &&
+          expiresMs > Date.now() &&
+          verifyPassword(recoveryCode, user.recoveryCodeHash),
+      );
+
+      if (!user || !isCodeValid) {
+        res.status(401).json({
+          ok: false,
+          message: 'Invalid or expired recovery code.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const updatedUser = await updateExistingUser(user, {
+        ...user,
+        passwordHash: hashPassword(newPassword),
+        status: 'approved',
+        adminResetRequested: false,
+        adminResetRequestedAt: undefined,
+        resetRequestNote: undefined,
+        recoveryCodeHash: undefined,
+        recoveryCodeExpiresAt: undefined,
+        lastLoginAt: now,
+        lastUsedAt: now,
+        signInCount: (user.signInCount ?? 0) + 1,
+        useCount: (user.useCount ?? user.signInCount ?? 0) + 1,
+        updatedAt: now,
+      });
+
+      const {token, expiresAt} = await createSession(updatedUser.email);
+      await Promise.all([
+        recordConnectedDeviceInRedis(extractClientDeviceInfo(req), updatedUser),
+        recordAppUsageEvent(updatedUser.email, 'signin', 1, 0),
+      ]);
+
+      setSessionCookie(req, res, token);
+      res.json({
+        token,
+        expiresAt,
+        user: toPublicUser(updatedUser),
+      } satisfies AuthSessionResponse);
     } catch (err) {
       next(err);
     }
@@ -617,7 +836,10 @@ export function createAuthRouter(): express.Router {
         updatedAt: now,
       });
 
-      await recordConnectedDeviceInRedis(extractClientDeviceInfo(req), updatedUser);
+      await Promise.all([
+        refreshSession(token),
+        recordConnectedDeviceInRedis(extractClientDeviceInfo(req), updatedUser),
+      ]);
       setSessionCookie(req, res, token);
       res.json({
         token,
@@ -733,9 +955,6 @@ export function createAuthRouter(): express.Router {
         const updatedUser = await updateExistingUser(user, {
           ...user,
           passwordHash: hashPassword(newPassword),
-          adminResetRequested: false,
-          adminResetRequestedAt: undefined,
-          resetRequestNote: undefined,
           updatedAt: new Date().toISOString(),
         });
 
@@ -1011,12 +1230,56 @@ export function createAuthRouter(): express.Router {
           adminResetRequested: false,
           adminResetRequestedAt: undefined,
           resetRequestNote: undefined,
+          recoveryCodeHash: undefined,
+          recoveryCodeExpiresAt: undefined,
           updatedAt: new Date().toISOString(),
         });
 
         res.json({
           ok: true,
           message: `Password reset for ${updated.email}.`,
+          user: toPublicUser(updated),
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/users/:id/recovery-code',
+    requireApprovedUser,
+    requireAdmin,
+    async (req, res, next) => {
+      try {
+        const target = await getUserById(req.params.id);
+        if (!target) {
+          res.status(404).json({ok: false, message: 'User not found.'});
+          return;
+        }
+        if (isEnvManagedAdminRecord(target)) {
+          res.status(400).json({
+            ok: false,
+            message:
+              'This administrator password is managed via ADMIN_PASSWORD environment settings.',
+          });
+          return;
+        }
+
+        const recoveryCode = generateOneTimeRecoveryCode(8);
+        const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+        const updated = await updateExistingUser(target, {
+          ...target,
+          recoveryCodeHash: hashPassword(recoveryCode),
+          recoveryCodeExpiresAt: expiresAt,
+          updatedAt: new Date().toISOString(),
+        });
+
+        res.json({
+          ok: true,
+          recoveryCode,
+          expiresAt,
+          message: `One-time recovery code generated for ${updated.email}.`,
           user: toPublicUser(updated),
         });
       } catch (err) {

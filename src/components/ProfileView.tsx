@@ -171,7 +171,9 @@ export function ProfileView({
 
   const envAdminSlug = (defaultAdminUsername || 'Admin').trim().toLowerCase();
   const isEnvManagedAdmin =
-    envAdminOverride && user.role === 'admin' && user.username === envAdminSlug;
+    envAdminOverride &&
+    user.role === 'admin' &&
+    (user.username === envAdminSlug || user.email === envAdminSlug);
 
   return (
     <div className="space-y-4 pb-6">

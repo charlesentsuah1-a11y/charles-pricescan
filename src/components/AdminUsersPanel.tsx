@@ -61,7 +61,7 @@ function formatRecordTimestamp(iso?: string): string {
   });
 }
 
-type FilterTab = 'all' | 'pending' | 'approved' | 'rejected' | 'suspended';
+type FilterTab = 'all' | 'pending' | 'recovery' | 'approved' | 'rejected' | 'suspended';
 
 export function AdminUsersPanel({
   authToken,
@@ -104,9 +104,15 @@ export function AdminUsersPanel({
   const [editRole, setEditRole] = useState<UserRole>('user');
   const [editStatus, setEditStatus] = useState<UserStatus>('approved');
 
-  // Password reset inline state
+  // Password reset & one-time recovery code inline state
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [generatedRecovery, setGeneratedRecovery] = useState<{
+    userId: string;
+    code: string;
+    expiresAt: string;
+  } | null>(null);
+  const [isGeneratingRecovery, setIsGeneratingRecovery] = useState(false);
 
   // Delete confirmation
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -167,7 +173,9 @@ export function AdminUsersPanel({
       setKnownBranches(nextBranches);
       setAppUsage(nextUsage);
       setConnectedDevicesCount(nextConnected);
-      onPendingCountChange?.(data.users.filter((u) => u.status === 'pending').length);
+      onPendingCountChange?.(
+        data.users.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
+      );
 
       const reports = await getScopedShopReportsData(currentUser, isOnline);
       if (reports) {
@@ -276,7 +284,9 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
+      onPendingCountChange?.(
+        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
+      );
       setFeedback({
         type: 'ok',
         text:
@@ -333,7 +343,9 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
+      onPendingCountChange?.(
+        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
+      );
       setEditingId(null);
       setFeedback({type: 'ok', text: `Saved changes for ${data.user.username}.`});
     } catch {
@@ -370,15 +382,75 @@ export function AdminUsersPanel({
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
       onPendingCountChange?.(
-        nextUsers.filter((u) => u.status === 'pending' || (u.adminResetRequested && u.status !== 'rejected'))
-          .length,
+        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
       );
       setResetUserId(null);
       setResetPasswordValue('');
+      setGeneratedRecovery((prev) => (prev?.userId === user.id ? null : prev));
       setFeedback({type: 'ok', text: `Password updated for ${user.username}.`});
     } catch {
       setFeedback({type: 'err', text: 'Unable to reset password right now.'});
     }
+  };
+
+  const handleGenerateRecoveryCode = async (user: AuthUser) => {
+    setFeedback(null);
+    setIsGeneratingRecovery(true);
+    try {
+      const res = await fetch(
+        apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}/recovery-code`),
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildAuthHeaders(false),
+        },
+      );
+      const data = await parseJsonSafe<{
+        ok?: boolean;
+        recoveryCode?: string;
+        expiresAt?: string;
+        user?: AuthUser;
+        message?: string;
+      }>(res);
+      if (!data) {
+        setFeedback({type: 'err', text: `Server returned HTTP ${res.status} creating recovery code.`});
+        return;
+      }
+      if (!res.ok || !data.recoveryCode) {
+        setFeedback({type: 'err', text: data.message || 'Could not generate recovery code.'});
+        return;
+      }
+      if (data.user) {
+        const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
+        setUsers(nextUsers);
+      }
+      setGeneratedRecovery({
+        userId: user.id,
+        code: data.recoveryCode,
+        expiresAt: data.expiresAt || '',
+      });
+      setFeedback({
+        type: 'ok',
+        text: `One-time recovery code created for @${user.username}. Share it securely with them.`,
+      });
+    } catch {
+      setFeedback({type: 'err', text: 'Unable to generate recovery code right now.'});
+    } finally {
+      setIsGeneratingRecovery(false);
+    }
+  };
+
+  const handleCopyRecoveryCode = async (code: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+        setFeedback({type: 'ok', text: `Recovery code ${code} copied to clipboard.`});
+        return;
+      }
+    } catch {
+      // Fallback
+    }
+    setFeedback({type: 'ok', text: `Recovery code: ${code}`});
   };
 
   const handleDeleteUser = async (user: AuthUser) => {
@@ -400,7 +472,9 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.filter((u) => u.id !== user.id);
       setUsers(nextUsers);
-      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
+      onPendingCountChange?.(
+        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
+      );
       setConfirmDeleteId(null);
       setFeedback({type: 'ok', text: `Deleted account ${user.username}.`});
     } catch {
@@ -451,7 +525,9 @@ export function AdminUsersPanel({
       }
       const nextUsers = [data.user, ...users];
       setUsers(nextUsers);
-      onPendingCountChange?.(nextUsers.filter((u) => u.status === 'pending').length);
+      onPendingCountChange?.(
+        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
+      );
       setFeedback({
         type: 'ok',
         text: `Added @${data.user.username} (${data.user.storeBranch || 'Store'}) as ${data.user.status}.`,
@@ -471,6 +547,7 @@ export function AdminUsersPanel({
   };
 
   const pendingCount = users.filter((u) => u.status === 'pending').length;
+  const recoveryCount = users.filter((u) => Boolean(u.adminResetRequested)).length;
   const approvedCount = users.filter((u) => u.status === 'approved').length;
   const rejectedCount = users.filter((u) => u.status === 'rejected').length;
   const suspendedCount = users.filter((u) => u.status === 'suspended').length;
@@ -496,6 +573,7 @@ export function AdminUsersPanel({
   const filteredUsers = users.filter((u) => {
     if (filter === 'all' && u.status === 'rejected') return false;
     if (filter === 'pending' && u.status !== 'pending') return false;
+    if (filter === 'recovery' && !u.adminResetRequested) return false;
     if (filter === 'approved' && u.status !== 'approved') return false;
     if (filter === 'rejected' && u.status !== 'rejected') return false;
     if (filter === 'suspended' && u.status !== 'suspended') return false;
@@ -525,7 +603,7 @@ export function AdminUsersPanel({
               <span>Admin User Control</span>
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Store user records, branch roles, sign-in history, password resets, and access control
+              Store user records, branch roles, sign-in history, and access control
             </p>
           </div>
 
@@ -923,6 +1001,9 @@ export function AdminUsersPanel({
               ...(pendingCount > 0 || filter === 'pending'
                 ? ([['pending', `Pending (${pendingCount})`]] as Array<[FilterTab, string]>)
                 : []),
+              ...(recoveryCount > 0 || filter === 'recovery'
+                ? ([['recovery', `Recovery (${recoveryCount})`]] as Array<[FilterTab, string]>)
+                : []),
               ['approved', `Approved (${approvedCount})`],
               ...(rejectedCount > 0 || filter === 'rejected'
                 ? ([['rejected', `Rejected (${rejectedCount})`]] as Array<[FilterTab, string]>)
@@ -1001,7 +1082,7 @@ export function AdminUsersPanel({
                         )}
                         {u.adminResetRequested && (
                           <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900 uppercase">
-                            Password Reset
+                            Reset Requested
                           </span>
                         )}
                       </div>
@@ -1012,6 +1093,13 @@ export function AdminUsersPanel({
                         </span>
                         {u.email ? ` · ${u.email}` : ''}
                       </p>
+
+                      {u.adminResetRequested && (
+                        <p className="mt-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-900">
+                          Recovery requested {formatRecordTimestamp(u.adminResetRequestedAt)}
+                          {u.resetRequestNote ? ` · Note: "${u.resetRequestNote}"` : ''}
+                        </p>
+                      )}
 
                       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
                         <span className="inline-flex items-center gap-1">
@@ -1036,15 +1124,6 @@ export function AdminUsersPanel({
                           app use{(u.useCount ?? signInCount) === 1 ? '' : 's'}
                         </span>
                       </div>
-                      {u.adminResetRequested && (
-                        <p className="mt-1 text-[11px] font-semibold text-amber-800">
-                          Password reset requested
-                          {u.adminResetRequestedAt
-                            ? ` (${formatRecordTimestamp(u.adminResetRequestedAt)})`
-                            : ''}
-                          {u.resetRequestNote ? ` · Note: ${u.resetRequestNote}` : ''}
-                        </p>
-                      )}
                     </div>
 
                     {/* Action Buttons */}
@@ -1101,11 +1180,7 @@ export function AdminUsersPanel({
                               setEditingId(null);
                               setConfirmDeleteId(null);
                             }}
-                            className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold ${
-                              u.adminResetRequested
-                                ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-                            }`}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                           >
                             <KeyRound className="h-3.5 w-3.5" />
                             <span>Reset</span>
@@ -1220,9 +1295,9 @@ export function AdminUsersPanel({
                     </form>
                   )}
 
-                  {/* Inline Admin Password Reset Form */}
+                  {/* Inline Admin Password Reset & One-Time Recovery Code */}
                   {isResetting && (
-                    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <div className="mt-3 space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
                       <form
                         onSubmit={(e) => void handleSetDirectPassword(e, u)}
                         className="flex flex-wrap items-center gap-2"
@@ -1233,7 +1308,7 @@ export function AdminUsersPanel({
                           required
                           value={resetPasswordValue}
                           onChange={(e) => setResetPasswordValue(e.target.value)}
-                          placeholder="Set new password (min 8 chars)"
+                          placeholder="Set new temporary password (min 8 chars)"
                           className="h-9 min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-900"
                         />
                         <button
@@ -1244,6 +1319,42 @@ export function AdminUsersPanel({
                           <span>Set Password</span>
                         </button>
                       </form>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2">
+                        <span className="text-[11px] font-medium text-slate-600">
+                          Or issue a 24-hour one-time recovery code for the login page:
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isGeneratingRecovery}
+                          onClick={() => void handleGenerateRecoveryCode(u)}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5 text-[#0B63B8]" />
+                          <span>
+                            {isGeneratingRecovery ? 'Generating...' : 'Generate Recovery Code'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {generatedRecovery && generatedRecovery.userId === u.id && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2">
+                          <div className="text-xs text-emerald-900">
+                            <span className="font-semibold">One-time code: </span>
+                            <span className="font-mono text-sm font-extrabold tracking-wider">
+                              {generatedRecovery.code}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyRecoveryCode(generatedRecovery.code)}
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-300 bg-white px-2 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100"
+                          >
+                            <Copy className="h-3 w-3" />
+                            <span>Copy</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 

@@ -504,28 +504,26 @@ export default function App() {
         const data = (await res.json()) as {users?: AuthUser[]};
         if (active && Array.isArray(data.users)) {
           const pendingUsers = data.users.filter((u) => u.status === 'pending');
-          const resetUsers = data.users.filter(
-            (u) => u.adminResetRequested && u.status !== 'rejected',
-          );
-          const nextPending = pendingUsers.length + resetUsers.length;
+          const recoveryUsers = data.users.filter((u) => Boolean(u.adminResetRequested));
+          const nextPending = pendingUsers.length + recoveryUsers.length;
           const prevPending = lastPendingCountRef.current;
           setPendingAdminCount(nextPending);
           lastPendingCountRef.current = nextPending;
 
           if (nextPending > 0 && (prevPending === null || nextPending > prevPending)) {
-            if (resetUsers.length > 0 && pendingUsers.length === 0) {
-              const latestReset = resetUsers[0];
+            if (recoveryUsers.length > 0 && pendingUsers.length === 0) {
+              const latestRec = recoveryUsers[0];
               setAdminApprovalAlert(
-                resetUsers.length === 1 && latestReset
-                  ? `Password reset requested: ${latestReset.fullName || latestReset.username}`
-                  : `${resetUsers.length} password reset requests waiting.`,
+                recoveryUsers.length === 1 && latestRec
+                  ? `Account recovery requested: ${latestRec.fullName || latestRec.username}`
+                  : `${recoveryUsers.length} account recovery requests waiting for admin.`,
               );
             } else {
               const latest = pendingUsers[0];
               setAdminApprovalAlert(
-                nextPending === 1 && latest
-                  ? `Account pending: ${latest.fullName || latest.username}`
-                  : `${nextPending} admin items need review.`,
+                pendingUsers.length === 1 && latest && recoveryUsers.length === 0
+                  ? `Account pending admin approval: ${latest.fullName || latest.username}`
+                  : `${nextPending} user requests waiting in Admin Control.`,
               );
             }
           } else if (nextPending === 0) {
