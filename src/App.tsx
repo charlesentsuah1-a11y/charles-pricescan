@@ -173,6 +173,7 @@ export default function App() {
   );
   const [adminApprovalAlert, setAdminApprovalAlert] = useState<string | null>(null);
   const [appUpdateBanner, setAppUpdateBanner] = useState(false);
+  const [pendingScannedBarcode, setPendingScannedBarcode] = useState<string | null>(null);
 
   const authTokenRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
@@ -687,6 +688,24 @@ export default function App() {
         }
 
         setLookupResult(data);
+        if (data.status === 'not_found') {
+          setPendingScannedBarcode(normalized);
+        } else if (data.status === 'found' && data.item) {
+          const itemBarcodes = [
+            data.item.barcode,
+            ...(data.item.barcodes ?? []),
+          ]
+            .filter(Boolean)
+            .map((b) => String(b).trim().toUpperCase());
+          if (
+            pendingScannedBarcode &&
+            (normalized === pendingScannedBarcode ||
+              data.item.itemCode.trim().toUpperCase() === pendingScannedBarcode ||
+              itemBarcodes.includes(pendingScannedBarcode))
+          ) {
+            setPendingScannedBarcode(null);
+          }
+        }
 
         const entry: ScanHistoryEntry = {
           id: `${normalized}-${Date.now()}`,
@@ -729,7 +748,14 @@ export default function App() {
         }
       }
     },
-    [isApprovedSession, isOnline, refreshStats, currentUser?.storeBranch, currentUser?.username],
+    [
+      isApprovedSession,
+      isOnline,
+      refreshStats,
+      currentUser?.storeBranch,
+      currentUser?.username,
+      pendingScannedBarcode,
+    ],
   );
 
   const handleManualSync = useCallback(async () => {
@@ -744,16 +770,95 @@ export default function App() {
       if (!isApprovedSession) {
         return null;
       }
-      const {savedItem} = await linkBarcodeToItem(itemCode, newBarcode, isOnline);
+      const cleanNewBarcode = newBarcode.trim().toUpperCase();
+      const {savedItem} = await linkBarcodeToItem(itemCode, cleanNewBarcode, isOnline);
       if (savedItem) {
         void refreshStats();
         setLookupResult((prev) =>
           prev && prev.item?.itemCode === savedItem.itemCode ? {...prev, item: savedItem} : prev,
         );
+        setHistory((prev) =>
+          prev.map((entry) =>
+            entry.item?.itemCode === savedItem.itemCode ? {...entry, item: savedItem} : entry,
+          ),
+        );
+        if (cleanNewBarcode && cleanNewBarcode === pendingScannedBarcode) {
+          setPendingScannedBarcode(null);
+        }
       }
       return savedItem;
     },
-    [isApprovedSession, isOnline, refreshStats],
+    [isApprovedSession, isOnline, refreshStats, pendingScannedBarcode],
+  );
+
+  const handleAssignBarcodeToItem = useCallback(
+    async (targetItemCode: string, scannedBarcode: string) => {
+      if (!isApprovedSession) {
+        return null;
+      }
+      const cleanTarget = targetItemCode.trim().toUpperCase();
+      const cleanScanned = scannedBarcode.trim().toUpperCase();
+      if (!cleanTarget || !cleanScanned || cleanTarget === cleanScanned) {
+        return null;
+      }
+
+      let {savedItem} = await linkBarcodeToItem(cleanTarget, cleanScanned, isOnline);
+      if (!savedItem) {
+        const fetched = await lookupItemSmart(cleanTarget, isOnline, {
+          storeBranch: currentUser?.storeBranch,
+          username: currentUser?.username,
+        });
+        if (fetched.status === 'found' && fetched.item) {
+          const retried = await linkBarcodeToItem(fetched.item.itemCode, cleanScanned, isOnline);
+          savedItem = retried.savedItem;
+        }
+      }
+
+      if (!savedItem) {
+        return null;
+      }
+
+      const checkedAt = new Date().toISOString();
+      const updatedResponse: LookupResponse = {
+        status: 'found',
+        queryCode: cleanScanned,
+        sourceUrl: 'Company Catalog',
+        item: savedItem,
+        checkedAt,
+        dataSource: isOnline ? 'live' : 'database',
+        syncChange: 'updated',
+        message: 'Barcode stored on product detail for future lookups.',
+      };
+
+      setBarcode(cleanScanned);
+      setLookupResult(updatedResponse);
+      setPendingScannedBarcode(null);
+
+      const entry: ScanHistoryEntry = {
+        id: `${cleanScanned}-${Date.now()}`,
+        barcode: cleanScanned,
+        status: 'found',
+        item: savedItem,
+        message: updatedResponse.message,
+        scannedAt: checkedAt,
+        dataSource: updatedResponse.dataSource,
+        syncChange: 'updated',
+        storeBranch: currentUser?.storeBranch,
+        username: currentUser?.username,
+      };
+      setHistory((prev) => {
+        const filtered = prev.filter((item) => item.barcode !== cleanScanned);
+        return [entry, ...filtered].slice(0, MAX_HISTORY_ITEMS);
+      });
+      void saveScanHistoryToRedis(entry).then((serverEntries) => {
+        if (serverEntries) {
+          setHistory(serverEntries.slice(0, MAX_HISTORY_ITEMS));
+        }
+      });
+      void refreshStats();
+      return savedItem;
+    },
+    [isApprovedSession, isOnline, refreshStats, currentUser?.storeBranch, currentUser?.username],
   );
 
   const handleBarcodeDetected = useCallback(
@@ -781,6 +886,7 @@ export default function App() {
     setIsScanning(false);
     setBarcode('');
     setLookupResult(null);
+    setPendingScannedBarcode(null);
     setIsLoading(false);
     try {
       if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: fine)').matches) {
@@ -1374,12 +1480,15 @@ export default function App() {
                   isOnline={isOnline}
                   result={lookupResult}
                   textScale={textScale}
+                  pendingScannedBarcode={pendingScannedBarcode}
                   onRetry={() => {
                     if (barcode) {
                       void executeLookup(barcode);
                     }
                   }}
                   onLinkBarcode={handleLinkBarcode}
+                  onAssignBarcodeToItem={handleAssignBarcodeToItem}
+                  onDismissPendingBarcode={() => setPendingScannedBarcode(null)}
                 />
 
                 {/* Mobile Action Bar (Clear & Scan) matching reference bottom placement */}

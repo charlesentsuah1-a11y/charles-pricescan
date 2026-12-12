@@ -181,7 +181,11 @@ export function isDistinctBarcode(candidate: string, itemCode: string): boolean 
   }
   const strippedCandidate = normCandidate.replace(/^0+/, '');
   const strippedItem = normItem.replace(/^0+/, '');
-  if (strippedCandidate && strippedCandidate === strippedItem) {
+  if (
+    strippedCandidate &&
+    strippedCandidate === strippedItem &&
+    Math.max(normCandidate.length, normItem.length) < 8
+  ) {
     return false;
   }
   return true;
@@ -724,9 +728,18 @@ export async function upsertItemFromOnline(
   const nowIso = new Date().toISOString();
 
   const readTx = db.transaction(STORE_ITEMS, 'readonly');
-  const existing = (await idbRequest(readTx.objectStore(STORE_ITEMS).get(itemKey))) as
+  let existing = (await idbRequest(readTx.objectStore(STORE_ITEMS).get(itemKey))) as
     | StoredItemRecord
     | undefined;
+  if (!existing) {
+    const strippedKey = itemKey.replace(/^0+/, '');
+    if (strippedKey && strippedKey !== itemKey) {
+      const altTx = db.transaction(STORE_ITEMS, 'readonly');
+      existing = (await idbRequest(altTx.objectStore(STORE_ITEMS).get(strippedKey))) as
+        | StoredItemRecord
+        | undefined;
+    }
+  }
 
   const extraBarcode = isDistinctBarcode(normalizedQuery, itemKey) ? normalizedQuery : undefined;
   const {record, isNew, isUpdated} = buildMergedRecord(existing, liveItem, itemKey, nowIso, extraBarcode);
@@ -1101,7 +1114,7 @@ export async function lookupItemSmart(
               {skipUnauthorizedRedirect: true},
             );
             const byCodeData = (await byCodeRes.json()) as LookupResponse;
-            if (byCodeData.status === 'found' && byCodeData.item && byCodeData.dataSource === 'live') {
+            if (byCodeData.status === 'found' && byCodeData.item) {
               const {isNewItem, isUpdated, savedItem} = await upsertItemFromOnline(
                 normalized,
                 byCodeData.item,
@@ -1119,7 +1132,7 @@ export async function lookupItemSmart(
                 ...byCodeData,
                 queryCode: normalized,
                 item: savedItem,
-                dataSource: 'live',
+                dataSource: byCodeData.dataSource ?? 'database',
                 syncChange: isNewItem ? 'added' : isUpdated ? 'updated' : 'unchanged',
               };
             }
@@ -1128,12 +1141,35 @@ export async function lookupItemSmart(
           }
         }
 
+        let resolvedLocalItem = localItem;
+        if (
+          isDistinctBarcode(normalized, localItem.itemCode) &&
+          !getNormalizedBarcodeList(localItem).includes(normalized)
+        ) {
+          const {savedItem} = await linkBarcodeToItem(localItem.itemCode, normalized, isOnline).catch(
+            () => ({savedItem: null}),
+          );
+          if (savedItem) {
+            resolvedLocalItem = savedItem;
+          }
+        } else {
+          const barcodesToSync = getNormalizedBarcodeList(localItem);
+          if (isOnline && authTokenGetter() && barcodesToSync.length > 0) {
+            void authedFetch('/api/catalog/sync-barcodes', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({mappings: {[localItem.itemCode]: barcodesToSync}}),
+              skipUnauthorizedRedirect: true,
+            }).catch(() => {});
+          }
+        }
+
         return {
           status: 'found',
           queryCode: normalized,
           sourceUrl: 'Company Catalog',
           upstreamStatus: data.upstreamStatus,
-          item: localItem,
+          item: resolvedLocalItem,
           checkedAt,
           dataSource: 'database',
           syncChange: 'unchanged',
@@ -1156,11 +1192,23 @@ export async function lookupItemSmart(
 
   const offlineItem = await lookupLocalItem(normalized).catch(() => null);
   if (offlineItem) {
+    let resolvedOfflineItem = offlineItem;
+    if (
+      isDistinctBarcode(normalized, offlineItem.itemCode) &&
+      !getNormalizedBarcodeList(offlineItem).includes(normalized)
+    ) {
+      const {savedItem} = await linkBarcodeToItem(offlineItem.itemCode, normalized, false).catch(
+        () => ({savedItem: null}),
+      );
+      if (savedItem) {
+        resolvedOfflineItem = savedItem;
+      }
+    }
     return {
       status: 'found',
       queryCode: normalized,
       sourceUrl: 'Company Catalog',
-      item: offlineItem,
+      item: resolvedOfflineItem,
       checkedAt,
       dataSource: 'database',
       syncChange: 'unchanged',

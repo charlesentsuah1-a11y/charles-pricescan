@@ -598,7 +598,11 @@ export function isDistinctBarcode(candidate: string, itemCode: string): boolean 
   }
   const strippedCandidate = normCandidate.replace(/^0+/, '');
   const strippedItemCode = normItemCode.replace(/^0+/, '');
-  if (strippedCandidate && strippedCandidate === strippedItemCode) {
+  if (
+    strippedCandidate &&
+    strippedCandidate === strippedItemCode &&
+    Math.max(normCandidate.length, normItemCode.length) < 8
+  ) {
     return false;
   }
   return true;
@@ -615,7 +619,8 @@ export async function registerItemBarcodesInRedis(
 
   const redis = getRedis();
   const existingRaw = await redis.hget<unknown>('barcodes:by_item', normItem);
-  const existing = safeJsonParse<string[]>(existingRaw) ?? [];
+  const parsedExisting = safeJsonParse<string[]>(existingRaw);
+  const existing = Array.isArray(parsedExisting) ? parsedExisting : [];
   const merged = [...existing];
   const newCodeMappings: Record<string, string> = {};
   let changed = false;
@@ -677,9 +682,98 @@ export async function resolveMappedItemCodeFromRedis(rawQuery: string): Promise<
 export async function getItemBarcodesFromRedis(itemCode: string): Promise<string[]> {
   const normItem = normalizeCode(itemCode);
   if (!normItem) return [];
-  const raw = await getRedis().hget<unknown>('barcodes:by_item', normItem);
-  const parsed = safeJsonParse<string[]>(raw);
-  return Array.isArray(parsed) ? parsed : [];
+  const stripped = normItem.replace(/^0+/, '');
+  const keys = stripped && stripped !== normItem ? [normItem, stripped] : [normItem];
+
+  const redis = getRedis();
+  const pipeline = redis.pipeline();
+  for (const k of keys) {
+    pipeline.hget('barcodes:by_item', k);
+    pipeline.hget('products', k);
+  }
+  const results = await pipeline.exec<unknown[]>();
+
+  const combined: string[] = [];
+  const pushValid = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const norm = normalizeCode(raw);
+    if (isDistinctBarcode(norm, normItem) && !combined.includes(norm)) {
+      combined.push(norm);
+    }
+  };
+
+  for (let i = 0; i < keys.length; i += 1) {
+    const barcodeList = safeJsonParse<string[]>(results[i * 2]);
+    if (Array.isArray(barcodeList)) {
+      for (const b of barcodeList) pushValid(b);
+    }
+    const productRec = safeJsonParse<AppEntityRecord>(results[i * 2 + 1]);
+    if (productRec && typeof productRec === 'object') {
+      pushValid(productRec.barcode);
+      if (Array.isArray(productRec.barcodes)) {
+        for (const b of productRec.barcodes) pushValid(b);
+      }
+    }
+  }
+
+  return combined;
+}
+
+export async function findProductByCodeOrBarcodeInRedis(
+  rawQuery: string,
+): Promise<AppEntityRecord | null> {
+  const norm = normalizeCode(rawQuery);
+  if (!norm) return null;
+
+  const candidates = [norm];
+  const stripped = norm.replace(/^0+/, '');
+  if (stripped && !candidates.includes(stripped)) {
+    candidates.push(stripped);
+  }
+  if (/^\d{12}$/.test(norm)) {
+    candidates.push(`0${norm}`);
+  } else if (/^0\d{12}$/.test(norm)) {
+    candidates.push(norm.slice(1));
+  }
+
+  for (const candidate of candidates) {
+    const direct = await getCollectionItem('products', candidate);
+    if (direct) {
+      return direct;
+    }
+  }
+
+  const mappedCode = await resolveMappedItemCodeFromRedis(norm);
+  if (mappedCode) {
+    const mappedProduct = await getCollectionItem('products', mappedCode);
+    if (mappedProduct) {
+      return mappedProduct;
+    }
+  }
+
+  const allProducts = await listCollectionItems('products');
+  const candidateSet = new Set(candidates);
+  for (const product of allProducts) {
+    const prodCode = normalizeCode(product.code || product.id || '');
+    const prodStripped = prodCode.replace(/^0+/, '');
+    if (
+      (prodCode && candidateSet.has(prodCode)) ||
+      (prodStripped && candidateSet.has(prodStripped))
+    ) {
+      return product;
+    }
+    if (product.barcode && candidateSet.has(normalizeCode(product.barcode))) {
+      return product;
+    }
+    if (
+      Array.isArray(product.barcodes) &&
+      product.barcodes.some((bc) => typeof bc === 'string' && candidateSet.has(normalizeCode(bc)))
+    ) {
+      return product;
+    }
+  }
+
+  return null;
 }
 
 export async function getAllBarcodeMappingsFromRedis(): Promise<{

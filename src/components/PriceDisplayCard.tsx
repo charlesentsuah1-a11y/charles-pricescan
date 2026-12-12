@@ -1,5 +1,6 @@
 import {type FormEvent, useEffect, useState} from 'react';
-import {Barcode, Check, Plus, RotateCcw, WifiOff, X} from 'lucide-react';
+import {Barcode, Check, Plus, RotateCcw, Search, WifiOff, X} from 'lucide-react';
+import {searchLocalItems} from '../db/catalogDb.ts';
 import type {CatalogItem, LookupResponse} from '../types/catalog.ts';
 
 interface PriceDisplayCardProps {
@@ -8,8 +9,14 @@ interface PriceDisplayCardProps {
   isOnline: boolean;
   result: LookupResponse | null;
   textScale: number;
+  pendingScannedBarcode?: string | null;
   onRetry: () => void;
   onLinkBarcode?: (itemCode: string, newBarcode: string) => Promise<CatalogItem | null>;
+  onAssignBarcodeToItem?: (
+    itemCode: string,
+    scannedBarcode: string,
+  ) => Promise<CatalogItem | null>;
+  onDismissPendingBarcode?: () => void;
 }
 
 function formatPriceDisplay(raw: string): string {
@@ -41,20 +48,72 @@ export function PriceDisplayCard({
   isOnline,
   result,
   textScale,
+  pendingScannedBarcode,
   onRetry,
   onLinkBarcode,
+  onAssignBarcodeToItem,
+  onDismissPendingBarcode,
 }: PriceDisplayCardProps) {
   const item = result?.status === 'found' ? result.item : undefined;
   const [showLinkInput, setShowLinkInput] = useState(false);
   const [linkCodeInput, setLinkCodeInput] = useState('');
   const [linkBusy, setLinkBusy] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
+  const [recentSavedNotice, setRecentSavedNotice] = useState<string | null>(null);
+
+  const [assignQuery, setAssignQuery] = useState('');
+  const [assignMatches, setAssignMatches] = useState<CatalogItem[]>([]);
+  const [assignSearching, setAssignSearching] = useState(false);
+  const [assignBusyCode, setAssignBusyCode] = useState<string | null>(null);
+  const [assignError, setAssignError] = useState<string | null>(null);
 
   useEffect(() => {
     setShowLinkInput(false);
     setLinkCodeInput('');
     setLinkError(null);
-  }, [item?.itemCode, result?.queryCode]);
+    setRecentSavedNotice(null);
+    setAssignQuery('');
+    setAssignMatches([]);
+    setAssignError(null);
+    setAssignBusyCode(null);
+  }, [item?.itemCode, result?.queryCode, result?.status]);
+
+  useEffect(() => {
+    if (result?.status !== 'not_found') {
+      return;
+    }
+    const clean = assignQuery.trim();
+    if (!clean) {
+      setAssignMatches([]);
+      setAssignSearching(false);
+      return;
+    }
+    let active = true;
+    setAssignSearching(true);
+    const timer = window.setTimeout(() => {
+      void searchLocalItems(clean, 6)
+        .then((matches) => {
+          if (active) {
+            setAssignMatches(matches);
+          }
+        })
+        .catch(() => {
+          if (active) {
+            setAssignMatches([]);
+          }
+        })
+        .finally(() => {
+          if (active) {
+            setAssignSearching(false);
+          }
+        });
+    }, 150);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [assignQuery, result?.status]);
 
   let descriptionMeta = isOnline ? 'Live Server · Ready' : 'Offline DB · Ready';
   let descriptionTitle = 'READY FOR SCAN OR LOOKUP';
@@ -113,14 +172,18 @@ export function PriceDisplayCard({
   }
 
   const primaryBarcode = allBarcodes[0] || '';
-  const extraBarcodeCount = allBarcodes.length > 1 ? allBarcodes.length - 1 : 0;
-  const displayedBarcode = primaryBarcode
-    ? extraBarcodeCount > 0
-      ? `${primaryBarcode} (+${extraBarcodeCount})`
-      : primaryBarcode
-    : item
-      ? 'Not linked'
-      : '—';
+  const displayedBarcode = primaryBarcode || (item ? 'Not linked' : '—');
+
+  const cleanPendingBarcode = pendingScannedBarcode?.trim().toUpperCase() || '';
+  const showPendingAttachPrompt =
+    Boolean(item && onLinkBarcode && cleanPendingBarcode) &&
+    cleanPendingBarcode !== item?.itemCode.trim().toUpperCase() &&
+    !allBarcodes.includes(cleanPendingBarcode);
+
+  const unmatchedScannedCode =
+    result?.status === 'not_found'
+      ? (result.queryCode || barcode || '').trim().toUpperCase()
+      : '';
 
   const handleLinkSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -134,11 +197,46 @@ export function PriceDisplayCard({
       if (updated) {
         setShowLinkInput(false);
         setLinkCodeInput('');
+        setRecentSavedNotice(`Saved ${cleaned} to ${item.itemCode}`);
       } else {
         setLinkError('Enter a barcode different from the item code.');
       }
     } finally {
       setLinkBusy(false);
+    }
+  };
+
+  const handleAttachPending = async () => {
+    if (!item || !onLinkBarcode || !cleanPendingBarcode) return;
+    setLinkError(null);
+    setLinkBusy(true);
+    try {
+      const updated = await onLinkBarcode(item.itemCode, cleanPendingBarcode);
+      if (updated) {
+        setRecentSavedNotice(`Saved scanned barcode ${cleanPendingBarcode}`);
+      } else {
+        setLinkError('Could not attach this barcode to the item.');
+      }
+    } finally {
+      setLinkBusy(false);
+    }
+  };
+
+  const handleAssignToTarget = async (targetItemCode: string) => {
+    if (!onAssignBarcodeToItem || !unmatchedScannedCode) return;
+    const cleanTarget = targetItemCode.trim().toUpperCase();
+    if (!cleanTarget) return;
+    setAssignError(null);
+    setAssignBusyCode(cleanTarget);
+    try {
+      const saved = await onAssignBarcodeToItem(cleanTarget, unmatchedScannedCode);
+      if (!saved) {
+        setAssignError(
+          `Could not find item ${cleanTarget} or barcode matches the item code.`,
+        );
+      }
+    } finally {
+      setAssignBusyCode(null);
     }
   };
 
@@ -183,7 +281,7 @@ export function PriceDisplayCard({
         </div>
       </section>
 
-      {/* 2. ITEM CODE & BARCODE CARD (Warm Cream) */}
+      {/* 2. ITEM CODE & BARCODE PRODUCT DETAIL CARD (Warm Cream) */}
       <section className="rounded-2xl border border-[#ECD07E] bg-[#FFF7DA] px-3 py-1.5 sm:px-4 sm:py-3">
         <div className="grid grid-cols-2 gap-3">
           <div className="min-w-0">
@@ -203,15 +301,23 @@ export function PriceDisplayCard({
 
           <div className="min-w-0 border-l border-[#ECD07E]/80 pl-3">
             <div className="flex items-center justify-between gap-1">
-              <p className="text-[10px] font-extrabold tracking-wider text-[#8C4A0B] uppercase sm:text-[11px]">
-                Barcode
-              </p>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <p className="text-[10px] font-extrabold tracking-wider text-[#8C4A0B] uppercase sm:text-[11px]">
+                  Barcode
+                </p>
+                {item && primaryBarcode && (
+                  <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1 py-0.5 text-[9px] font-bold text-emerald-800 uppercase">
+                    <Check className="h-2.5 w-2.5" />
+                    <span>Stored</span>
+                  </span>
+                )}
+              </div>
               {item && onLinkBarcode && (
                 <button
                   type="button"
                   onClick={() => setShowLinkInput((prev) => !prev)}
                   title={primaryBarcode ? 'Add another barcode' : 'Link barcode to this item'}
-                  className="inline-flex items-center gap-0.5 rounded-md border border-[#ECD07E] bg-white/80 px-1.5 py-0.5 text-[10px] font-bold text-[#8C4A0B] hover:bg-white"
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-[#ECD07E] bg-white/80 px-1.5 py-0.5 text-[10px] font-bold text-[#8C4A0B] hover:bg-white"
                 >
                   <Plus className="h-2.5 w-2.5" />
                   <span>{primaryBarcode ? 'Add' : 'Link'}</span>
@@ -232,6 +338,142 @@ export function PriceDisplayCard({
             </p>
           </div>
         </div>
+
+        {/* All Stored Barcodes visible inside Product Detail */}
+        {item && allBarcodes.length > 1 && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-[#ECD07E]/60 pt-1.5">
+            <span className="mr-1 text-[10px] font-extrabold tracking-wide text-[#8C4A0B] uppercase">
+              Stored Barcodes ({allBarcodes.length}):
+            </span>
+            {allBarcodes.map((code) => (
+              <span
+                key={code}
+                className="inline-flex items-center gap-1 rounded-md border border-[#ECD07E] bg-white/90 px-1.5 py-0.5 font-mono text-[11px] font-bold text-[#7A3B08]"
+              >
+                <Barcode className="h-2.5 w-2.5 text-[#8C4A0B]" />
+                {code}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {recentSavedNotice && (
+          <p className="mt-1.5 text-[11px] font-bold text-emerald-800">{recentSavedNotice}</p>
+        )}
+
+        {/* 1-tap attach prompt when user just scanned an unknown barcode and then pulled up the matching item */}
+        {showPendingAttachPrompt && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-white/90 px-2.5 py-1.5">
+            <p className="min-w-0 flex-1 text-[11px] font-semibold text-[#7A3B08]">
+              Save last scanned barcode{' '}
+              <span className="font-mono font-bold">{cleanPendingBarcode}</span> to this product?
+            </p>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                disabled={linkBusy}
+                onClick={() => void handleAttachPending()}
+                className="inline-flex h-7 items-center gap-1 rounded-lg bg-[#8C4A0B] px-2.5 text-[11px] font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
+              >
+                <Check className="h-3 w-3" />
+                <span>Store</span>
+              </button>
+              {onDismissPendingBarcode && (
+                <button
+                  type="button"
+                  onClick={onDismissPendingBarcode}
+                  aria-label="Dismiss scanned barcode"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#ECD07E] bg-white text-[#8C4A0B] hover:bg-amber-50"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Inline assign flow when scanned barcode is not yet linked to any item */}
+        {result?.status === 'not_found' && unmatchedScannedCode && onAssignBarcodeToItem && (
+          <div className="mt-2 border-t border-[#ECD07E]/70 pt-2">
+            <p className="text-[11px] font-bold text-[#7A3B08]">
+              Link &amp; store barcode <span className="font-mono">{unmatchedScannedCode}</span>{' '}
+              under its product for future scans:
+            </p>
+            <div className="relative mt-1.5">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#8C4A0B]/70" />
+              <input
+                type="search"
+                value={assignQuery}
+                onChange={(e) => {
+                  setAssignQuery(e.target.value);
+                  setAssignError(null);
+                }}
+                placeholder="Search item name or type item code..."
+                className="h-8 w-full rounded-lg border border-[#ECD07E] bg-white pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#8C4A0B] focus:outline-none"
+              />
+            </div>
+
+            {assignError && (
+              <p className="mt-1 text-[11px] font-semibold text-red-700">{assignError}</p>
+            )}
+
+            {assignQuery.trim() && (
+              <div className="mt-1.5 space-y-1">
+                {assignSearching ? (
+                  <p className="text-[11px] text-[#8C4A0B]">Searching catalog...</p>
+                ) : assignMatches.length > 0 ? (
+                  <ul className="max-h-36 divide-y divide-[#ECD07E]/50 overflow-y-auto rounded-lg border border-[#ECD07E] bg-white">
+                    {assignMatches.map((match) => (
+                      <li
+                        key={match.itemCode}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-bold text-slate-900">
+                            {match.itemName || match.itemCode}
+                          </p>
+                          <p className="font-mono text-[10px] text-slate-500">
+                            Code: {match.itemCode}
+                            {match.sellingPrice ? ` · GH₵ ${match.sellingPrice}` : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={assignBusyCode !== null}
+                          onClick={() => void handleAssignToTarget(match.itemCode)}
+                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[#8C4A0B] px-2 text-[11px] font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
+                        >
+                          <Check className="h-3 w-3" />
+                          <span>{assignBusyCode === match.itemCode ? 'Saving...' : 'Store'}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-[#ECD07E] bg-white px-2.5 py-1.5">
+                    <span className="truncate text-[11px] text-slate-600">
+                      Link directly to item code{' '}
+                      <span className="font-mono font-bold text-slate-900">
+                        {assignQuery.trim().toUpperCase()}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={assignBusyCode !== null}
+                      onClick={() => void handleAssignToTarget(assignQuery)}
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[#8C4A0B] px-2 text-[11px] font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
+                    >
+                      <Check className="h-3 w-3" />
+                      <span>
+                        {assignBusyCode === assignQuery.trim().toUpperCase() ? 'Saving...' : 'Store'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {item && showLinkInput && onLinkBarcode && (
           <form

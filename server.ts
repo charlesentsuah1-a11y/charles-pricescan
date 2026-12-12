@@ -8,6 +8,7 @@ import zlib from 'zlib';
 import {
   clearScanHistory,
   deleteCollectionItem,
+  findProductByCodeOrBarcodeInRedis,
   getAllBarcodeMappingsFromRedis,
   getAppUsageSummary,
   getCollectionItem,
@@ -83,13 +84,23 @@ function findInBundledCatalog(queryCode: string, altCode?: string | null): Catal
   if (!catalog || !Array.isArray(catalog.parsed.items)) {
     return null;
   }
-  const targets = new Set([normalizeCode(queryCode)]);
-  if (altCode) targets.add(normalizeCode(altCode));
+  const targets = new Set<string>();
+  const addTarget = (raw?: string | null) => {
+    if (!raw) return;
+    const norm = normalizeCode(raw);
+    if (!norm) return;
+    targets.add(norm);
+    const stripped = norm.replace(/^0+/, '');
+    if (stripped) targets.add(stripped);
+  };
+  addTarget(queryCode);
+  addTarget(altCode);
 
   for (const tuple of catalog.parsed.items) {
     const [code, itemName, displayArea, sellingPrice, closingQty, rawBarcode] = tuple;
     if (!code) continue;
     const normalizedCode = code.trim().toUpperCase();
+    const strippedCode = normalizedCode.replace(/^0+/, '');
     const tupleBarcodes = Array.isArray(rawBarcode)
       ? rawBarcode.filter((b): b is string => typeof b === 'string').map((b) => normalizeCode(b))
       : typeof rawBarcode === 'string' && rawBarcode.trim()
@@ -97,7 +108,9 @@ function findInBundledCatalog(queryCode: string, altCode?: string | null): Catal
         : [];
 
     const matched =
-      targets.has(normalizedCode) || tupleBarcodes.some((bc) => targets.has(bc));
+      targets.has(normalizedCode) ||
+      (strippedCode.length > 0 && targets.has(strippedCode)) ||
+      tupleBarcodes.some((bc) => targets.has(bc));
     if (!matched) continue;
 
     return {
@@ -121,24 +134,36 @@ function findInBundledCatalog(queryCode: string, altCode?: string | null): Catal
   return null;
 }
 
-async function enrichItemWithBarcodes(item: CatalogItem): Promise<CatalogItem> {
-  const normItem = normalizeCode(item.itemCode);
-  const stored = await getItemBarcodesFromRedis(normItem);
+function mergeDistinctBarcodes(
+  itemCode: string,
+  ...sources: Array<string | string[] | undefined>
+): string[] {
+  const normItem = normalizeCode(itemCode);
   const combined: string[] = [];
 
   const pushUnique = (raw?: string) => {
-    if (!raw) return;
+    if (typeof raw !== 'string') return;
     const norm = normalizeCode(raw);
     if (isDistinctBarcode(norm, normItem) && !combined.includes(norm)) {
       combined.push(norm);
     }
   };
 
-  pushUnique(item.barcode);
-  if (Array.isArray(item.barcodes)) {
-    for (const b of item.barcodes) pushUnique(b);
+  for (const src of sources) {
+    if (Array.isArray(src)) {
+      for (const entry of src) pushUnique(entry);
+    } else if (typeof src === 'string') {
+      pushUnique(src);
+    }
   }
-  for (const b of stored) pushUnique(b);
+
+  return combined;
+}
+
+async function enrichItemWithBarcodes(item: CatalogItem): Promise<CatalogItem> {
+  const normItem = normalizeCode(item.itemCode);
+  const stored = await getItemBarcodesFromRedis(normItem);
+  const combined = mergeDistinctBarcodes(normItem, item.barcode, item.barcodes, stored);
 
   if (combined.length === 0) {
     return item;
@@ -149,6 +174,50 @@ async function enrichItemWithBarcodes(item: CatalogItem): Promise<CatalogItem> {
     barcode: combined[0],
     barcodes: combined,
   };
+}
+
+async function syncProductRecordBarcodes(
+  itemCode: string,
+  extraBarcodes?: string[],
+): Promise<string[]> {
+  const normItem = normalizeCode(itemCode);
+  if (!normItem || !BARCODE_PATTERN.test(normItem)) {
+    return [];
+  }
+  const [existingProduct, storedBarcodes] = await Promise.all([
+    getCollectionItem('products', normItem),
+    getItemBarcodesFromRedis(normItem),
+  ]);
+  const merged = mergeDistinctBarcodes(
+    normItem,
+    storedBarcodes,
+    existingProduct?.barcode,
+    existingProduct?.barcodes,
+    extraBarcodes,
+  );
+  if (merged.length > 0 && merged.some((bc) => !storedBarcodes.includes(bc))) {
+    await registerItemBarcodesInRedis(normItem, merged);
+  }
+  if (existingProduct) {
+    const existingList = mergeDistinctBarcodes(
+      normItem,
+      existingProduct.barcode,
+      existingProduct.barcodes,
+    );
+    const needsProductUpdate =
+      merged.length !== existingList.length ||
+      merged.some((bc, idx) => existingList[idx] !== bc) ||
+      (merged[0] || undefined) !== existingProduct.barcode;
+    if (needsProductUpdate) {
+      await saveCollectionItem('products', {
+        ...existingProduct,
+        id: existingProduct.id,
+        barcode: merged[0],
+        barcodes: merged.length > 0 ? merged : undefined,
+      });
+    }
+  }
+  return merged;
 }
 
 function resolveSafeLookupUrl(): URL {
@@ -337,12 +406,31 @@ function sanitizeEntityInput(
     const n = Number(v);
     return Number.isFinite(n) ? n : undefined;
   };
+  const cleanBarcode = cleanStr(rawBody.barcode, 64)?.toUpperCase();
+  const cleanBarcodes = Array.isArray(rawBody.barcodes)
+    ? Array.from(
+        new Set(
+          rawBody.barcodes
+            .filter((v): v is string => typeof v === 'string')
+            .map((v) => v.trim().slice(0, 64).toUpperCase())
+            .filter((v) => BARCODE_PATTERN.test(v)),
+        ),
+      )
+    : undefined;
 
   return {
     title: cleanStr(rawBody.title),
     name: cleanStr(rawBody.name),
     code: cleanStr(rawBody.code, 64)?.toUpperCase(),
-    barcode: cleanStr(rawBody.barcode, 64)?.toUpperCase(),
+    barcode: cleanBarcode || cleanBarcodes?.[0],
+    barcodes:
+      cleanBarcodes && cleanBarcodes.length > 0
+        ? cleanBarcode && !cleanBarcodes.includes(cleanBarcode)
+          ? [cleanBarcode, ...cleanBarcodes]
+          : cleanBarcodes
+        : cleanBarcode
+          ? [cleanBarcode]
+          : undefined,
     category: cleanStr(rawBody.category, 80),
     amount: cleanNum(rawBody.amount),
     price: cleanNum(rawBody.price),
@@ -451,8 +539,17 @@ export async function createExpressApp(options?: {
         return;
       }
 
-      if (collection === 'products' && sanitized.code && sanitized.barcode) {
-        await registerItemBarcodesInRedis(sanitized.code, [sanitized.barcode]);
+      if (collection === 'products' && sanitized.code) {
+        const candidates = mergeDistinctBarcodes(
+          sanitized.code,
+          sanitized.barcode,
+          sanitized.barcodes,
+        );
+        if (candidates.length > 0) {
+          await registerItemBarcodesInRedis(sanitized.code, candidates);
+          sanitized.barcode = candidates[0];
+          sanitized.barcodes = candidates;
+        }
       }
 
       const saved = await saveCollectionItem(collection, {
@@ -496,6 +593,13 @@ export async function createExpressApp(options?: {
           ...cleanedUpdates,
           id: existing.id,
         });
+        if (collection === 'products') {
+          const itemCode = normalizeCode(saved.code || saved.id);
+          const candidates = mergeDistinctBarcodes(itemCode, saved.barcode, saved.barcodes);
+          if (candidates.length > 0) {
+            await registerItemBarcodesInRedis(itemCode, candidates);
+          }
+        }
         res.json({ok: true, collection, item: saved});
       } catch (err) {
         next(err);
@@ -596,14 +700,44 @@ export async function createExpressApp(options?: {
 
       const recordAndRespond = async (payload: LookupResponse) => {
         if (payload.status === 'found' && payload.item) {
-          const parsedPrice = Number(payload.item.promoPrice || payload.item.sellingPrice || 0);
-          const parsedQty = Number(payload.item.shop || 0);
+          const itemCode = normalizeCode(payload.item.itemCode);
+          if (isDistinctBarcode(queryCode, itemCode)) {
+            await registerItemBarcodesInRedis(itemCode, [queryCode]);
+          }
+          const existingProduct = await getCollectionItem('products', itemCode);
+          const storedRedisBarcodes = await getItemBarcodesFromRedis(itemCode);
+          const mergedBarcodes = mergeDistinctBarcodes(
+            itemCode,
+            payload.item.barcode,
+            payload.item.barcodes,
+            storedRedisBarcodes,
+            existingProduct?.barcode,
+            existingProduct?.barcodes,
+            isDistinctBarcode(queryCode, itemCode) ? queryCode : undefined,
+          );
+          if (
+            mergedBarcodes.length > 0 &&
+            mergedBarcodes.some((bc) => !storedRedisBarcodes.includes(bc))
+          ) {
+            await registerItemBarcodesInRedis(itemCode, mergedBarcodes);
+          }
+
+          const finalItem: CatalogItem = {
+            ...payload.item,
+            itemCode,
+            barcode: mergedBarcodes[0],
+            barcodes: mergedBarcodes.length > 0 ? mergedBarcodes : undefined,
+          };
+
+          const parsedPrice = Number(finalItem.promoPrice || finalItem.sellingPrice || 0);
+          const parsedQty = Number(finalItem.shop || 0);
           await saveCollectionItem('products', {
-            id: payload.item.itemCode,
-            code: payload.item.itemCode,
-            barcode: payload.item.barcode,
-            name: payload.item.itemName || payload.item.itemCode,
-            category: payload.item.department || undefined,
+            id: finalItem.itemCode,
+            code: finalItem.itemCode,
+            barcode: finalItem.barcode,
+            barcodes: finalItem.barcodes,
+            name: finalItem.itemName || finalItem.itemCode,
+            category: finalItem.department || undefined,
             price: Number.isFinite(parsedPrice) ? parsedPrice : undefined,
             quantity: Number.isFinite(parsedQty) ? parsedQty : undefined,
             storeBranch: activeShopBranch || undefined,
@@ -612,17 +746,22 @@ export async function createExpressApp(options?: {
           if (activeShopBranch) {
             await recordShopLookupDetail({
               storeBranch: activeShopBranch,
-              itemCode: payload.item.itemCode,
-              itemName: payload.item.itemName,
+              itemCode: finalItem.itemCode,
+              itemName: finalItem.itemName,
               barcode:
-                payload.item.barcode ||
-                (queryCode !== payload.item.itemCode ? queryCode : undefined),
-              sellingPrice: payload.item.promoPrice || payload.item.sellingPrice,
-              shopQty: payload.item.shop,
+                finalItem.barcode ||
+                (queryCode !== finalItem.itemCode ? queryCode : undefined),
+              sellingPrice: finalItem.promoPrice || finalItem.sellingPrice,
+              shopQty: finalItem.shop,
               dataSource: payload.dataSource ?? 'live',
               username: activeUsername,
             });
           }
+          res.json({
+            ...payload,
+            item: finalItem,
+          });
+          return;
         }
         res.json(payload);
       };
@@ -671,12 +810,21 @@ export async function createExpressApp(options?: {
         }
       }
 
-      const redisProduct = await getCollectionItem('products', mappedItemCode || queryCode);
-      if (redisProduct && upstreamResult.status === 'upstream_error') {
+      const canFallbackToStoredCatalog =
+        upstreamResult.status === 'upstream_error' ||
+        (upstreamResult.status === 'not_found' && Boolean(mappedItemCode));
+
+      const redisProduct = await findProductByCodeOrBarcodeInRedis(mappedItemCode || queryCode);
+      if (redisProduct) {
+        const productCode = normalizeCode(redisProduct.code || redisProduct.id);
+        if (isDistinctBarcode(queryCode, productCode)) {
+          await registerItemBarcodesInRedis(productCode, [queryCode]);
+        }
         const productAsItem: CatalogItem = {
-          itemCode: redisProduct.code || redisProduct.id,
+          itemCode: productCode,
           itemName: redisProduct.name || redisProduct.title || redisProduct.id,
           barcode: redisProduct.barcode,
+          barcodes: redisProduct.barcodes,
           sellingPrice: redisProduct.price !== undefined ? String(redisProduct.price) : '',
           promoPrice: '',
           department: redisProduct.category || '',
@@ -703,18 +851,28 @@ export async function createExpressApp(options?: {
       }
 
       const fallbackItem = findInBundledCatalog(queryCode, mappedItemCode);
-      if (fallbackItem && upstreamResult.status === 'upstream_error') {
-        await recordAndRespond({
-          status: 'found',
-          queryCode,
-          sourceUrl: PUBLIC_SOURCE_LABEL,
-          upstreamStatus: upstreamResult.upstreamStatus,
-          item: await enrichItemWithBarcodes(fallbackItem),
-          message: upstreamResult.message,
-          checkedAt,
-          dataSource: 'database',
-        });
-        return;
+      if (fallbackItem) {
+        const fallbackStoredBarcodes = await getItemBarcodesFromRedis(fallbackItem.itemCode);
+        if (
+          canFallbackToStoredCatalog ||
+          isDistinctBarcode(queryCode, fallbackItem.itemCode) ||
+          fallbackStoredBarcodes.length > 0
+        ) {
+          if (isDistinctBarcode(queryCode, fallbackItem.itemCode)) {
+            await registerItemBarcodesInRedis(fallbackItem.itemCode, [queryCode]);
+          }
+          await recordAndRespond({
+            status: 'found',
+            queryCode,
+            sourceUrl: PUBLIC_SOURCE_LABEL,
+            upstreamStatus: upstreamResult.upstreamStatus,
+            item: await enrichItemWithBarcodes(fallbackItem),
+            message: upstreamResult.message,
+            checkedAt,
+            dataSource: 'database',
+          });
+          return;
+        }
       }
 
       res.json(upstreamResult);
@@ -899,8 +1057,12 @@ export async function createExpressApp(options?: {
               : typeof rawVal === 'string'
                 ? [rawVal]
                 : [];
-            if (candidates.length > 0 && (await registerItemBarcodesInRedis(itemCode, candidates))) {
-              linkedCount += 1;
+            if (candidates.length > 0) {
+              const registered = await registerItemBarcodesInRedis(itemCode, candidates);
+              if (registered) {
+                linkedCount += 1;
+              }
+              await syncProductRecordBarcodes(itemCode, candidates);
             }
           }
         }

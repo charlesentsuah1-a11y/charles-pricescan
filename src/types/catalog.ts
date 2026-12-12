@@ -256,6 +256,7 @@ export interface AppEntityRecord {
   name?: string;
   code?: string;
   barcode?: string;
+  barcodes?: string[];
   category?: string;
   amount?: number;
   price?: number;
