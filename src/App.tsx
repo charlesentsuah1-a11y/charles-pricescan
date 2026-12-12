@@ -187,8 +187,7 @@ export default function App() {
 
   const isApprovedSession = Boolean(
     currentUser &&
-      currentUser.status !== 'suspended' &&
-      currentUser.status !== 'rejected' &&
+      currentUser.status === 'approved' &&
       authToken,
   );
   const textScale = SCALE_STEPS[scaleIndex] ?? 1;
@@ -312,8 +311,7 @@ export default function App() {
           bootstrapEpoch === authEpochRef.current &&
           data.token &&
           data.user &&
-          data.user.status !== 'suspended' &&
-          data.user.status !== 'rejected'
+          data.user.status === 'approved'
         ) {
           hasRecordedSessionUseRef.current = true;
           authTokenRef.current = data.token;

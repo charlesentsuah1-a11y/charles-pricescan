@@ -203,7 +203,14 @@ export function AuthGate({
         return;
       }
       if (!res.ok || !data.token || !data.user) {
-        setErrorMsg(data.message || 'Invalid email or password');
+        if (data.status === 'pending') {
+          setInfoMsg(
+            data.message ||
+              'Your account is pending system administrator approval. You will be able to sign in once approved.',
+          );
+        } else {
+          setErrorMsg(data.message || 'Invalid email or password');
+        }
         return;
       }
       onAuthenticated(data.token, data.user);
@@ -261,8 +268,26 @@ export function AuthGate({
         setErrorMsg(`Server signup endpoint returned HTTP ${res.status}.`);
         return;
       }
-      if (!res.ok || !data.token || !data.user) {
+      if (!res.ok) {
         setErrorMsg(data.message || 'Could not complete registration.');
+        return;
+      }
+      if (data.status === 'pending' || !data.token || !data.user) {
+        const submittedEmail = signupEmail.trim();
+        setSignupName('');
+        setSignupEmail('');
+        setSignupBranchSelection('');
+        setSignupCustomBranch('');
+        setSignupPassword('');
+        setSignupConfirmPassword('');
+        if (submittedEmail) {
+          setLoginEmail(submittedEmail);
+        }
+        switchMode('login');
+        setInfoMsg(
+          data.message ||
+            'Signup submitted for system administrator approval. You will be able to sign in once an administrator approves your account.',
+        );
         return;
       }
       onAuthenticated(data.token, data.user);
@@ -745,7 +770,7 @@ export function AuthGate({
                       Create Account
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-500">
-                      Create your Demaadi account to start right away.
+                      Create your Demaadi account. Access requires system administrator approval.
                     </p>
                   </div>
                   <button

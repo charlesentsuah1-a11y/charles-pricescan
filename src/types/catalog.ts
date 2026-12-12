@@ -202,6 +202,7 @@ export interface AuthMessageResponse {
   message: string;
   bootstrapRequired?: boolean;
   status?: UserStatus;
+  user?: AuthUser;
   existingAccount?: boolean;
   emailSent?: boolean;
   adminResetRequested?: boolean;

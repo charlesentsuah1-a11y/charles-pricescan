@@ -4,7 +4,6 @@ import {
   type RedisUserRecord,
   SESSION_TTL_SECONDS,
   checkRedisRateLimit,
-  countUsers,
   createSession,
   deleteSession,
   deleteUserRecord,
@@ -387,14 +386,16 @@ export async function requireApprovedUser(
       return;
     }
 
-    if (user.status === 'suspended' || user.status === 'rejected') {
+    if (user.status !== 'approved') {
       res.status(403).json({
         ok: false,
         status: user.status,
         message:
-          user.status === 'suspended'
-            ? 'Your account has been suspended by the administrator.'
-            : 'Your account access was revoked by the administrator.',
+          user.status === 'pending'
+            ? 'Your account is pending system administrator approval.'
+            : user.status === 'suspended'
+              ? 'Your account has been suspended by the administrator.'
+              : 'Your account access was revoked by the administrator.',
       });
       return;
     }
@@ -504,8 +505,13 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      const existingCount = await countUsers();
-      const role: UserRole = existingCount === 0 ? 'admin' : 'user';
+      const allUsers = await listAllUsers();
+      const hasApprovedAdmin = allUsers.some(
+        (u) => u.role === 'admin' && u.status === 'approved',
+      );
+      const isBootstrapAdmin = allUsers.length === 0 && !hasApprovedAdmin;
+      const role: UserRole = isBootstrapAdmin ? 'admin' : 'user';
+      const status: UserStatus = isBootstrapAdmin ? 'approved' : 'pending';
       const username = await resolveUniqueUsername(email, rawUsername);
       const storeBranch = rawBranch ? await registerKnownBranch(rawBranch) : undefined;
       const now = new Date().toISOString();
@@ -519,21 +525,31 @@ export function createAuthRouter(): express.Router {
         storeBranch: storeBranch || undefined,
         passwordHash: hashPassword(password),
         role,
-        status: 'approved',
+        status,
         createdAt: now,
         updatedAt: now,
-        lastLoginAt: now,
-        lastUsedAt: now,
-        signInCount: 1,
-        useCount: 1,
+        lastLoginAt: status === 'approved' ? now : undefined,
+        lastUsedAt: status === 'approved' ? now : undefined,
+        signInCount: status === 'approved' ? 1 : 0,
+        useCount: status === 'approved' ? 1 : 0,
       };
 
       const savedUser = await saveNewUser(newUser);
+      await recordConnectedDeviceInRedis(extractClientDeviceInfo(req), savedUser);
+
+      if (savedUser.status !== 'approved') {
+        res.status(201).json({
+          ok: true,
+          status: savedUser.status,
+          user: toPublicUser(savedUser),
+          message:
+            'Signup submitted for system administrator approval. You will be able to sign in once an administrator approves your account.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
       const {token, expiresAt} = await createSession(savedUser.email);
-      await Promise.all([
-        recordConnectedDeviceInRedis(extractClientDeviceInfo(req), savedUser),
-        recordAppUsageEvent(savedUser.email, 'signin', 1, 0),
-      ]);
+      await recordAppUsageEvent(savedUser.email, 'signin', 1, 0);
 
       setSessionCookie(req, res, token);
       res.status(201).json({
@@ -582,14 +598,16 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (user.status === 'suspended' || user.status === 'rejected') {
+      if (user.status !== 'approved') {
         res.status(403).json({
           ok: false,
           status: user.status,
           message:
-            user.status === 'suspended'
-              ? 'Your account has been suspended. Please contact the administrator.'
-              : 'Your account access was cancelled by the administrator.',
+            user.status === 'pending'
+              ? 'Your account is pending system administrator approval. Please wait for the administrator to approve your access.'
+              : user.status === 'suspended'
+                ? 'Your account has been suspended. Please contact the administrator.'
+                : 'Your account access was cancelled by the administrator.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -597,7 +615,7 @@ export function createAuthRouter(): express.Router {
       const now = new Date().toISOString();
       const updatedUser = await updateExistingUser(user, {
         ...user,
-        status: 'approved',
+        status: user.status,
         adminResetRequested: false,
         adminResetRequestedAt: undefined,
         resetRequestNote: undefined,
@@ -665,8 +683,7 @@ export function createAuthRouter(): express.Router {
       if (
         user &&
         !isEnvManagedAdminRecord(user) &&
-        user.status !== 'suspended' &&
-        user.status !== 'rejected'
+        user.status === 'approved'
       ) {
         const now = new Date().toISOString();
         await updateExistingUser(user, {
@@ -735,8 +752,7 @@ export function createAuthRouter(): express.Router {
       const isCodeValid = Boolean(
         user &&
           !isEnvManagedAdminRecord(user) &&
-          user.status !== 'suspended' &&
-          user.status !== 'rejected' &&
+          user.status === 'approved' &&
           user.recoveryCodeHash &&
           Number.isFinite(expiresMs) &&
           expiresMs > Date.now() &&
@@ -755,7 +771,7 @@ export function createAuthRouter(): express.Router {
       const updatedUser = await updateExistingUser(user, {
         ...user,
         passwordHash: hashPassword(newPassword),
-        status: 'approved',
+        status: user.status,
         adminResetRequested: false,
         adminResetRequestedAt: undefined,
         resetRequestNote: undefined,
@@ -814,16 +830,18 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (user.status === 'suspended' || user.status === 'rejected') {
+      if (user.status !== 'approved') {
         await deleteSession(token);
         clearSessionCookie(req, res);
         res.status(403).json({
           ok: false,
           status: user.status,
           message:
-            user.status === 'suspended'
-              ? 'Your account has been suspended by the administrator.'
-              : 'Your account access was cancelled by the administrator.',
+            user.status === 'pending'
+              ? 'Your account is pending system administrator approval.'
+              : user.status === 'suspended'
+                ? 'Your account has been suspended by the administrator.'
+                : 'Your account access was cancelled by the administrator.',
         });
         return;
       }
