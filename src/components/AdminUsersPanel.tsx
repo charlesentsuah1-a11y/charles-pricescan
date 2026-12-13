@@ -10,6 +10,8 @@ import {
   Copy,
   CreditCard,
   Edit3,
+  Eye,
+  EyeOff,
   KeyRound,
   RefreshCw,
   RotateCcw,
@@ -107,6 +109,7 @@ export function AdminUsersPanel({
   const [addUsername, setAddUsername] = useState('');
   const [addEmail, setAddEmail] = useState('');
   const [addPassword, setAddPassword] = useState('');
+  const [showAddPassword, setShowAddPassword] = useState(false);
   const [addRole, setAddRole] = useState<UserRole>('user');
   const [addStatus, setAddStatus] = useState<UserStatus>('approved');
   const [isCreatingUser, setIsCreatingUser] = useState(false);
@@ -124,6 +127,7 @@ export function AdminUsersPanel({
   // Password reset & one-time recovery code inline state
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
   const [generatedRecovery, setGeneratedRecovery] = useState<{
     userId: string;
     code: string;
@@ -830,15 +834,26 @@ export function AdminUsersPanel({
                 placeholder="Email (required)"
                 className="min-h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
               />
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={addPassword}
-                onChange={(e) => setAddPassword(e.target.value)}
-                placeholder="Initial password (min 8 chars)"
-                className="min-h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type={showAddPassword ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  value={addPassword}
+                  onChange={(e) => setAddPassword(e.target.value)}
+                  placeholder="Initial password (min 8 chars)"
+                  className="min-h-10 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAddPassword((prev) => !prev)}
+                  aria-label={showAddPassword ? 'Hide initial password' : 'Show initial password'}
+                  title={showAddPassword ? 'Hide password' : 'Show password'}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
+                >
+                  {showAddPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
               <select
                 value={addRole}
                 onChange={(e) => setAddRole(e.target.value as UserRole)}
@@ -1428,15 +1443,30 @@ export function AdminUsersPanel({
                         onSubmit={(e) => void handleSetDirectPassword(e, u)}
                         className="flex flex-wrap items-center gap-2"
                       >
-                        <input
-                          type="password"
-                          minLength={8}
-                          required
-                          value={resetPasswordValue}
-                          onChange={(e) => setResetPasswordValue(e.target.value)}
-                          placeholder="Set new temporary password (min 8 chars)"
-                          className="min-h-9 min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
-                        />
+                        <div className="flex min-w-[200px] flex-1 items-center gap-1.5">
+                          <input
+                            type={showResetPassword ? 'text' : 'password'}
+                            minLength={8}
+                            required
+                            value={resetPasswordValue}
+                            onChange={(e) => setResetPasswordValue(e.target.value)}
+                            placeholder="Set new temporary password (min 8 chars)"
+                            className="min-h-9 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowResetPassword((prev) => !prev)}
+                            aria-label={showResetPassword ? 'Hide temporary password' : 'Show temporary password'}
+                            title={showResetPassword ? 'Hide password' : 'Show password'}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-700 transition-colors hover:bg-slate-100"
+                          >
+                            {showResetPassword ? (
+                              <EyeOff className="h-4 w-4" />
+                            ) : (
+                              <Eye className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
                         <button
                           type="submit"
                           className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-[#C8161D] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#a91218]"

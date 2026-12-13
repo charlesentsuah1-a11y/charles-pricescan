@@ -578,7 +578,7 @@ export function AuthGate({
               <img
                 src="/demaadi-logo.png"
                 alt="Demaadi logo"
-                className="h-10 w-10 rounded-2xl object-cover shadow-sm ring-1 ring-slate-200/80 sm:h-14 sm:w-14"
+                className="h-20 w-20 rounded-2xl object-cover shadow-sm ring-1 ring-slate-200/80 sm:h-28 sm:w-28"
               />
             </div>
 
@@ -652,7 +652,7 @@ export function AuthGate({
                   <label className="mb-0.5 block text-xs font-bold text-slate-700">
                     Password
                   </label>
-                  <div className="relative">
+                  <div className="flex items-center gap-1.5">
                     <input
                       type={showPassword ? 'text' : 'password'}
                       required
@@ -660,13 +660,14 @@ export function AuthGate({
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
                       placeholder="Enter password"
-                      className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 py-1.5 pr-11 pl-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      className="min-h-10 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword((prev) => !prev)}
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70"
+                      title={showPassword ? 'Hide password' : 'Show password'}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D]"
                     >
                       {showPassword ? (
                         <EyeOff className="h-4 w-4" />
@@ -881,7 +882,7 @@ export function AuthGate({
                         <label className="mb-0.5 block text-xs font-bold text-slate-700">
                           New Password (8+)
                         </label>
-                        <div className="relative">
+                        <div className="flex items-center gap-1.5">
                           <input
                             type={showPassword ? 'text' : 'password'}
                             required
@@ -890,18 +891,19 @@ export function AuthGate({
                             value={recoverNewPassword}
                             onChange={(e) => setRecoverNewPassword(e.target.value)}
                             placeholder="New password"
-                            className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 py-1.5 pr-9 pl-2.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                            className="min-h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
                           />
                           <button
                             type="button"
                             onClick={() => setShowPassword((prev) => !prev)}
                             aria-label={showPassword ? 'Hide password' : 'Show password'}
-                            className="absolute top-1/2 right-1 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70"
+                            title={showPassword ? 'Hide password' : 'Show password'}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
                           >
                             {showPassword ? (
-                              <EyeOff className="h-3.5 w-3.5" />
+                              <EyeOff className="h-4 w-4" />
                             ) : (
-                              <Eye className="h-3.5 w-3.5" />
+                              <Eye className="h-4 w-4" />
                             )}
                           </button>
                         </div>
@@ -911,16 +913,31 @@ export function AuthGate({
                         <label className="mb-0.5 block text-xs font-bold text-slate-700">
                           Confirm Password
                         </label>
-                        <input
-                          type={showPassword ? 'text' : 'password'}
-                          required
-                          minLength={8}
-                          autoComplete="new-password"
-                          value={recoverConfirmPassword}
-                          onChange={(e) => setRecoverConfirmPassword(e.target.value)}
-                          placeholder="Confirm"
-                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
-                        />
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            minLength={8}
+                            autoComplete="new-password"
+                            value={recoverConfirmPassword}
+                            onChange={(e) => setRecoverConfirmPassword(e.target.value)}
+                            placeholder="Confirm"
+                            className="min-h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            aria-label={showPassword ? 'Hide confirm password' : 'Show confirm password'}
+                            title={showPassword ? 'Hide password' : 'Show password'}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
+                          >
+                            {showPassword ? (
+                              <EyeOff className="h-4 w-4" />
+                            ) : (
+                              <Eye className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -1036,7 +1053,7 @@ export function AuthGate({
                     <label className="mb-0.5 block text-xs font-bold text-slate-700">
                       Password (8+)
                     </label>
-                    <div className="relative">
+                    <div className="flex items-center gap-1.5">
                       <input
                         type={showPassword ? 'text' : 'password'}
                         required
@@ -1045,18 +1062,19 @@ export function AuthGate({
                         value={signupPassword}
                         onChange={(e) => setSignupPassword(e.target.value)}
                         placeholder="Password"
-                        className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 py-1.5 pr-9 pl-2.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                        className="min-h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((prev) => !prev)}
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute top-1/2 right-1 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70"
+                        title={showPassword ? 'Hide password' : 'Show password'}
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
                       >
                         {showPassword ? (
-                          <EyeOff className="h-3.5 w-3.5" />
+                          <EyeOff className="h-4 w-4" />
                         ) : (
-                          <Eye className="h-3.5 w-3.5" />
+                          <Eye className="h-4 w-4" />
                         )}
                       </button>
                     </div>
@@ -1066,16 +1084,31 @@ export function AuthGate({
                     <label className="mb-0.5 block text-xs font-bold text-slate-700">
                       Confirm
                     </label>
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      minLength={8}
-                      autoComplete="new-password"
-                      value={signupConfirmPassword}
-                      onChange={(e) => setSignupConfirmPassword(e.target.value)}
-                      placeholder="Re-enter"
-                      className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
-                    />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        autoComplete="new-password"
+                        value={signupConfirmPassword}
+                        onChange={(e) => setSignupConfirmPassword(e.target.value)}
+                        placeholder="Re-enter"
+                        className="min-h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide confirm password' : 'Show confirm password'}
+                        title={showPassword ? 'Hide password' : 'Show password'}
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
