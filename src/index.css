@@ -66,10 +66,32 @@
 }
 
 .viewfinder-height {
-  height: 24vh;
-  height: 24dvh;
-  min-height: 150px;
-  max-height: 30dvh;
+  height: 19vh;
+  height: 19dvh;
+  min-height: 120px;
+  max-height: 25dvh;
+}
+
+/* 2x default text scale across the app, dynamically controlled by settings (--app-text-scale) */
+.app-scaled-surface {
+  --text-xs: calc(clamp(1.02rem, 3.1vw, 1.5rem) * var(--app-text-scale, 1));
+  --text-sm: calc(clamp(1.14rem, 3.5vw, 1.75rem) * var(--app-text-scale, 1));
+  --text-base: calc(clamp(1.28rem, 4.1vw, 2rem) * var(--app-text-scale, 1));
+  --text-lg: calc(clamp(1.45rem, 4.6vw, 2.25rem) * var(--app-text-scale, 1));
+  --text-xl: calc(clamp(1.65rem, 5.2vw, 2.5rem) * var(--app-text-scale, 1));
+  --text-2xl: calc(clamp(1.85rem, 5.8vw, 3rem) * var(--app-text-scale, 1));
+  --text-3xl: calc(clamp(2.05rem, 6.5vw, 3.75rem) * var(--app-text-scale, 1));
+}
+
+/* Preserve previously reversed compact receipt page font sizes at 1x while still controlled by settings */
+.receipt-standard-scale {
+  --text-xs: calc(0.75rem * var(--app-text-scale, 1));
+  --text-sm: calc(0.875rem * var(--app-text-scale, 1));
+  --text-base: calc(1rem * var(--app-text-scale, 1));
+  --text-lg: calc(1.125rem * var(--app-text-scale, 1));
+  --text-xl: calc(1.25rem * var(--app-text-scale, 1));
+  --text-2xl: calc(1.5rem * var(--app-text-scale, 1));
+  --text-3xl: calc(1.875rem * var(--app-text-scale, 1));
 }
 
 @media (min-width: 1024px) {

@@ -19,6 +19,9 @@ import {
   isAppCollectionName,
   isDistinctBarcode,
   listCollectionItems,
+  listKnownBranches,
+  listReceiptDepartmentsFromRedis,
+  listStockReceiptsFromRedis,
   pushScanHistoryEntry,
   recordAppUsageEvent,
   recordOfflineShopLookups,
@@ -27,6 +30,7 @@ import {
   registerItemBarcodesInRedis,
   resolveMappedItemCodeFromRedis,
   saveCollectionItem,
+  saveStockReceiptInRedis,
 } from './lib/redis.ts';
 import {
   type AuthenticatedRequest,
@@ -34,6 +38,11 @@ import {
   isTrustedOriginUrl,
   requireApprovedUser,
 } from './server/auth.ts';
+import {
+  mergeDepartmentOptions,
+  normalizeDepartmentLabel,
+} from './src/constants/departments.ts';
+import {resolveKnownOrCustomBranch} from './src/constants/storeBranches.ts';
 import type {
   AppEntityRecord,
   BarcodeSyncResponse,
@@ -41,6 +50,8 @@ import type {
   CatalogSeedPayload,
   LookupResponse,
   ScanHistoryEntry,
+  StockReceiptRecord,
+  StoreDepartmentActivity,
   SyncStatusResponse,
 } from './src/types/catalog.ts';
 
@@ -673,6 +684,273 @@ export async function createExpressApp(options?: {
       next(err);
     }
   });
+
+  // --- Stock Receipts & Expiry Tracking in Redis (Store-wise & Department-wise) ---
+
+  const DATE_YYYY_MM_DD = /^\d{4}-\d{2}-\d{2}$/;
+
+  app.get('/api/stock-receipts', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const user = req.authUser!;
+      const isAdmin = user.role === 'admin';
+      const userBranch = resolveKnownOrCustomBranch(user.storeBranch || '');
+      const requestedBranch = resolveKnownOrCustomBranch(
+        typeof req.query.branch === 'string'
+          ? req.query.branch
+          : typeof req.query.store === 'string'
+            ? req.query.store
+            : '',
+      );
+      const requestedDepartment = normalizeDepartmentLabel(
+        typeof req.query.department === 'string' ? req.query.department : '',
+      );
+
+      if (
+        !isAdmin &&
+        requestedBranch &&
+        (!userBranch || requestedBranch.toLowerCase() !== userBranch.toLowerCase())
+      ) {
+        res.status(403).json({
+          ok: false,
+          message:
+            'Access restricted: store staff can only view stock receipts and reports for their own store.',
+        });
+        return;
+      }
+
+      const [allReceipts, allBranches, knownDepartments] = await Promise.all([
+        listStockReceiptsFromRedis(),
+        listKnownBranches(),
+        listReceiptDepartmentsFromRedis(),
+      ]);
+
+      if (!isAdmin && !userBranch) {
+        res.json({
+          ok: true,
+          receipts: [],
+          branches: [],
+          departments: knownDepartments,
+          activities: [],
+        });
+        return;
+      }
+
+      const branchScope = isAdmin ? requestedBranch : userBranch;
+      const normBranchScope = branchScope.trim().toLowerCase();
+
+      const receivedFrom =
+        typeof req.query.receivedFrom === 'string' && DATE_YYYY_MM_DD.test(req.query.receivedFrom)
+          ? req.query.receivedFrom
+          : '';
+      const receivedTo =
+        typeof req.query.receivedTo === 'string' && DATE_YYYY_MM_DD.test(req.query.receivedTo)
+          ? req.query.receivedTo
+          : '';
+      const expiryFrom =
+        typeof req.query.expiryFrom === 'string' && DATE_YYYY_MM_DD.test(req.query.expiryFrom)
+          ? req.query.expiryFrom
+          : '';
+      const expiryTo =
+        typeof req.query.expiryTo === 'string' && DATE_YYYY_MM_DD.test(req.query.expiryTo)
+          ? req.query.expiryTo
+          : '';
+      const itemFilter =
+        typeof req.query.item === 'string' ? req.query.item.trim().toUpperCase() : '';
+
+      const storeScopedReceipts = allReceipts.filter((rec: StockReceiptRecord) => {
+        const recBranch = resolveKnownOrCustomBranch(rec.storeBranch || '').toLowerCase();
+        if (!isAdmin) {
+          return Boolean(recBranch) && recBranch === normBranchScope;
+        }
+        if (normBranchScope) {
+          return recBranch === normBranchScope;
+        }
+        return true;
+      });
+
+      const normDeptFilter = requestedDepartment.toLowerCase();
+      const filtered = storeScopedReceipts.filter((rec: StockReceiptRecord) => {
+        if (normDeptFilter) {
+          const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
+          if (recDept !== normDeptFilter) return false;
+        }
+        if (receivedFrom && rec.receivedDate < receivedFrom) return false;
+        if (receivedTo && rec.receivedDate > receivedTo) return false;
+        if (expiryFrom && rec.expiryDate < expiryFrom) return false;
+        if (expiryTo && rec.expiryDate > expiryTo) return false;
+        if (itemFilter) {
+          const codeMatch = rec.itemCode.toUpperCase().includes(itemFilter);
+          const nameMatch = rec.itemName.toUpperCase().includes(itemFilter);
+          const bcMatch = (rec.barcode || '').toUpperCase().includes(itemFilter);
+          if (!codeMatch && !nameMatch && !bcMatch) return false;
+        }
+        return true;
+      });
+
+      const activityMap = new Map<string, StoreDepartmentActivity>();
+      for (const rec of filtered) {
+        const storeLabel = resolveKnownOrCustomBranch(rec.storeBranch || '') || 'Unassigned';
+        const deptLabel = normalizeDepartmentLabel(rec.department) || 'GENERAL';
+        const key = `${storeLabel.toLowerCase()}::${deptLabel.toLowerCase()}`;
+        const cur = activityMap.get(key) ?? {
+          storeBranch: storeLabel,
+          department: deptLabel,
+          receiptCount: 0,
+          totalCartons: 0,
+          totalQty: 0,
+          lastReceivedDate: rec.receivedDate,
+          lastUpdatedAt: rec.updatedAt || rec.createdAt,
+        };
+        const cartonsVal =
+          typeof rec.cartons === 'number' && rec.cartons > 0 ? rec.cartons : rec.quantity;
+        cur.receiptCount += 1;
+        cur.totalCartons = Math.round((cur.totalCartons + cartonsVal) * 1000) / 1000;
+        cur.totalQty = Math.round(((cur.totalQty || 0) + rec.quantity) * 1000) / 1000;
+        if (rec.receivedDate > cur.lastReceivedDate) cur.lastReceivedDate = rec.receivedDate;
+        if ((rec.updatedAt || rec.createdAt) > cur.lastUpdatedAt) {
+          cur.lastUpdatedAt = rec.updatedAt || rec.createdAt;
+        }
+        activityMap.set(key, cur);
+      }
+
+      const departments = mergeDepartmentOptions(
+        knownDepartments,
+        storeScopedReceipts.map((r) => r.department || 'GENERAL'),
+      );
+      const branches = isAdmin ? allBranches : userBranch ? [userBranch] : [];
+
+      res.json({
+        ok: true,
+        receipts: filtered,
+        branches,
+        departments,
+        activities: Array.from(activityMap.values()).sort(
+          (a, b) =>
+            a.storeBranch.localeCompare(b.storeBranch) || a.department.localeCompare(b.department),
+        ),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/stock-receipts', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const user = req.authUser!;
+      const isAdmin = user.role === 'admin';
+      const userBranch = resolveKnownOrCustomBranch(user.storeBranch || '');
+
+      if (!isAdmin && !userBranch) {
+        res.status(403).json({
+          ok: false,
+          message: 'Your account must be assigned to a store before recording stock receipts.',
+        });
+        return;
+      }
+
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const department = normalizeDepartmentLabel(body.department);
+      const itemCode =
+        typeof body.itemCode === 'string' ? body.itemCode.trim().toUpperCase().slice(0, 64) : '';
+      const itemName =
+        typeof body.itemName === 'string' ? body.itemName.trim().slice(0, 200) : '';
+      const rawBarcode =
+        typeof body.barcode === 'string' ? body.barcode.trim().toUpperCase().slice(0, 64) : '';
+      const quantity = Number(body.quantity ?? body.qty);
+      const hasExplicitCartons =
+        body.cartons !== undefined && body.cartons !== null && String(body.cartons).trim() !== '';
+      const cartons = hasExplicitCartons ? Number(body.cartons) : quantity;
+      const receivedDate =
+        typeof body.receivedDate === 'string' ? body.receivedDate.trim() : '';
+      const expiryDate = typeof body.expiryDate === 'string' ? body.expiryDate.trim() : '';
+
+      const effectiveBranch = isAdmin
+        ? resolveKnownOrCustomBranch(body.storeBranch) || userBranch || 'Head Office'
+        : userBranch;
+
+      if (!department) {
+        res.status(400).json({
+          ok: false,
+          message: 'Select a department before recording stock receipts.',
+        });
+        return;
+      }
+      if (!itemCode || !BARCODE_PATTERN.test(itemCode)) {
+        res.status(400).json({ok: false, message: 'Scan or enter a valid item code.'});
+        return;
+      }
+      if (!itemName) {
+        res.status(400).json({ok: false, message: 'Item description is required.'});
+        return;
+      }
+      if (rawBarcode && !BARCODE_PATTERN.test(rawBarcode)) {
+        res.status(400).json({ok: false, message: 'Invalid barcode format.'});
+        return;
+      }
+      if (!Number.isFinite(cartons) || cartons <= 0 || cartons > 1_000_000) {
+        res.status(400).json({
+          ok: false,
+          message: 'Enter a valid number of cartons greater than 0.',
+        });
+        return;
+      }
+      if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 10_000_000) {
+        res.status(400).json({
+          ok: false,
+          message: 'Enter a valid Qty greater than 0.',
+        });
+        return;
+      }
+      if (!DATE_YYYY_MM_DD.test(receivedDate)) {
+        res.status(400).json({ok: false, message: 'Valid receipt date (YYYY-MM-DD) is required.'});
+        return;
+      }
+      if (!DATE_YYYY_MM_DD.test(expiryDate)) {
+        res.status(400).json({ok: false, message: 'Valid expiry date (YYYY-MM-DD) is required.'});
+        return;
+      }
+
+      if (rawBarcode && isDistinctBarcode(rawBarcode, itemCode)) {
+        await registerItemBarcodesInRedis(itemCode, [rawBarcode]);
+        await syncProductRecordBarcodes(itemCode, [rawBarcode]);
+      }
+
+      const receipt = await saveStockReceiptInRedis({
+        itemCode,
+        itemName,
+        barcode: rawBarcode && isDistinctBarcode(rawBarcode, itemCode) ? rawBarcode : undefined,
+        department,
+        cartons: Math.round(cartons * 1000) / 1000,
+        quantity: Math.round(quantity * 1000) / 1000,
+        receivedDate,
+        expiryDate,
+        storeBranch: effectiveBranch,
+        receivedBy: user.email,
+        receivedByName: user.fullName || user.username,
+      });
+
+      res.status(201).json({ok: true, receipt});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const blockImmutableStockReceiptMutation = (
+    _req: AuthenticatedRequest,
+    res: express.Response,
+  ) => {
+    res.status(403).json({
+      ok: false,
+      message: 'Saved stock receipts cannot be edited or deleted once saved.',
+    });
+  };
+
+  app.put('/api/stock-receipts/:id', requireApprovedUser, blockImmutableStockReceiptMutation);
+  app.patch('/api/stock-receipts/:id', requireApprovedUser, blockImmutableStockReceiptMutation);
+  app.delete('/api/stock-receipts/:id', requireApprovedUser, blockImmutableStockReceiptMutation);
 
   // --- Catalog Lookup & Barcodes (backed by Upstash Redis) ---
 

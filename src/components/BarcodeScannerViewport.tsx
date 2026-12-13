@@ -713,7 +713,7 @@ export function BarcodeScannerViewport({
         {/* Top Bar Status & Viewfinder Controls */}
         <div className="pointer-events-none absolute inset-x-2.5 top-2 z-10 flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <span className="inline-block truncate rounded-lg bg-[#040D1E]/75 px-2 py-0.5 text-[11px] font-semibold text-white backdrop-blur-sm">
+            <span className="inline-block truncate rounded-lg bg-[#040D1E]/75 px-2 py-0.5 text-xs leading-tight font-semibold text-white backdrop-blur-sm">
               {isScanning
                 ? 'Scanning barcode...'
                 : isStreamActive && isPreviewEnabled
@@ -847,10 +847,10 @@ export function BarcodeScannerViewport({
                 isScanning ? 'text-red-400' : 'text-slate-300'
               }`}
             />
-            <p className="font-display text-sm font-bold text-white sm:text-base">
+            <p className="font-display text-base leading-tight font-bold text-white">
               {isScanning ? 'Scanner Listening' : 'Barcode Scanner Ready'}
             </p>
-            <p className="mt-0.5 line-clamp-1 max-w-xs text-[11px] text-slate-300 sm:text-xs">
+            <p className="mt-0.5 line-clamp-1 max-w-xs text-xs text-slate-300">
               {previewError || 'Press Scan or enter item code below'}
             </p>
             {previewError && isPreviewEnabled && (
@@ -867,7 +867,7 @@ export function BarcodeScannerViewport({
       </div>
 
       {/* Catalog Query Input + Lookup Button */}
-      <form onSubmit={onSubmitLookup} className="mt-2 flex shrink-0 items-center gap-2 sm:mt-3 sm:gap-2.5">
+      <form onSubmit={onSubmitLookup} className="mt-1.5 flex shrink-0 items-center gap-2 sm:mt-3 sm:gap-2.5">
         <input
           ref={inputRef}
           id="catalog-item-query"
@@ -890,13 +890,13 @@ export function BarcodeScannerViewport({
           autoCapitalize="characters"
           spellCheck={false}
           aria-label="Item code or barcode query box"
-          className="h-10 min-w-0 flex-1 rounded-xl border border-[#1F2C44] bg-[#050E20] px-3 font-mono text-sm font-semibold text-white placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:h-[46px] sm:px-3.5"
+          className="min-h-11 min-w-0 flex-1 rounded-xl border border-[#1F2C44] bg-[#050E20] px-3 py-1.5 font-mono text-sm font-semibold text-white placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:min-h-[48px] sm:px-3.5"
         />
 
         <button
           type="submit"
           disabled={isLoading}
-          className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#1B263B] px-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#25334F] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0 sm:h-[46px] sm:gap-2 sm:px-4"
+          className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#1B263B] px-3.5 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-[#25334F] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0 sm:min-h-[48px] sm:gap-2 sm:px-4"
         >
           {isLoading ? (
             <Loader2 className="h-4 w-4 animate-spin" />

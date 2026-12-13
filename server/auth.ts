@@ -7,6 +7,7 @@ import {
   createSession,
   deleteSession,
   deleteUserRecord,
+  evaluateUserTrialAccess,
   getAppUsageSummary,
   getRedis,
   getScopedShopReports,
@@ -34,12 +35,14 @@ import type {
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
+  SubscriptionStatus,
   UserRole,
   UserStatus,
 } from '../src/types/catalog.ts';
 
 const SESSION_COOKIE_NAME = 'demaadi_session';
 const TOKEN_TTL_MS = SESSION_TTL_SECONDS * 1000;
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,32}$/;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -400,6 +403,19 @@ export async function requireApprovedUser(
       return;
     }
 
+    const trialAccess = evaluateUserTrialAccess(user);
+    if (!trialAccess.hasAccess) {
+      res.status(403).json({
+        ok: false,
+        code: 'TRIAL_EXPIRED',
+        trialExpired: true,
+        trialExpiresAt: user.trialExpiresAt,
+        message:
+          'Your 30-day free trial has expired. A subscription payment is required to restore full access.',
+      } satisfies AuthMessageResponse);
+      return;
+    }
+
     await recordConnectedDeviceInRedis(extractClientDeviceInfo(req), user);
     req.authUser = user;
     req.authToken = token;
@@ -458,6 +474,7 @@ export function createAuthRouter(): express.Router {
         email?: unknown;
         storeBranch?: unknown;
         password?: unknown;
+        acceptedTrialTerms?: unknown;
       };
 
       const rawName =
@@ -471,6 +488,15 @@ export function createAuthRouter(): express.Router {
       const password = typeof body.password === 'string' ? body.password : '';
       const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
       const rawBranch = typeof body.storeBranch === 'string' ? body.storeBranch.trim() : '';
+
+      if (body.acceptedTrialTerms !== true) {
+        res.status(400).json({
+          ok: false,
+          message:
+            'You must accept the 30-day free trial terms and conditions before completing registration.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
 
       if (!email || !EMAIL_PATTERN.test(email)) {
         res.status(400).json({
@@ -514,7 +540,9 @@ export function createAuthRouter(): express.Router {
       const status: UserStatus = isBootstrapAdmin ? 'approved' : 'pending';
       const username = await resolveUniqueUsername(email, rawUsername);
       const storeBranch = rawBranch ? await registerKnownBranch(rawBranch) : undefined;
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const trialExpiresAt = new Date(nowMs + THIRTY_DAYS_MS).toISOString();
 
       const newUser: RedisUserRecord = {
         id: crypto.randomUUID(),
@@ -532,6 +560,10 @@ export function createAuthRouter(): express.Router {
         lastUsedAt: status === 'approved' ? now : undefined,
         signInCount: status === 'approved' ? 1 : 0,
         useCount: status === 'approved' ? 1 : 0,
+        trialTermsAcceptedAt: now,
+        subscriptionStatus: isBootstrapAdmin ? 'exempt' : 'trial',
+        trialStartedAt: isBootstrapAdmin ? undefined : now,
+        trialExpiresAt: isBootstrapAdmin ? undefined : trialExpiresAt,
       };
 
       const savedUser = await saveNewUser(newUser);
@@ -543,7 +575,7 @@ export function createAuthRouter(): express.Router {
           status: savedUser.status,
           user: toPublicUser(savedUser),
           message:
-            'Signup submitted for system administrator approval. You will be able to sign in once an administrator approves your account.',
+            '30-day free trial registration submitted for system administrator approval. You will receive 30 days of full access once approved.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -612,6 +644,19 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
+      const trialAccess = evaluateUserTrialAccess(user);
+      if (!trialAccess.hasAccess) {
+        res.status(403).json({
+          ok: false,
+          code: 'TRIAL_EXPIRED',
+          trialExpired: true,
+          trialExpiresAt: user.trialExpiresAt,
+          message:
+            'Your 30-day free trial has expired. Subscription payment is required, and full access will be restored after successful payment.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
       const now = new Date().toISOString();
       const updatedUser = await updateExistingUser(user, {
         ...user,
@@ -640,6 +685,72 @@ export function createAuthRouter(): express.Router {
         expiresAt,
         user: toPublicUser(updatedUser),
       } satisfies AuthSessionResponse);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Submit subscription payment confirmation reference after trial expiration
+  router.post('/auth/subscription-request', async (req, res, next) => {
+    try {
+      if (!(await checkRateLimit(req, res, 'sub-request', 15))) return;
+      const body = req.body as {
+        identifier?: unknown;
+        email?: unknown;
+        password?: unknown;
+        paymentRef?: unknown;
+      };
+      const rawIdentifier =
+        typeof body.identifier === 'string'
+          ? body.identifier
+          : typeof body.email === 'string'
+            ? body.email
+            : '';
+      const identifier = normalizeEmail(rawIdentifier.slice(0, 120));
+      const password = typeof body.password === 'string' ? body.password : '';
+      const paymentRef =
+        typeof body.paymentRef === 'string'
+          ? body.paymentRef.replace(/\s+/g, ' ').trim().slice(0, 120)
+          : '';
+
+      if (!identifier || !password) {
+        res.status(400).json({
+          ok: false,
+          message: 'Enter your registered email/username and password to submit payment confirmation.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+      if (paymentRef.length < 2) {
+        res.status(400).json({
+          ok: false,
+          message: 'Enter your payment reference or transaction receipt details.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      const user = await getUserByIdentifier(identifier);
+      if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+        res.status(401).json({
+          ok: false,
+          message: 'Invalid email or password.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
+      const now = new Date().toISOString();
+      await updateExistingUser(user, {
+        ...user,
+        subscriptionPaymentRequested: true,
+        subscriptionPaymentRef: paymentRef,
+        subscriptionPaymentRequestedAt: now,
+        updatedAt: now,
+      });
+
+      res.json({
+        ok: true,
+        message:
+          'Payment confirmation submitted. Full access will be restored once your subscription payment is verified.',
+      } satisfies AuthMessageResponse);
     } catch (err) {
       next(err);
     }
@@ -843,6 +954,21 @@ export function createAuthRouter(): express.Router {
                 ? 'Your account has been suspended by the administrator.'
                 : 'Your account access was cancelled by the administrator.',
         });
+        return;
+      }
+
+      const trialAccess = evaluateUserTrialAccess(user);
+      if (!trialAccess.hasAccess) {
+        await deleteSession(token);
+        clearSessionCookie(req, res);
+        res.status(403).json({
+          ok: false,
+          code: 'TRIAL_EXPIRED',
+          trialExpired: true,
+          trialExpiresAt: user.trialExpiresAt,
+          message:
+            'Your 30-day free trial has expired. A subscription payment is required to restore full access.',
+        } satisfies AuthMessageResponse);
         return;
       }
 
@@ -1117,6 +1243,8 @@ export function createAuthRouter(): express.Router {
           storeBranch?: unknown;
           role?: unknown;
           status?: unknown;
+          subscriptionStatus?: unknown;
+          subscriptionAction?: unknown;
         };
 
         const rawName =
@@ -1201,6 +1329,51 @@ export function createAuthRouter(): express.Router {
           return;
         }
 
+        const nowMs = Date.now();
+        const now = new Date(nowMs).toISOString();
+        let nextSubscriptionStatus: SubscriptionStatus | undefined = target.subscriptionStatus;
+        let nextTrialStartedAt = target.trialStartedAt;
+        let nextTrialExpiresAt = target.trialExpiresAt;
+        let nextSubscriptionActivatedAt = target.subscriptionActivatedAt;
+        let nextPaymentRequested = target.subscriptionPaymentRequested;
+        let nextPaymentRef = target.subscriptionPaymentRef;
+        let nextPaymentRequestedAt = target.subscriptionPaymentRequestedAt;
+
+        const requestedSubAction =
+          typeof body.subscriptionAction === 'string' ? body.subscriptionAction : '';
+        const requestedSubStatus =
+          body.subscriptionStatus === 'trial' ||
+          body.subscriptionStatus === 'active' ||
+          body.subscriptionStatus === 'expired' ||
+          body.subscriptionStatus === 'exempt'
+            ? body.subscriptionStatus
+            : undefined;
+
+        if (requestedSubAction === 'activate_paid' || requestedSubStatus === 'active') {
+          nextSubscriptionStatus = 'active';
+          nextSubscriptionActivatedAt = now;
+          nextPaymentRequested = false;
+          nextPaymentRef = undefined;
+          nextPaymentRequestedAt = undefined;
+        } else if (requestedSubAction === 'start_trial' || requestedSubStatus === 'trial') {
+          nextSubscriptionStatus = 'trial';
+          nextTrialStartedAt = now;
+          nextTrialExpiresAt = new Date(nowMs + THIRTY_DAYS_MS).toISOString();
+          nextPaymentRequested = false;
+        } else if (requestedSubAction === 'expire_trial' || requestedSubStatus === 'expired') {
+          nextSubscriptionStatus = 'expired';
+        } else if (requestedSubStatus === 'exempt') {
+          nextSubscriptionStatus = 'exempt';
+        } else if (
+          target.status === 'pending' &&
+          nextStatus === 'approved' &&
+          target.subscriptionStatus === 'trial'
+        ) {
+          // Ensure newly approved trial accounts receive a full 30-day window from approval
+          nextTrialStartedAt = now;
+          nextTrialExpiresAt = new Date(nowMs + THIRTY_DAYS_MS).toISOString();
+        }
+
         const updated = await updateExistingUser(target, {
           ...target,
           name: nextFullName,
@@ -1210,7 +1383,14 @@ export function createAuthRouter(): express.Router {
           storeBranch: nextBranch,
           role: nextRole,
           status: nextStatus,
-          updatedAt: new Date().toISOString(),
+          subscriptionStatus: nextSubscriptionStatus,
+          trialStartedAt: nextTrialStartedAt,
+          trialExpiresAt: nextTrialExpiresAt,
+          subscriptionActivatedAt: nextSubscriptionActivatedAt,
+          subscriptionPaymentRequested: nextPaymentRequested,
+          subscriptionPaymentRef: nextPaymentRef,
+          subscriptionPaymentRequestedAt: nextPaymentRequestedAt,
+          updatedAt: now,
         });
 
         res.json({user: toPublicUser(updated)});

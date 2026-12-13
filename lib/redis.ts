@@ -4,6 +4,12 @@ import {
   DEFAULT_STORE_BRANCHES,
   resolveKnownOrCustomBranch,
 } from '../src/constants/storeBranches.ts';
+import {
+  DEFAULT_STORE_DEPARTMENTS,
+  mergeDepartmentOptions,
+  normalizeDepartmentLabel,
+  slugifyRedisSegment,
+} from '../src/constants/departments.ts';
 import type {
   AppCollectionName,
   AppEntityRecord,
@@ -14,6 +20,9 @@ import type {
   ShopLookupEntry,
   ShopReportSummary,
   ShopReportsResponse,
+  StockReceiptRecord,
+  StoreDepartmentActivity,
+  SubscriptionStatus,
   UserRole,
   UserStatus,
 } from '../src/types/catalog.ts';
@@ -54,6 +63,14 @@ export interface RedisUserRecord {
   resetRequestNote?: string;
   recoveryCodeHash?: string;
   recoveryCodeExpiresAt?: string;
+  subscriptionStatus?: SubscriptionStatus;
+  trialStartedAt?: string;
+  trialExpiresAt?: string;
+  trialTermsAcceptedAt?: string;
+  subscriptionActivatedAt?: string;
+  subscriptionPaymentRequested?: boolean;
+  subscriptionPaymentRef?: string;
+  subscriptionPaymentRequestedAt?: string;
 }
 
 export interface ConnectedDeviceRecord {
@@ -200,6 +217,24 @@ function hydrateUserRecord(raw: Record<string, unknown> | null): RedisUserRecord
     resetRequestNote: asOptionalString(raw.resetRequestNote),
     recoveryCodeHash: asOptionalString(raw.recoveryCodeHash),
     recoveryCodeExpiresAt: asOptionalString(raw.recoveryCodeExpiresAt),
+    subscriptionStatus:
+      raw.subscriptionStatus === 'trial' ||
+      raw.subscriptionStatus === 'active' ||
+      raw.subscriptionStatus === 'expired' ||
+      raw.subscriptionStatus === 'exempt'
+        ? raw.subscriptionStatus
+        : undefined,
+    trialStartedAt: asOptionalString(raw.trialStartedAt),
+    trialExpiresAt: asOptionalString(raw.trialExpiresAt),
+    trialTermsAcceptedAt: asOptionalString(raw.trialTermsAcceptedAt),
+    subscriptionActivatedAt: asOptionalString(raw.subscriptionActivatedAt),
+    subscriptionPaymentRequested:
+      raw.subscriptionPaymentRequested === true ||
+      raw.subscriptionPaymentRequested === 'true' ||
+      raw.subscriptionPaymentRequested === '1' ||
+      raw.subscriptionPaymentRequested === 1,
+    subscriptionPaymentRef: asOptionalString(raw.subscriptionPaymentRef),
+    subscriptionPaymentRequestedAt: asOptionalString(raw.subscriptionPaymentRequestedAt),
   };
 }
 
@@ -225,6 +260,75 @@ function serializeUserHashFields(user: RedisUserRecord): Record<string, string |
     resetRequestNote: user.resetRequestNote ?? '',
     recoveryCodeHash: user.recoveryCodeHash ?? '',
     recoveryCodeExpiresAt: user.recoveryCodeExpiresAt ?? '',
+    subscriptionStatus: user.subscriptionStatus ?? '',
+    trialStartedAt: user.trialStartedAt ?? '',
+    trialExpiresAt: user.trialExpiresAt ?? '',
+    trialTermsAcceptedAt: user.trialTermsAcceptedAt ?? '',
+    subscriptionActivatedAt: user.subscriptionActivatedAt ?? '',
+    subscriptionPaymentRequested: user.subscriptionPaymentRequested ? '1' : '0',
+    subscriptionPaymentRef: user.subscriptionPaymentRef ?? '',
+    subscriptionPaymentRequestedAt: user.subscriptionPaymentRequestedAt ?? '',
+  };
+}
+
+export function evaluateUserTrialAccess(
+  user: RedisUserRecord,
+  nowMs = Date.now(),
+): {
+  hasAccess: boolean;
+  effectiveStatus: SubscriptionStatus;
+  isTrialExpired: boolean;
+  trialDaysRemaining?: number;
+} {
+  // Admins, paid active accounts, exempt accounts, and legacy accounts (without trial metadata) retain full access
+  if (
+    user.role === 'admin' ||
+    user.subscriptionStatus === 'active' ||
+    user.subscriptionStatus === 'exempt' ||
+    !user.subscriptionStatus
+  ) {
+    return {
+      hasAccess: true,
+      effectiveStatus: user.subscriptionStatus || 'exempt',
+      isTrialExpired: false,
+      trialDaysRemaining: undefined,
+    };
+  }
+
+  if (user.subscriptionStatus === 'expired') {
+    return {
+      hasAccess: false,
+      effectiveStatus: 'expired',
+      isTrialExpired: true,
+      trialDaysRemaining: 0,
+    };
+  }
+
+  const expiresMs = user.trialExpiresAt ? Date.parse(user.trialExpiresAt) : Number.NaN;
+  if (!Number.isFinite(expiresMs)) {
+    return {
+      hasAccess: true,
+      effectiveStatus: 'trial',
+      isTrialExpired: false,
+      trialDaysRemaining: 30,
+    };
+  }
+
+  if (nowMs >= expiresMs) {
+    return {
+      hasAccess: false,
+      effectiveStatus: 'expired',
+      isTrialExpired: true,
+      trialDaysRemaining: 0,
+    };
+  }
+
+  const daysRemaining = Math.max(1, Math.ceil((expiresMs - nowMs) / (24 * 60 * 60 * 1000)));
+  return {
+    hasAccess: true,
+    effectiveStatus: 'trial',
+    isTrialExpired: false,
+    trialDaysRemaining: daysRemaining,
   };
 }
 
@@ -232,6 +336,7 @@ export function toPublicUser(user: RedisUserRecord): AuthUser {
   const signInCount =
     typeof user.signInCount === 'number' ? user.signInCount : user.lastLoginAt ? 1 : 0;
   const useCount = typeof user.useCount === 'number' ? user.useCount : signInCount;
+  const trialEval = evaluateUserTrialAccess(user);
   return {
     id: user.id,
     username: user.username,
@@ -250,6 +355,16 @@ export function toPublicUser(user: RedisUserRecord): AuthUser {
     adminResetRequested: Boolean(user.adminResetRequested),
     adminResetRequestedAt: user.adminResetRequestedAt,
     resetRequestNote: user.resetRequestNote,
+    subscriptionStatus: trialEval.effectiveStatus,
+    trialStartedAt: user.trialStartedAt,
+    trialExpiresAt: user.trialExpiresAt,
+    trialTermsAcceptedAt: user.trialTermsAcceptedAt,
+    trialDaysRemaining: trialEval.trialDaysRemaining,
+    isTrialExpired: trialEval.isTrialExpired,
+    subscriptionActivatedAt: user.subscriptionActivatedAt,
+    subscriptionPaymentRequested: Boolean(user.subscriptionPaymentRequested),
+    subscriptionPaymentRef: user.subscriptionPaymentRef,
+    subscriptionPaymentRequestedAt: user.subscriptionPaymentRequestedAt,
   };
 }
 
@@ -1216,4 +1331,159 @@ export async function checkRedisRateLimit(
     await redis.expire(key, windowSeconds);
   }
   return count <= maxRequests;
+}
+
+// --- Stock Receipts & Expiry Records in Redis (Store-wise & Department-wise) ---
+
+export async function saveStockReceiptInRedis(
+  input: Omit<StockReceiptRecord, 'id' | 'createdAt' | 'updatedAt' | 'status'> & {id?: string},
+): Promise<StockReceiptRecord> {
+  const redis = getRedis();
+  const id = (input.id || crypto.randomUUID()).trim();
+  const alreadySaved = await redis.hexists('stock_receipts', id);
+  if (alreadySaved > 0) {
+    throw new Error('Saved stock receipts cannot be edited or overwritten.');
+  }
+
+  const now = new Date().toISOString();
+  const canonicalBranch = input.storeBranch
+    ? resolveKnownOrCustomBranch(input.storeBranch)
+    : '';
+  const cleanDepartment = normalizeDepartmentLabel(input.department) || 'GENERAL';
+  const resolvedCartons =
+    typeof input.cartons === 'number' && Number.isFinite(input.cartons) && input.cartons > 0
+      ? input.cartons
+      : input.quantity;
+
+  const record: StockReceiptRecord = {
+    id,
+    itemCode: normalizeCode(input.itemCode),
+    itemName: input.itemName.trim() || normalizeCode(input.itemCode),
+    barcode: input.barcode ? normalizeCode(input.barcode) : undefined,
+    department: cleanDepartment,
+    cartons: resolvedCartons,
+    quantity: input.quantity,
+    receivedDate: input.receivedDate.trim(),
+    expiryDate: input.expiryDate.trim(),
+    storeBranch: canonicalBranch || undefined,
+    receivedBy: normalizeEmail(input.receivedBy),
+    receivedByName: input.receivedByName?.trim() || undefined,
+    status: 'saved',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const branchSlug = slugifyRedisSegment(canonicalBranch || 'unassigned');
+  const deptSlug = slugifyRedisSegment(cleanDepartment);
+  const activityKey = `stock_receipts:activity:${branchSlug}`;
+  const existingActivityRaw = await redis.hget<unknown>(activityKey, cleanDepartment);
+  const existingActivity = safeJsonParse<StoreDepartmentActivity>(existingActivityRaw);
+
+  const nextActivity: StoreDepartmentActivity = {
+    storeBranch: canonicalBranch || 'Unassigned',
+    department: cleanDepartment,
+    receiptCount: (existingActivity?.receiptCount || 0) + 1,
+    totalCartons:
+      Math.round(((existingActivity?.totalCartons || 0) + resolvedCartons) * 1000) / 1000,
+    totalQty:
+      Math.round(
+        ((existingActivity?.totalQty ?? existingActivity?.totalCartons ?? 0) + record.quantity) *
+          1000,
+      ) / 1000,
+    lastReceivedDate:
+      !existingActivity?.lastReceivedDate || record.receivedDate >= existingActivity.lastReceivedDate
+        ? record.receivedDate
+        : existingActivity.lastReceivedDate,
+    lastUpdatedAt: now,
+  };
+
+  const pipeline = redis.pipeline();
+  pipeline.hset('stock_receipts', {[id]: JSON.stringify(record)});
+  pipeline.lpush('stock_receipts:ids', id);
+  pipeline.sadd('stock_receipts:departments', cleanDepartment);
+  pipeline.lpush(`stock_receipts:store:${branchSlug}`, id);
+  pipeline.lpush(`stock_receipts:store_dept:${branchSlug}:${deptSlug}`, id);
+  pipeline.hset(activityKey, {[cleanDepartment]: JSON.stringify(nextActivity)});
+  if (canonicalBranch) {
+    pipeline.sadd('branches:set', canonicalBranch);
+  }
+  await pipeline.exec();
+  return record;
+}
+
+export async function getStockReceiptFromRedis(id: string): Promise<StockReceiptRecord | null> {
+  const cleanId = id.trim();
+  if (!cleanId) return null;
+  const raw = await getRedis().hget<unknown>('stock_receipts', cleanId);
+  const parsed = safeJsonParse<StockReceiptRecord>(raw);
+  if (!parsed) return null;
+  return {
+    ...parsed,
+    department: normalizeDepartmentLabel(parsed.department) || 'GENERAL',
+    cartons:
+      typeof parsed.cartons === 'number' && parsed.cartons > 0 ? parsed.cartons : parsed.quantity,
+    status: 'saved',
+  };
+}
+
+export async function listStockReceiptsFromRedis(): Promise<StockReceiptRecord[]> {
+  const redis = getRedis();
+  const [ids, hashMap] = await Promise.all([
+    redis.lrange<string>('stock_receipts:ids', 0, -1),
+    redis.hgetall<Record<string, unknown>>('stock_receipts'),
+  ]);
+
+  if (!hashMap || Object.keys(hashMap).length === 0) {
+    return [];
+  }
+
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(ids)) {
+    for (const rawId of ids) {
+      const id = String(rawId);
+      if (id && !seen.has(id) && Object.prototype.hasOwnProperty.call(hashMap, id)) {
+        seen.add(id);
+        orderedIds.push(id);
+      }
+    }
+  }
+  for (const key of Object.keys(hashMap)) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      orderedIds.push(key);
+    }
+  }
+
+  const records: StockReceiptRecord[] = [];
+  for (const id of orderedIds) {
+    const parsed = safeJsonParse<StockReceiptRecord>(hashMap[id]);
+    if (parsed && typeof parsed === 'object' && parsed.itemCode) {
+      records.push({
+        ...parsed,
+        department: normalizeDepartmentLabel(parsed.department) || 'GENERAL',
+        cartons:
+          typeof parsed.cartons === 'number' && parsed.cartons > 0
+            ? parsed.cartons
+            : parsed.quantity,
+        status: 'saved',
+      });
+    }
+  }
+
+  records.sort((a, b) => {
+    const dateCmp = b.receivedDate.localeCompare(a.receivedDate);
+    if (dateCmp !== 0) return dateCmp;
+    return b.createdAt.localeCompare(a.createdAt);
+  });
+
+  return records;
+}
+
+export async function listReceiptDepartmentsFromRedis(): Promise<string[]> {
+  const stored = await getRedis().smembers('stock_receipts:departments');
+  const normalizedStored = Array.isArray(stored)
+    ? stored.map((d) => normalizeDepartmentLabel(d)).filter(Boolean)
+    : [];
+  return mergeDepartmentOptions(DEFAULT_STORE_DEPARTMENTS, normalizedStored);
 }

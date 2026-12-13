@@ -2,10 +2,15 @@ import {type FormEvent, useCallback, useEffect, useState} from 'react';
 import {
   Building2,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   HardDriveDownload,
   KeyRound,
   LogOut,
+  Minus,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   User as UserIcon,
@@ -13,6 +18,7 @@ import {
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {getScopedShopReportsData} from '../db/catalogDb.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
+import {DEFAULT_TEXT_SCALE_INDEX, TEXT_SCALE_STEPS} from '../utils/textScale.ts';
 import type {
   AuthMessageResponse,
   AuthSessionResponse,
@@ -29,23 +35,30 @@ interface ProfileViewProps {
   envAdminOverride: boolean;
   defaultAdminUsername?: string;
   dbStats: DatabaseStats | null;
+  scaleIndex: number;
+  onScaleIndexChange: (nextIndex: number) => void;
   onUserUpdated: (user: AuthUser, nextToken?: string, updatedPassword?: string) => void;
   onSelectCode?: (code: string) => void;
   onLogout: () => void;
 }
 
+type ProfileTab = 'account' | 'activity' | 'security';
+
 export function ProfileView({
   user,
   authToken,
   isOnline,
-  isOfflineSession = false,
   envAdminOverride,
   defaultAdminUsername,
   dbStats,
+  scaleIndex,
+  onScaleIndexChange,
   onUserUpdated,
   onSelectCode,
   onLogout,
 }: ProfileViewProps) {
+  const [activeTab, setActiveTab] = useState<ProfileTab>('account');
+
   const [fullName, setFullName] = useState(user.fullName);
   const [email, setEmail] = useState(user.email || '');
   const [profileSaving, setProfileSaving] = useState(false);
@@ -61,6 +74,7 @@ export function ProfileView({
 
   const [shopReport, setShopReport] = useState<ShopReportsResponse | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
+  const [activityPage, setActivityPage] = useState(0);
 
   const loadShopReport = useCallback(async () => {
     setReportLoading(true);
@@ -175,365 +189,530 @@ export function ProfileView({
     user.role === 'admin' &&
     (user.username === envAdminSlug || user.email === envAdminSlug);
 
+  const ownBranch = shopReport?.userBranch || user.storeBranch || 'Head Office / Unassigned';
+  const myShop =
+    shopReport?.shops.find((s) => s.storeBranch.toLowerCase() === ownBranch.toLowerCase()) ||
+    shopReport?.shops[0];
+
+  const recentLookups = myShop?.recentLookups ?? [];
+  const activityPageSize = 5;
+  const activityPageCount = Math.max(1, Math.ceil(recentLookups.length / activityPageSize));
+  const safeActivityPage = Math.min(activityPage, activityPageCount - 1);
+  const pagedLookups = recentLookups.slice(
+    safeActivityPage * activityPageSize,
+    (safeActivityPage + 1) * activityPageSize,
+  );
+
   return (
-    <div className="space-y-4 pb-6">
-      {/* Account Overview */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#EAF5FF] text-[#0B63B8]">
-              {user.role === 'admin' ? (
-                <ShieldCheck className="h-6 w-6" />
-              ) : (
-                <UserIcon className="h-6 w-6" />
-              )}
-            </div>
-            <div>
-              <h2 className="font-display text-base font-bold text-slate-900">
-                {user.fullName || user.username}
-              </h2>
-              <p className="text-xs text-slate-500">
-                <span className="font-mono font-semibold text-slate-700">@{user.username}</span>
-                {' · '}
-                <span>{user.role === 'admin' ? 'Administrator' : 'Approved User'}</span>
-                {user.storeBranch ? ` · ${user.storeBranch}` : ''}
-              </p>
-            </div>
+    <div className="flex flex-col gap-2.5 sm:gap-3">
+      {/* Compact Header & Segmented Tabs */}
+      <section className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 sm:px-5 sm:py-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#EAF5FF] text-[#0B63B8]">
+            {user.role === 'admin' ? (
+              <ShieldCheck className="h-5 w-5" />
+            ) : (
+              <UserIcon className="h-5 w-5" />
+            )}
+          </div>
+          <div className="min-w-0">
+            <h2 className="truncate font-display text-sm font-bold text-slate-900 sm:text-base">
+              {user.fullName || user.username}
+            </h2>
+            <p className="truncate text-xs text-slate-500">
+              <span className="font-mono font-semibold text-slate-700">@{user.username}</span>
+              {' · '}
+              <span>{user.role === 'admin' ? 'Administrator' : 'Approved Staff'}</span>
+              {user.storeBranch ? ` · ${user.storeBranch}` : ''}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap gap-1 rounded-xl bg-slate-100 p-1">
+            {(
+              [
+                {id: 'account', label: 'Summary'},
+                {id: 'activity', label: 'Lookups'},
+                {id: 'security', label: 'Edit / Pass'},
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                  activeTab === tab.id
+                    ? 'bg-white text-[#0B1220] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
           </div>
 
           <button
             type="button"
             onClick={onLogout}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-1.5 text-xs font-bold text-red-700 transition-colors hover:bg-red-100 whitespace-nowrap shrink-0"
+            className="hidden min-h-9 items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100 whitespace-nowrap sm:inline-flex"
           >
             <LogOut className="h-3.5 w-3.5" />
             <span>Sign Out</span>
           </button>
         </div>
-
-        {/* Local App Storage + Shared Sync Card */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-          <div className="flex min-w-0 items-start gap-2.5">
-            <HardDriveDownload className="mt-0.5 h-4 w-4 shrink-0 text-[#0B63B8]" />
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-slate-900">
-                Local App Storage &amp; Shared Database Sync
-              </p>
-              <p className="mt-0.5 text-xs text-slate-600">
-                {dbStats
-                  ? `${dbStats.totalItems.toLocaleString()} items & ${dbStats.barcodesCount.toLocaleString()} barcodes stored locally for offline scanning; syncs with the shared database when online.`
-                  : 'Install locally for offline scanning with automatic shared catalog sync.'}
-              </p>
-            </div>
-          </div>
-          <PWAInstallButton />
-        </div>
       </section>
 
-      {/* Shop & Company Report (Isolated to User's Shop + Company Totals) */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <h3 className="flex items-center gap-2 font-display text-base font-bold text-slate-900">
-              <Building2 className="h-4 w-4 text-[#0B63B8]" />
-              <span>Shop &amp; Company Report</span>
-            </h3>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Scoped strictly to{' '}
-              <span className="font-semibold text-slate-700">
-                {shopReport?.userBranch || user.storeBranch || 'Your Assigned Shop'}
-              </span>{' '}
-              and company-wide totals
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={reportLoading}
-            onClick={() => void loadShopReport()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${reportLoading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
-        </div>
+      {activeTab === 'account' && (
+        <section className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5">
+          {/* Shop Metrics */}
+          <div className="rounded-xl border border-[#8FCBFF] bg-[#EAF5FF]/60 p-3 sm:p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-extrabold text-[#0B4A8A] uppercase">
+                <Building2 className="h-3.5 w-3.5" />
+                <span>{myShop?.storeBranch || ownBranch}</span>
+              </span>
+              <button
+                type="button"
+                disabled={reportLoading}
+                onClick={() => void loadShopReport()}
+                className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-sky-200 bg-white px-2.5 py-1 text-xs font-bold text-[#0B63B8] hover:bg-sky-50 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${reportLoading ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
 
-        {(() => {
-          const ownBranch = shopReport?.userBranch || user.storeBranch || 'Head Office / Unassigned';
-          const myShop =
-            shopReport?.shops.find(
-              (s) => s.storeBranch.toLowerCase() === ownBranch.toLowerCase(),
-            ) || shopReport?.shops[0];
-
-          return (
-            <div className="mt-4 space-y-3">
-              {/* Own Shop Metrics */}
-              <div className="rounded-xl border border-[#8FCBFF] bg-[#EAF5FF]/60 p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-extrabold text-[#0B4A8A] uppercase">
-                    Your Shop: {myShop?.storeBranch || ownBranch}
-                  </span>
-                  {myShop && (
-                    <span className="text-[11px] font-semibold text-[#0B63B8]">
-                      {myShop.approvedUserCount} active staff
-                    </span>
-                  )}
-                </div>
-                <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-600">Shop Lookups</p>
-                    <p className="font-mono text-base font-bold text-slate-900">
-                      {(myShop?.totalLookups ?? 0).toLocaleString()}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-600">App Uses</p>
-                    <p className="font-mono text-base font-bold text-slate-900">
-                      {(myShop?.totalUses ?? user.useCount ?? 0).toLocaleString()}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-600">Barcodes Linked</p>
-                    <p className="font-mono text-base font-bold text-slate-900">
-                      {(myShop?.totalBarcodesLinked ?? 0).toLocaleString()}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-600">Sign-Ins</p>
-                    <p className="font-mono text-base font-bold text-slate-900">
-                      {(myShop?.totalSignIns ?? user.signInCount ?? 0).toLocaleString()}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Company-Wide Totals */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                <p className="text-[11px] font-extrabold text-slate-500 uppercase">
-                  Company-Wide Summary
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div>
+                <p className="text-xs font-medium text-slate-600">Lookups</p>
+                <p className="font-mono text-base font-bold text-slate-900">
+                  {(myShop?.totalLookups ?? 0).toLocaleString()}
                 </p>
-                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">Company Uses</p>
-                    <p className="font-mono text-sm font-bold text-[#C8161D]">
-                      {(shopReport?.companyUsage.totalUses ?? dbStats?.appUses ?? 0).toLocaleString()}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">Company Lookups</p>
-                    <p className="font-mono text-sm font-bold text-slate-900">
-                      {(
-                        shopReport?.companyTotalLookups ??
-                        shopReport?.companyUsage.totalLookups ??
-                        dbStats?.totalLookups ??
-                        0
-                      ).toLocaleString()}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">Active Shops</p>
-                    <p className="font-mono text-sm font-bold text-slate-900">
-                      {(shopReport?.companyTotalBranchesActive ?? 1).toLocaleString()}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">Catalog Items</p>
-                    <p className="font-mono text-sm font-bold text-slate-900">
-                      {(dbStats?.totalItems ?? 0).toLocaleString()}
-                    </p>
-                  </div>
-                </div>
               </div>
+              <div>
+                <p className="text-xs font-medium text-slate-600">App Uses</p>
+                <p className="font-mono text-base font-bold text-slate-900">
+                  {(myShop?.totalUses ?? user.useCount ?? 0).toLocaleString()}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-600">Barcodes</p>
+                <p className="font-mono text-base font-bold text-slate-900">
+                  {(myShop?.totalBarcodesLinked ?? 0).toLocaleString()}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-600">Sign-Ins</p>
+                <p className="font-mono text-base font-bold text-slate-900">
+                  {(myShop?.totalSignIns ?? user.signInCount ?? 0).toLocaleString()}
+                </p>
+              </div>
+            </div>
+          </div>
 
-              {/* Recent Lookups Entered at User's Shop */}
-              {myShop && myShop.recentLookups.length > 0 && (
-                <div>
-                  <p className="mb-1.5 text-xs font-bold text-slate-700">
-                    Recent Lookups in {myShop.storeBranch} ({myShop.recentLookups.length})
-                  </p>
-                  <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white">
-                    {myShop.recentLookups.slice(0, 12).map((entry) => {
-                      const lookupCode = entry.barcode || entry.itemCode;
-                      return (
-                        <li
-                          key={entry.id}
-                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate font-semibold text-slate-900">
-                              {entry.itemName}
-                            </p>
-                            <p className="truncate text-[11px] text-slate-500">
-                              <span className="font-mono font-semibold text-slate-700">
-                                {entry.itemCode}
-                              </span>
-                              {entry.barcode && entry.barcode !== entry.itemCode
-                                ? ` · ${entry.barcode}`
-                                : ''}
-                              {` · @${entry.username}`}
-                              {entry.shopQty ? ` · Qty ${entry.shopQty}` : ''}
-                            </p>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2">
-                            {entry.sellingPrice && (
-                              <span className="font-mono text-xs font-bold text-[#C8161D]">
-                                {entry.sellingPrice}
-                              </span>
-                            )}
-                            {onSelectCode && lookupCode && (
-                              <button
-                                type="button"
-                                onClick={() => onSelectCode(lookupCode)}
-                                className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
-                              >
-                                View
-                              </button>
-                            )}
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
+          {/* Company Totals */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 sm:p-3.5">
+            <p className="text-xs font-extrabold text-slate-500 uppercase">
+              Company-Wide Summary
+            </p>
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div>
+                <p className="text-xs font-medium text-slate-500">Uses</p>
+                <p className="font-mono text-sm font-bold text-[#C8161D]">
+                  {(shopReport?.companyUsage.totalUses ?? dbStats?.appUses ?? 0).toLocaleString()}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-500">Lookups</p>
+                <p className="font-mono text-sm font-bold text-slate-900">
+                  {(
+                    shopReport?.companyTotalLookups ??
+                    shopReport?.companyUsage.totalLookups ??
+                    dbStats?.totalLookups ??
+                    0
+                  ).toLocaleString()}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-500">Shops</p>
+                <p className="font-mono text-sm font-bold text-slate-900">
+                  {(shopReport?.companyTotalBranchesActive ?? 1).toLocaleString()}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-500">Items</p>
+                <p className="font-mono text-sm font-bold text-slate-900">
+                  {(dbStats?.totalItems ?? 0).toLocaleString()}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Display Text Size Settings */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
+            <div>
+              <p className="text-xs font-extrabold text-slate-500 uppercase">Display Settings</p>
+              <p className="mt-0.5 text-xs font-bold text-slate-900">
+                Text Size ({TEXT_SCALE_STEPS[scaleIndex] ?? 1}x)
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onScaleIndexChange(Math.max(0, scaleIndex - 1))}
+                disabled={scaleIndex === 0}
+                aria-label="Decrease display text size"
+                className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+              >
+                <Minus className="h-4 w-4" />
+              </button>
+              <select
+                aria-label="Display text size multiplier"
+                value={scaleIndex}
+                onChange={(e) => onScaleIndexChange(Number(e.target.value))}
+                className="min-h-9 rounded-xl border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+              >
+                {TEXT_SCALE_STEPS.map((step, idx) => (
+                  <option key={step} value={idx}>
+                    {`${step}x`}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  onScaleIndexChange(Math.min(TEXT_SCALE_STEPS.length - 1, scaleIndex + 1))
+                }
+                disabled={scaleIndex === TEXT_SCALE_STEPS.length - 1}
+                aria-label="Increase display text size"
+                className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+              {scaleIndex !== DEFAULT_TEXT_SCALE_INDEX && (
+                <button
+                  type="button"
+                  onClick={() => onScaleIndexChange(DEFAULT_TEXT_SCALE_INDEX)}
+                  className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Default</span>
+                </button>
               )}
             </div>
-          );
-        })()}
-      </section>
-
-      {/* Edit Profile Info */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <h3 className="font-display text-base font-bold text-slate-900">Profile Details</h3>
-        <p className="text-xs text-slate-500">Keep your name and recovery email up to date</p>
-
-        {profileErr && (
-          <p className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
-            {profileErr}
-          </p>
-        )}
-        {profileMsg && (
-          <p className="mt-3 flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-            <span>{profileMsg}</span>
-          </p>
-        )}
-
-        <form onSubmit={handleSaveProfile} className="mt-3.5 space-y-3">
-          <div>
-            <label className="mb-1 block text-xs font-bold text-slate-700">Full Name</label>
-            <input
-              type="text"
-              required
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-            />
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-bold text-slate-700">Recovery Email</label>
-            <input
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="name@company.com"
-              className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-            />
+          {/* Subscription / 30-Day Free Trial Status */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
+            <div>
+              <p className="text-xs font-extrabold text-slate-500 uppercase">
+                Access Plan
+              </p>
+              <p className="mt-0.5 text-xs font-bold text-slate-900">
+                {user.subscriptionStatus === 'trial'
+                  ? `30-Day Free Trial${
+                      typeof user.trialDaysRemaining === 'number'
+                        ? ` · ${user.trialDaysRemaining} day${user.trialDaysRemaining === 1 ? '' : 's'} remaining`
+                        : ''
+                    }`
+                  : user.subscriptionStatus === 'active'
+                    ? 'Paid Subscription · Full Access Active'
+                    : user.subscriptionStatus === 'expired'
+                      ? 'Free Trial Expired · Subscription Payment Required'
+                      : 'Standard Authorized Access'}
+              </p>
+            </div>
+            {user.subscriptionStatus === 'trial' && user.trialExpiresAt && (
+              <p className="font-mono text-xs font-semibold text-slate-600">
+                Ends {new Date(user.trialExpiresAt).toLocaleDateString()}
+              </p>
+            )}
           </div>
 
-          <button
-            type="submit"
-            disabled={profileSaving || !isOnline || !authToken}
-            className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#040D1E] px-4 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50"
-          >
-            <Save className="h-3.5 w-3.5" />
-            <span>{profileSaving ? 'Saving...' : 'Save Profile'}</span>
-          </button>
-        </form>
-      </section>
-
-      {/* Change Password */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-[#C8161D]" />
-          <h3 className="font-display text-base font-bold text-slate-900">Change Password</h3>
-        </div>
-        <p className="mt-0.5 text-xs text-slate-500">
-          Update your sign-in password at any time while online
-        </p>
-
-        {isEnvManagedAdmin ? (
-          <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs font-semibold text-amber-900">
-            This administrator password is managed via server configuration.
-          </p>
-        ) : (
-          <form onSubmit={handleChangePassword} className="mt-3.5 space-y-3">
-            {passwordErr && (
-              <p className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
-                {passwordErr}
+          {/* Local App Storage + Mobile Sign Out */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <HardDriveDownload className="h-4 w-4 shrink-0 text-[#0B63B8]" />
+              <p className="truncate text-xs text-slate-600">
+                {dbStats
+                  ? `${dbStats.totalItems.toLocaleString()} items · ${dbStats.barcodesCount.toLocaleString()} barcodes offline`
+                  : 'Offline storage ready'}
               </p>
-            )}
-            {passwordMsg && (
-              <p className="flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>{passwordMsg}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <PWAInstallButton compact />
+              <button
+                type="button"
+                onClick={onLogout}
+                className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100 whitespace-nowrap sm:hidden"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {activeTab === 'activity' && (
+        <section className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 pb-2">
+            <div>
+              <h3 className="font-display text-sm font-bold text-slate-900 sm:text-base">
+                Recent Lookups in {myShop?.storeBranch || ownBranch}
+              </h3>
+              <p className="text-xs text-slate-500">
+                {recentLookups.length} recent shop price checks
               </p>
-            )}
-
-            <div>
-              <label className="mb-1 block text-xs font-bold text-slate-700">
-                Current Password
-              </label>
-              <input
-                type="password"
-                required
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="Enter current password"
-                className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-              />
             </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-bold text-slate-700">
-                New Password (min 8 chars)
-              </label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Enter new password"
-                className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-bold text-slate-700">
-                Confirm New Password
-              </label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Confirm new password"
-                className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-              />
-            </div>
-
             <button
-              type="submit"
-              disabled={passwordSaving || !isOnline || !authToken}
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#C8161D] px-4 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-50"
+              type="button"
+              disabled={reportLoading}
+              onClick={() => void loadShopReport()}
+              className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
             >
-              <KeyRound className="h-3.5 w-3.5" />
-              <span>{passwordSaving ? 'Updating...' : 'Update Password'}</span>
+              <RefreshCw className={`h-3.5 w-3.5 ${reportLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
             </button>
-          </form>
-        )}
-      </section>
+          </div>
+
+          <div>
+            {recentLookups.length === 0 ? (
+              <p className="py-10 text-center text-xs text-slate-500">
+                No recent shop lookups recorded yet.
+              </p>
+            ) : (
+              <ul className="divide-y divide-slate-100">
+                {pagedLookups.map((entry) => {
+                  const lookupCode = entry.barcode || entry.itemCode;
+                  return (
+                    <li
+                      key={entry.id}
+                      className="flex items-center justify-between gap-2 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-semibold text-slate-900">{entry.itemName}</p>
+                        <p className="truncate text-xs text-slate-500">
+                          <span className="font-mono font-semibold text-slate-700">
+                            {entry.itemCode}
+                          </span>
+                          {entry.barcode && entry.barcode !== entry.itemCode
+                            ? ` · ${entry.barcode}`
+                            : ''}
+                          {` · @${entry.username}`}
+                          {entry.shopQty ? ` · Qty ${entry.shopQty}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {entry.sellingPrice && (
+                          <span className="font-mono text-xs font-bold text-[#C8161D]">
+                            {entry.sellingPrice}
+                          </span>
+                        )}
+                        {onSelectCode && lookupCode && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectCode(lookupCode)}
+                            className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                          >
+                            View
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          {recentLookups.length > activityPageSize && (
+            <div className="flex shrink-0 items-center justify-between border-t border-slate-100 pt-2 text-xs text-slate-600">
+              <span>
+                Page {safeActivityPage + 1} of {activityPageCount}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeActivityPage === 0}
+                  onClick={() => setActivityPage((p) => Math.max(0, p - 1))}
+                  className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Prev</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={safeActivityPage >= activityPageCount - 1}
+                  onClick={() => setActivityPage((p) => Math.min(activityPageCount - 1, p + 1))}
+                  className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === 'security' && (
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-4">
+          {/* Edit Profile Info */}
+          <section className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5">
+            <div>
+              <h3 className="font-display text-sm font-bold text-slate-900 sm:text-base">
+                Profile Details
+              </h3>
+              <p className="text-xs text-slate-500">
+                Update name &amp; recovery email
+              </p>
+
+              {profileErr && (
+                <p className="mt-2 rounded-xl border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700">
+                  {profileErr}
+                </p>
+              )}
+              {profileMsg && (
+                <p className="mt-2 flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>{profileMsg}</span>
+                </p>
+              )}
+            </div>
+
+            <form onSubmit={handleSaveProfile} className="mt-2 space-y-2 sm:space-y-3">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-1">
+                <div>
+                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                    Recovery Email
+                  </label>
+                  <input
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@company.com"
+                    className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={profileSaving || !isOnline || !authToken}
+                className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#040D1E] px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 sm:w-auto"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{profileSaving ? 'Saving...' : 'Save Profile'}</span>
+              </button>
+            </form>
+          </section>
+
+          {/* Change Password */}
+          <section className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5">
+            <div>
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#C8161D]" />
+                <h3 className="font-display text-sm font-bold text-slate-900 sm:text-base">
+                  Change Password
+                </h3>
+              </div>
+              <p className="text-xs text-slate-500">
+                Update sign-in password while online
+              </p>
+
+              {passwordErr && (
+                <p className="mt-2 rounded-xl border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700">
+                  {passwordErr}
+                </p>
+              )}
+              {passwordMsg && (
+                <p className="mt-2 flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>{passwordMsg}</span>
+                </p>
+              )}
+            </div>
+
+            {isEnvManagedAdmin ? (
+              <p className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
+                This administrator password is managed via server configuration.
+              </p>
+            ) : (
+              <form onSubmit={handleChangePassword} className="mt-2 space-y-2">
+                <div>
+                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                    Current Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="Current password"
+                    className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      New (min 8)
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="New password"
+                      className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Confirm
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Confirm"
+                      className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={passwordSaving || !isOnline || !authToken}
+                  className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-50 sm:w-auto"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>{passwordSaving ? 'Updating...' : 'Update Password'}</span>
+                </button>
+              </form>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 }

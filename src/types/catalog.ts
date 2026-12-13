@@ -158,6 +158,7 @@ export interface BarcodeSyncResponse {
 
 export type UserRole = 'admin' | 'user';
 export type UserStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
+export type SubscriptionStatus = 'trial' | 'active' | 'expired' | 'exempt';
 
 export interface AuthUser {
   id: string;
@@ -180,6 +181,16 @@ export interface AuthUser {
   reminderCount?: number;
   lastReminderAt?: string;
   reminderNote?: string;
+  subscriptionStatus?: SubscriptionStatus;
+  trialStartedAt?: string;
+  trialExpiresAt?: string;
+  trialTermsAcceptedAt?: string;
+  trialDaysRemaining?: number;
+  isTrialExpired?: boolean;
+  subscriptionActivatedAt?: string;
+  subscriptionPaymentRequested?: boolean;
+  subscriptionPaymentRef?: string;
+  subscriptionPaymentRequestedAt?: string;
 }
 
 export interface AuthStatusResponse {
@@ -200,6 +211,7 @@ export interface AuthSessionResponse {
 export interface AuthMessageResponse {
   ok: boolean;
   message: string;
+  code?: string;
   bootstrapRequired?: boolean;
   status?: UserStatus;
   user?: AuthUser;
@@ -209,6 +221,8 @@ export interface AuthMessageResponse {
   reminderCount?: number;
   lastReminderAt?: string;
   retryAfterSeconds?: number;
+  trialExpired?: boolean;
+  trialExpiresAt?: string;
 }
 
 export interface AuthHistoryCheckResponse {
@@ -274,3 +288,45 @@ export interface AppEntityRecord {
   updatedAt: string;
 }
 
+export interface StockReceiptRecord {
+  id: string;
+  itemCode: string;
+  itemName: string;
+  barcode?: string;
+  department: string;
+  cartons?: number;
+  quantity: number;
+  receivedDate: string;
+  expiryDate: string;
+  storeBranch?: string;
+  receivedBy: string;
+  receivedByName?: string;
+  status?: 'saved';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StockReceiptDraft {
+  id: string;
+  department: string;
+  receivedDate: string;
+  itemCode: string;
+  itemName: string;
+  barcode?: string;
+  cartons: number;
+  qty: number;
+  expiryDate: string;
+  storeBranch: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoreDepartmentActivity {
+  storeBranch: string;
+  department: string;
+  receiptCount: number;
+  totalCartons: number;
+  totalQty?: number;
+  lastReceivedDate: string;
+  lastUpdatedAt: string;
+}

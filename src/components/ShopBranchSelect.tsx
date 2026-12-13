@@ -48,7 +48,7 @@ export function ShopBranchSelect({
       ? CUSTOM_SHOP_SENTINEL
       : canonicalMatch || (selection ? CUSTOM_SHOP_SENTINEL : '');
 
-  const selectHeightClass = compact ? 'h-9 text-xs' : 'h-10 text-sm';
+  const selectHeightClass = compact ? 'min-h-9 py-1.5 text-xs' : 'min-h-10 py-1.5 text-sm';
 
   return (
     <div className="space-y-2">

@@ -4,11 +4,15 @@ import {
   Building2,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Copy,
+  CreditCard,
   Edit3,
   KeyRound,
   RefreshCw,
+  RotateCcw,
   Search,
   Share2,
   ShieldCheck,
@@ -61,7 +65,17 @@ function formatRecordTimestamp(iso?: string): string {
   });
 }
 
-type FilterTab = 'all' | 'pending' | 'recovery' | 'approved' | 'rejected' | 'suspended';
+type FilterTab = 'all' | 'pending' | 'recovery' | 'payment' | 'approved' | 'rejected' | 'suspended';
+type AdminPanelTab = 'directory' | 'shops' | 'add';
+
+function getAdminActionNeededCount(list: AuthUser[]): number {
+  return list.filter(
+    (u) =>
+      u.status === 'pending' ||
+      Boolean(u.adminResetRequested) ||
+      Boolean(u.subscriptionPaymentRequested),
+  ).length;
+}
 
 export function AdminUsersPanel({
   authToken,
@@ -69,6 +83,9 @@ export function AdminUsersPanel({
   isOnline,
   onPendingCountChange,
 }: AdminUsersPanelProps) {
+  const [adminTab, setAdminTab] = useState<AdminPanelTab>('directory');
+  const [userPage, setUserPage] = useState(0);
+  const [shopPage, setShopPage] = useState(0);
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [knownBranches, setKnownBranches] = useState<string[]>([]);
   const [appUsage, setAppUsage] = useState<AppUsageStats | null>(null);
@@ -83,7 +100,7 @@ export function AdminUsersPanel({
   const [copiedInvite, setCopiedInvite] = useState(false);
 
   // Add Store User inline form
-  const [showAddUser, setShowAddUser] = useState(false);
+  const [, setShowAddUser] = useState(false);
   const [addFullName, setAddFullName] = useState('');
   const [addStoreBranch, setAddStoreBranch] = useState('');
   const [addCustomBranch, setAddCustomBranch] = useState('');
@@ -173,9 +190,7 @@ export function AdminUsersPanel({
       setKnownBranches(nextBranches);
       setAppUsage(nextUsage);
       setConnectedDevicesCount(nextConnected);
-      onPendingCountChange?.(
-        data.users.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
-      );
+      onPendingCountChange?.(getAdminActionNeededCount(data.users));
 
       const reports = await getScopedShopReportsData(currentUser, isOnline);
       if (reports) {
@@ -284,9 +299,7 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      onPendingCountChange?.(
-        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
-      );
+      onPendingCountChange?.(getAdminActionNeededCount(nextUsers));
       setFeedback({
         type: 'ok',
         text:
@@ -298,6 +311,45 @@ export function AdminUsersPanel({
       });
     } catch {
       setFeedback({type: 'err', text: 'Unable to update user status right now.'});
+    }
+  };
+
+  const handleSubscriptionAction = async (
+    user: AuthUser,
+    subscriptionAction: 'activate_paid' | 'start_trial',
+  ) => {
+    setFeedback(null);
+    try {
+      const res = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(user.id)}`), {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: buildAuthHeaders(true),
+        body: JSON.stringify({subscriptionAction}),
+      });
+      const data = await parseJsonSafe<{user?: AuthUser; message?: string}>(res);
+      if (!data) {
+        setFeedback({
+          type: 'err',
+          text: `Server returned HTTP ${res.status} updating subscription.`,
+        });
+        return;
+      }
+      if (!res.ok || !data.user) {
+        setFeedback({type: 'err', text: data.message || 'Could not update subscription.'});
+        return;
+      }
+      const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
+      setUsers(nextUsers);
+      onPendingCountChange?.(getAdminActionNeededCount(nextUsers));
+      setFeedback({
+        type: 'ok',
+        text:
+          subscriptionAction === 'activate_paid'
+            ? `Restored paid full access for @${data.user.username}.`
+            : `Started fresh 30-day free trial for @${data.user.username}.`,
+      });
+    } catch {
+      setFeedback({type: 'err', text: 'Unable to update subscription right now.'});
     }
   };
 
@@ -343,9 +395,7 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      onPendingCountChange?.(
-        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
-      );
+      onPendingCountChange?.(getAdminActionNeededCount(nextUsers));
       setEditingId(null);
       setFeedback({type: 'ok', text: `Saved changes for ${data.user.username}.`});
     } catch {
@@ -381,9 +431,7 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.map((u) => (u.id === data.user!.id ? data.user! : u));
       setUsers(nextUsers);
-      onPendingCountChange?.(
-        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
-      );
+      onPendingCountChange?.(getAdminActionNeededCount(nextUsers));
       setResetUserId(null);
       setResetPasswordValue('');
       setGeneratedRecovery((prev) => (prev?.userId === user.id ? null : prev));
@@ -472,9 +520,7 @@ export function AdminUsersPanel({
       }
       const nextUsers = users.filter((u) => u.id !== user.id);
       setUsers(nextUsers);
-      onPendingCountChange?.(
-        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
-      );
+      onPendingCountChange?.(getAdminActionNeededCount(nextUsers));
       setConfirmDeleteId(null);
       setFeedback({type: 'ok', text: `Deleted account ${user.username}.`});
     } catch {
@@ -525,9 +571,7 @@ export function AdminUsersPanel({
       }
       const nextUsers = [data.user, ...users];
       setUsers(nextUsers);
-      onPendingCountChange?.(
-        nextUsers.filter((u) => u.status === 'pending' || Boolean(u.adminResetRequested)).length,
-      );
+      onPendingCountChange?.(getAdminActionNeededCount(nextUsers));
       setFeedback({
         type: 'ok',
         text: `Added @${data.user.username} (${data.user.storeBranch || 'Store'}) as ${data.user.status}.`,
@@ -548,6 +592,7 @@ export function AdminUsersPanel({
 
   const pendingCount = users.filter((u) => u.status === 'pending').length;
   const recoveryCount = users.filter((u) => Boolean(u.adminResetRequested)).length;
+  const paymentCount = users.filter((u) => Boolean(u.subscriptionPaymentRequested)).length;
   const approvedCount = users.filter((u) => u.status === 'approved').length;
   const rejectedCount = users.filter((u) => u.status === 'rejected').length;
   const suspendedCount = users.filter((u) => u.status === 'suspended').length;
@@ -574,6 +619,7 @@ export function AdminUsersPanel({
     if (filter === 'all' && u.status === 'rejected') return false;
     if (filter === 'pending' && u.status !== 'pending') return false;
     if (filter === 'recovery' && !u.adminResetRequested) return false;
+    if (filter === 'payment' && !u.subscriptionPaymentRequested) return false;
     if (filter === 'approved' && u.status !== 'approved') return false;
     if (filter === 'rejected' && u.status !== 'rejected') return false;
     if (filter === 'suspended' && u.status !== 'suspended') return false;
@@ -592,204 +638,126 @@ export function AdminUsersPanel({
     );
   });
 
+  const userPageSize = 3;
+  const userPageCount = Math.max(1, Math.ceil(filteredUsers.length / userPageSize));
+  const safeUserPage = Math.min(userPage, userPageCount - 1);
+  const pagedUsers = filteredUsers.slice(
+    safeUserPage * userPageSize,
+    (safeUserPage + 1) * userPageSize,
+  );
+
   return (
-    <div className="space-y-4 pb-6">
-      {/* Header & Shared Signup Link */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 className="flex items-center gap-2 font-display text-base font-bold text-slate-900">
-              <ShieldCheck className="h-5 w-5 text-[#C8161D]" />
-              <span>Admin User Control</span>
+    <div className="flex flex-col gap-2.5 sm:gap-3">
+      {/* Compact Header & Tab Switcher */}
+      <section className="shrink-0 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 sm:px-5 sm:py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-[#C8161D] sm:h-5 sm:w-5" />
+            <h2 className="font-display text-sm font-bold text-slate-900 sm:text-base">
+              Admin User Control
             </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Store user records, branch roles, sign-in history, and access control
-            </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowAddUser((prev) => !prev)}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#C8161D] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#a91218] whitespace-nowrap"
-            >
-              <UserPlus className="h-3.5 w-3.5" />
-              <span>{showAddUser ? 'Close Form' : 'Add Store User'}</span>
-            </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap gap-1 rounded-xl bg-slate-100 p-1">
+              {(
+                [
+                  {id: 'directory', label: `Users (${activeDirectoryCount})`},
+                  {id: 'shops', label: 'Shops'},
+                  {id: 'add', label: '+ Add User'},
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setAdminTab(t.id)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
+                    adminTab === t.id
+                      ? 'bg-white text-[#0B1220] shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
 
             <button
               type="button"
               onClick={() => void handleShareSignupLink()}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#8FCBFF] bg-[#EAF5FF] px-3 py-1.5 text-xs font-bold text-[#0B4A8A] hover:bg-sky-100 whitespace-nowrap"
+              title="Share signup link"
+              className="inline-flex min-h-8 items-center gap-1 rounded-xl border border-[#8FCBFF] bg-[#EAF5FF] px-2.5 py-1 text-xs font-bold text-[#0B4A8A] hover:bg-sky-100 whitespace-nowrap"
             >
               <Share2 className="h-3.5 w-3.5" />
-              <span>Share Signup Link</span>
+              <span className="hidden sm:inline">Share</span>
             </button>
 
             <button
               type="button"
               onClick={() => void handleCopySignupLink()}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+              title="Copy signup link"
+              className="inline-flex min-h-8 items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
             >
               {copiedInvite ? (
-                <>
-                  <Check className="h-3.5 w-3.5 text-emerald-600" />
-                  <span>Copied Link</span>
-                </>
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
               ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Copy Link</span>
-                </>
+                <Copy className="h-3.5 w-3.5" />
               )}
+              <span className="hidden sm:inline">{copiedInvite ? 'Copied' : 'Copy'}</span>
             </button>
 
             <button
               type="button"
               disabled={isLoading}
               onClick={() => void loadUsers()}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#040D1E] px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+              title="Refresh"
+              className="inline-flex min-h-8 items-center gap-1 rounded-xl bg-[#040D1E] px-2.5 py-1 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
             </button>
           </div>
         </div>
 
         {/* Summary Counters */}
-        <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-100 pt-3 sm:grid-cols-5">
+        <div className="mt-2 grid grid-cols-2 gap-2 border-t border-slate-100 pt-2 sm:grid-cols-5">
           <div>
-            <p className="text-[11px] font-medium text-slate-500">No. of Users</p>
-            <p
-              title="Unique devices / MAC addresses connected"
-              className="font-mono text-base font-bold text-[#0B1220]"
-            >
+            <p className="text-xs font-medium text-slate-500">Devices</p>
+            <p className="font-mono text-sm font-bold text-[#0B1220] sm:text-base">
               {appUsage || connectedDevicesCount > 0
                 ? (appUsage?.connectedDevicesCount ?? connectedDevicesCount).toLocaleString()
                 : '—'}
             </p>
           </div>
           <div>
-            <p className="text-[11px] font-medium text-slate-500">Accounts</p>
-            <p className="font-mono text-base font-bold text-slate-900">{activeDirectoryCount}</p>
+            <p className="text-xs font-medium text-slate-500">Accounts</p>
+            <p className="font-mono text-sm font-bold text-slate-900 sm:text-base">
+              {activeDirectoryCount}
+            </p>
           </div>
           <div>
-            <p className="text-[11px] font-medium text-slate-500">Approved</p>
-            <p className="font-mono text-base font-bold text-emerald-700">{approvedCount}</p>
+            <p className="text-xs font-medium text-slate-500">Approved</p>
+            <p className="font-mono text-sm font-bold text-emerald-700 sm:text-base">
+              {approvedCount}
+            </p>
           </div>
           <div>
-            <p className="text-[11px] font-medium text-slate-500">Suspended</p>
-            <p className="font-mono text-base font-bold text-red-700">{suspendedCount}</p>
+            <p className="text-xs font-medium text-slate-500">Suspended</p>
+            <p className="font-mono text-sm font-bold text-red-700 sm:text-base">
+              {suspendedCount}
+            </p>
           </div>
           <div>
-            <p className="text-[11px] font-medium text-slate-500">App Uses</p>
-            <p className="font-mono text-base font-bold text-[#C8161D]">
+            <p className="text-xs font-medium text-slate-500">Uses</p>
+            <p className="font-mono text-sm font-bold text-[#C8161D] sm:text-base">
               {appUsage ? appUsage.totalUses.toLocaleString() : '—'}
             </p>
           </div>
         </div>
       </section>
 
-      {showAddUser && (
-        <form
-          onSubmit={(e) => void handleCreateStoreUser(e)}
-          className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5"
-        >
-          <div className="flex items-center justify-between">
-            <h3 className="font-display text-sm font-bold text-slate-900">
-              Add Store User Record
-            </h3>
-            <button
-              type="button"
-              onClick={() => setShowAddUser(false)}
-              className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <input
-              type="text"
-              required
-              value={addFullName}
-              onChange={(e) => setAddFullName(e.target.value)}
-              placeholder="Full Name (e.g. Kwame Mensah)"
-              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-            />
-            <div className="sm:col-span-2">
-              <ShopBranchSelect
-                compact
-                selection={addStoreBranch}
-                customValue={addCustomBranch}
-                extraBranches={knownBranches}
-                required
-                onSelectionChange={(val) => setAddStoreBranch(val)}
-                onCustomValueChange={(val) => {
-                  if (addStoreBranch !== CUSTOM_SHOP_SENTINEL) {
-                    setAddStoreBranch(CUSTOM_SHOP_SENTINEL);
-                  }
-                  setAddCustomBranch(val);
-                }}
-                placeholder="Enter custom store / branch name"
-              />
-            </div>
-            <input
-              type="text"
-              value={addUsername}
-              onChange={(e) => setAddUsername(e.target.value)}
-              placeholder="Username (optional, e.g. kwame.m)"
-              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-            />
-            <input
-              type="email"
-              required
-              value={addEmail}
-              onChange={(e) => setAddEmail(e.target.value)}
-              placeholder="Email (required)"
-              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-            />
-            <input
-              type="password"
-              required
-              minLength={8}
-              value={addPassword}
-              onChange={(e) => setAddPassword(e.target.value)}
-              placeholder="Initial password (min 8 chars)"
-              className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                value={addRole}
-                onChange={(e) => setAddRole(e.target.value as UserRole)}
-                className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-2.5 text-xs font-bold text-slate-900"
-              >
-                <option value="user">Store User</option>
-                <option value="admin">Admin</option>
-              </select>
-              <select
-                value={addStatus}
-                onChange={(e) => setAddStatus(e.target.value as UserStatus)}
-                className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-2.5 text-xs font-bold text-slate-900"
-              >
-                <option value="approved">Approved</option>
-                <option value="pending">Pending</option>
-              </select>
-            </div>
-          </div>
-          <button
-            type="submit"
-            disabled={isCreatingUser}
-            className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#C8161D] px-4 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-60"
-          >
-            <UserPlus className="h-4 w-4" />
-            <span>{isCreatingUser ? 'Saving Store User...' : 'Save Store User Record'}</span>
-          </button>
-        </form>
-      )}
-
       {feedback && (
         <div
-          className={`rounded-2xl border px-4 py-3 text-xs font-semibold ${
+          className={`shrink-0 rounded-xl border px-3 py-1.5 text-xs font-semibold ${
             feedback.type === 'ok'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
               : 'border-red-200 bg-red-50 text-red-700'
@@ -799,28 +767,132 @@ export function AdminUsersPanel({
         </div>
       )}
 
-      {/* Shop-Wise Reports & Company Breakdown */}
-      {shopReports && (
-        <section className="rounded-2xl border border-slate-200 bg-white p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+      {adminTab === 'add' && (
+        <form
+          onSubmit={(e) => {
+            void handleCreateStoreUser(e).then(() => {
+              setAdminTab('directory');
+            });
+          }}
+          className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5"
+        >
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-sm font-bold text-slate-900 sm:text-base">
+                Add Store User Record
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAdminTab('directory')}
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                required
+                value={addFullName}
+                onChange={(e) => setAddFullName(e.target.value)}
+                placeholder="Full Name (e.g. Kwame Mensah)"
+                className="min-h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+              />
+              <input
+                type="text"
+                value={addUsername}
+                onChange={(e) => setAddUsername(e.target.value)}
+                placeholder="Username (optional, e.g. kwame.m)"
+                className="min-h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+              />
+              <div className="sm:col-span-2">
+                <ShopBranchSelect
+                  compact
+                  selection={addStoreBranch}
+                  customValue={addCustomBranch}
+                  extraBranches={knownBranches}
+                  required
+                  onSelectionChange={(val) => setAddStoreBranch(val)}
+                  onCustomValueChange={(val) => {
+                    if (addStoreBranch !== CUSTOM_SHOP_SENTINEL) {
+                      setAddStoreBranch(CUSTOM_SHOP_SENTINEL);
+                    }
+                    setAddCustomBranch(val);
+                  }}
+                  placeholder="Enter custom store / branch name"
+                />
+              </div>
+              <input
+                type="email"
+                required
+                value={addEmail}
+                onChange={(e) => setAddEmail(e.target.value)}
+                placeholder="Email (required)"
+                className="min-h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+              />
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={addPassword}
+                onChange={(e) => setAddPassword(e.target.value)}
+                placeholder="Initial password (min 8 chars)"
+                className="min-h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+              />
+              <select
+                value={addRole}
+                onChange={(e) => setAddRole(e.target.value as UserRole)}
+                className="min-h-10 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900"
+              >
+                <option value="user">Store User</option>
+                <option value="admin">Admin</option>
+              </select>
+              <select
+                value={addStatus}
+                onChange={(e) => setAddStatus(e.target.value as UserStatus)}
+                className="min-h-10 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900"
+              >
+                <option value="approved">Approved</option>
+                <option value="pending">Pending</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={isCreatingUser}
+            className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-60"
+          >
+            <UserPlus className="h-4 w-4" />
+            <span>{isCreatingUser ? 'Saving Store User...' : 'Save Store User Record'}</span>
+          </button>
+        </form>
+      )}
+
+      {adminTab === 'shops' && shopReports && (
+        <section className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
             <div>
               <h3 className="flex items-center gap-2 font-display text-sm font-bold text-slate-900">
                 <Building2 className="h-4 w-4 text-[#0B63B8]" />
                 <span>Shop-Wise Reports &amp; Activity</span>
               </h3>
-              <p className="mt-0.5 text-xs text-slate-500">
+              <p className="text-xs text-slate-500">
                 {shopReports.companyTotalBranchesActive} active shop
                 {shopReports.companyTotalBranchesActive === 1 ? '' : 's'} ·{' '}
-                {shopReports.companyTotalLookups.toLocaleString()} company lookups ·{' '}
-                {shopReports.companyTotalBarcodesLinked.toLocaleString()} barcodes linked
+                {shopReports.companyTotalLookups.toLocaleString()} lookups ·{' '}
+                {shopReports.companyTotalBarcodesLinked.toLocaleString()} barcodes
               </p>
             </div>
             <button
               type="button"
-              onClick={() => setShowAllEmptyBranches((prev) => !prev)}
-              className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+              onClick={() => {
+                setShowAllEmptyBranches((prev) => !prev);
+                setShopPage(0);
+              }}
+              className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
             >
-              {showAllEmptyBranches ? 'Active Shops Only' : 'Show All Branches'}
+              {showAllEmptyBranches ? 'Active Shops' : 'All Branches'}
             </button>
           </div>
 
@@ -835,215 +907,214 @@ export function AdminUsersPanel({
                 (branchFilter !== 'all' &&
                   s.storeBranch.toLowerCase() === branchFilter.toLowerCase()),
             );
-
-            const selectedShopSummary =
-              branchFilter !== 'all'
-                ? shopReports.shops.find(
-                    (s) => s.storeBranch.toLowerCase() === branchFilter.toLowerCase(),
-                  )
-                : null;
+            const shopPageSize = 4;
+            const shopPageCount = Math.max(1, Math.ceil(visibleShops.length / shopPageSize));
+            const safeShopPage = Math.min(shopPage, shopPageCount - 1);
+            const pagedShops = visibleShops.slice(
+              safeShopPage * shopPageSize,
+              (safeShopPage + 1) * shopPageSize,
+            );
 
             return (
-              <div className="mt-3 space-y-3">
-                {visibleShops.length === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    No shop lookup or sign-in activity recorded yet.
-                  </p>
-                ) : (
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {visibleShops.slice(0, showAllEmptyBranches ? 60 : 20).map((shop) => {
-                      const isSelected =
-                        branchFilter !== 'all' &&
-                        shop.storeBranch.toLowerCase() === branchFilter.toLowerCase();
-                      return (
-                        <button
-                          key={shop.storeBranch}
-                          type="button"
-                          onClick={() =>
-                            setBranchFilter(isSelected ? 'all' : shop.storeBranch)
-                          }
-                          className={`rounded-xl border p-3 text-left transition-colors ${
-                            isSelected
-                              ? 'border-[#0B63B8] bg-[#EAF5FF]'
-                              : 'border-slate-200 bg-slate-50/70 hover:bg-slate-100'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="truncate text-xs font-extrabold text-slate-900">
-                              {shop.storeBranch}
-                            </span>
-                            <span className="shrink-0 font-mono text-[11px] font-bold text-[#0B63B8]">
-                              {shop.approvedUserCount}/{shop.userCount} staff
-                            </span>
-                          </div>
-                          <div className="mt-1.5 grid grid-cols-4 gap-1 text-[11px] text-slate-600">
-                            <span>
-                              Uses:{' '}
-                              <strong className="font-mono text-slate-900">
-                                {shop.totalUses}
-                              </strong>
-                            </span>
-                            <span>
-                              Lookups:{' '}
-                              <strong className="font-mono text-slate-900">
-                                {shop.totalLookups}
-                              </strong>
-                            </span>
-                            <span>
-                              Links:{' '}
-                              <strong className="font-mono text-slate-900">
-                                {shop.totalBarcodesLinked}
-                              </strong>
-                            </span>
-                            <span>
-                              Sign-Ins:{' '}
-                              <strong className="font-mono text-slate-900">
-                                {shop.totalSignIns}
-                              </strong>
-                            </span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+              <>
+                <div className="pt-2.5">
+                  {visibleShops.length === 0 ? (
+                    <p className="py-8 text-center text-xs text-slate-500">
+                      No shop lookup or sign-in activity recorded yet.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {pagedShops.map((shop) => {
+                        const isSelected =
+                          branchFilter !== 'all' &&
+                          shop.storeBranch.toLowerCase() === branchFilter.toLowerCase();
+                        return (
+                          <button
+                            key={shop.storeBranch}
+                            type="button"
+                            onClick={() => {
+                              setBranchFilter(isSelected ? 'all' : shop.storeBranch);
+                              setUserPage(0);
+                              setAdminTab('directory');
+                            }}
+                            className={`rounded-xl border p-3 text-left transition-colors ${
+                              isSelected
+                                ? 'border-[#0B63B8] bg-[#EAF5FF]'
+                                : 'border-slate-200 bg-slate-50/70 hover:bg-slate-100'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="truncate text-xs font-extrabold text-slate-900">
+                                {shop.storeBranch}
+                              </span>
+                              <span className="shrink-0 font-mono text-xs font-bold text-[#0B63B8]">
+                                {shop.approvedUserCount}/{shop.userCount} staff
+                              </span>
+                            </div>
+                            <div className="mt-1.5 grid grid-cols-2 gap-1 text-xs text-slate-600 sm:grid-cols-4">
+                              <span>
+                                Uses:{' '}
+                                <strong className="font-mono text-slate-900">
+                                  {shop.totalUses}
+                                </strong>
+                              </span>
+                              <span>
+                                Lookups:{' '}
+                                <strong className="font-mono text-slate-900">
+                                  {shop.totalLookups}
+                                </strong>
+                              </span>
+                              <span>
+                                Links:{' '}
+                                <strong className="font-mono text-slate-900">
+                                  {shop.totalBarcodesLinked}
+                                </strong>
+                              </span>
+                              <span>
+                                Sign-Ins:{' '}
+                                <strong className="font-mono text-slate-900">
+                                  {shop.totalSignIns}
+                                </strong>
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
 
-                {selectedShopSummary && (
-                  <div className="rounded-xl border border-[#8FCBFF] bg-[#EAF5FF]/50 p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-xs font-extrabold text-[#0B4A8A]">
-                        Recent Lookups Entered at {selectedShopSummary.storeBranch}
-                      </p>
+                {visibleShops.length > shopPageSize && (
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs text-slate-600">
+                    <span>
+                      Page {safeShopPage + 1} of {shopPageCount}
+                    </span>
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setBranchFilter('all')}
-                        className="text-[11px] font-bold text-[#0B63B8] hover:underline"
+                        disabled={safeShopPage === 0}
+                        onClick={() => setShopPage((p) => Math.max(0, p - 1))}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
                       >
-                        Clear Shop Filter
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <span>Prev</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeShopPage >= shopPageCount - 1}
+                        onClick={() => setShopPage((p) => Math.min(shopPageCount - 1, p + 1))}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                      >
+                        <span>Next</span>
+                        <ChevronRight className="h-3.5 w-3.5" />
                       </button>
                     </div>
-                    {selectedShopSummary.recentLookups.length === 0 ? (
-                      <p className="mt-1.5 text-xs text-slate-600">
-                        No recent item lookups recorded for this shop yet.
-                      </p>
-                    ) : (
-                      <ul className="mt-2 divide-y divide-sky-200/70 rounded-lg border border-sky-200 bg-white">
-                        {selectedShopSummary.recentLookups.slice(0, 10).map((entry) => (
-                          <li
-                            key={entry.id}
-                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate font-semibold text-slate-900">
-                                {entry.itemName}
-                              </p>
-                              <p className="truncate text-[11px] text-slate-500">
-                                <span className="font-mono font-semibold text-slate-700">
-                                  {entry.itemCode}
-                                </span>
-                                {entry.barcode && entry.barcode !== entry.itemCode
-                                  ? ` · ${entry.barcode}`
-                                  : ''}
-                                {` · @${entry.username}`}
-                              </p>
-                            </div>
-                            <div className="shrink-0 text-right">
-                              <p className="font-mono font-bold text-[#C8161D]">
-                                {entry.sellingPrice || '—'}
-                              </p>
-                              <p className="text-[10px] text-slate-500">
-                                Qty {entry.shopQty || '0'}
-                              </p>
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
                   </div>
                 )}
-              </div>
+              </>
             );
           })()}
         </section>
       )}
 
-      {/* Store Branches & Status Filters */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        {storeBranchEntries.length > 0 && (
-          <div className="mb-3 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3">
-            <label
-              htmlFor="admin-shop-filter"
-              className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 uppercase"
-            >
-              <Building2 className="h-3.5 w-3.5 text-[#0B63B8]" />
-              <span>Filter Shop:</span>
-            </label>
-            <select
-              id="admin-shop-filter"
-              value={branchFilter}
-              onChange={(e) => setBranchFilter(e.target.value)}
-              className="h-9 min-w-[200px] flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-bold text-slate-900 focus:border-[#0B63B8] focus:bg-white focus:outline-none"
-            >
-              <option value="all">All Shops ({activeDirectoryCount} accounts)</option>
-              {storeBranchEntries.map(([branch, count]) => (
-                <option key={branch} value={branch}>
-                  {branch} ({count})
-                </option>
+      {/* Users Directory Tab */}
+      {adminTab === 'directory' && (
+        <section className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4">
+          <div className="shrink-0 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {storeBranchEntries.length > 0 && (
+                <select
+                  aria-label="Filter by shop"
+                  value={branchFilter}
+                  onChange={(e) => {
+                    setBranchFilter(e.target.value);
+                    setUserPage(0);
+                  }}
+                  className="min-h-9 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#0B63B8] focus:bg-white focus:outline-none"
+                >
+                  <option value="all">All Shops ({activeDirectoryCount})</option>
+                  {storeBranchEntries.map(([branch, count]) => (
+                    <option key={branch} value={branch}>
+                      {branch} ({count})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <div className="relative min-w-[160px] flex-1">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={searchTerm}
+                  onChange={(e) => {
+                    setSearchTerm(e.target.value);
+                    setUserPage(0);
+                  }}
+                  placeholder="Filter name, branch, email..."
+                  className="min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ['all', `All (${activeDirectoryCount})`],
+                  ...(pendingCount > 0 || filter === 'pending'
+                    ? ([['pending', `Pending (${pendingCount})`]] as Array<[FilterTab, string]>)
+                    : []),
+                  ...(recoveryCount > 0 || filter === 'recovery'
+                    ? ([['recovery', `Recovery (${recoveryCount})`]] as Array<[FilterTab, string]>)
+                    : []),
+                  ...(paymentCount > 0 || filter === 'payment'
+                    ? ([['payment', `Payment (${paymentCount})`]] as Array<[FilterTab, string]>)
+                    : []),
+                  ['approved', `Approved (${approvedCount})`],
+                  ...(rejectedCount > 0 || filter === 'rejected'
+                    ? ([['rejected', `Rejected (${rejectedCount})`]] as Array<[FilterTab, string]>)
+                    : []),
+                  ['suspended', `Suspended (${suspendedCount})`],
+                ] as Array<[FilterTab, string]>
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setFilter(key);
+                    setUserPage(0);
+                  }}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
+                    filter === key
+                      ? 'bg-[#C8161D] text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
               ))}
-            </select>
+            </div>
           </div>
-        )}
 
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              ['all', `All (${activeDirectoryCount})`],
-              ...(pendingCount > 0 || filter === 'pending'
-                ? ([['pending', `Pending (${pendingCount})`]] as Array<[FilterTab, string]>)
-                : []),
-              ...(recoveryCount > 0 || filter === 'recovery'
-                ? ([['recovery', `Recovery (${recoveryCount})`]] as Array<[FilterTab, string]>)
-                : []),
-              ['approved', `Approved (${approvedCount})`],
-              ...(rejectedCount > 0 || filter === 'rejected'
-                ? ([['rejected', `Rejected (${rejectedCount})`]] as Array<[FilterTab, string]>)
-                : []),
-              ['suspended', `Suspended (${suspendedCount})`],
-            ] as Array<[FilterTab, string]>
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setFilter(key)}
-              className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
-                filter === key
-                  ? 'bg-[#C8161D] text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="relative mt-3">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input
-            type="search"
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Filter by name, store branch, username, or email..."
-            className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 pr-3 pl-9 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-          />
-        </div>
-
-        {isLoading ? (
-          <p className="mt-4 text-xs text-slate-500">Loading store user records...</p>
-        ) : filteredUsers.length === 0 ? (
-          <p className="mt-4 text-xs text-slate-500">No store user records match this view.</p>
-        ) : (
-          <ul className="mt-4 divide-y divide-slate-100 border-t border-slate-100">
-            {filteredUsers.map((u) => {
+          <div className="pt-2">
+            {isLoading ? (
+              <p className="py-8 text-center text-xs text-slate-500">
+                Loading store user records...
+              </p>
+            ) : filteredUsers.length === 0 ? (
+              <p className="py-8 text-center text-xs text-slate-500">
+                No store user records match this view.
+              </p>
+            ) : (
+              <ul className="divide-y divide-slate-100 border-t border-slate-100">
+                {(editingId || resetUserId || confirmDeleteId
+                  ? pagedUsers.filter(
+                      (item) =>
+                        item.id === editingId ||
+                        item.id === resetUserId ||
+                        item.id === confirmDeleteId,
+                    )
+                  : pagedUsers
+                ).map((u) => {
               const isSelf = u.id === currentUser.id;
               const isEditing = editingId === u.id;
               const isResetting = resetUserId === u.id;
@@ -1051,7 +1122,7 @@ export function AdminUsersPanel({
               const signInCount = u.signInCount ?? (u.lastLoginAt ? 1 : 0);
 
               return (
-                <li key={u.id} className="py-3.5">
+                <li key={u.id} className="py-2.5">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1059,13 +1130,13 @@ export function AdminUsersPanel({
                           {u.fullName || u.username}
                         </p>
                         {u.storeBranch && (
-                          <span className="inline-flex items-center gap-1 rounded-md bg-[#EAF5FF] px-2 py-0.5 text-[10px] font-extrabold text-[#0B4A8A] uppercase">
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#EAF5FF] px-2 py-0.5 text-xs font-extrabold text-[#0B4A8A] uppercase">
                             <Building2 className="h-3 w-3" />
                             <span>{u.storeBranch}</span>
                           </span>
                         )}
                         <span
-                          className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                          className={`rounded-md px-2 py-0.5 text-xs font-extrabold uppercase ${
                             u.status === 'approved'
                               ? 'bg-emerald-50 text-emerald-700'
                               : u.status === 'pending'
@@ -1076,13 +1147,33 @@ export function AdminUsersPanel({
                           {u.status}
                         </span>
                         {u.role === 'admin' && (
-                          <span className="rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-white uppercase">
+                          <span className="rounded-md bg-slate-900 px-2 py-0.5 text-xs font-extrabold text-white uppercase">
                             Admin
                           </span>
                         )}
                         {u.adminResetRequested && (
-                          <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900 uppercase">
+                          <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-extrabold text-amber-900 uppercase">
                             Reset Requested
+                          </span>
+                        )}
+                        {u.subscriptionStatus === 'trial' && !u.isTrialExpired && (
+                          <span className="rounded-md bg-[#FFF7DA] px-2 py-0.5 text-xs font-extrabold text-[#8C4A0B] uppercase">
+                            Trial {typeof u.trialDaysRemaining === 'number' ? `${u.trialDaysRemaining}d` : '30d'}
+                          </span>
+                        )}
+                        {(u.subscriptionStatus === 'expired' || u.isTrialExpired) && (
+                          <span className="rounded-md bg-red-100 px-2 py-0.5 text-xs font-extrabold text-red-800 uppercase">
+                            Trial Expired
+                          </span>
+                        )}
+                        {u.subscriptionStatus === 'active' && (
+                          <span className="rounded-md bg-[#EEFAF2] px-2 py-0.5 text-xs font-extrabold text-[#0F8A4B] uppercase">
+                            Paid Active
+                          </span>
+                        )}
+                        {u.subscriptionPaymentRequested && (
+                          <span className="rounded-md bg-sky-100 px-2 py-0.5 text-xs font-extrabold text-sky-900 uppercase">
+                            Payment Submitted
                           </span>
                         )}
                       </div>
@@ -1095,13 +1186,21 @@ export function AdminUsersPanel({
                       </p>
 
                       {u.adminResetRequested && (
-                        <p className="mt-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-900">
+                        <p className="mt-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-900">
                           Recovery requested {formatRecordTimestamp(u.adminResetRequestedAt)}
                           {u.resetRequestNote ? ` · Note: "${u.resetRequestNote}"` : ''}
                         </p>
                       )}
 
-                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                      {u.subscriptionPaymentRequested && (
+                        <p className="mt-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-900">
+                          Subscription payment submitted{' '}
+                          {formatRecordTimestamp(u.subscriptionPaymentRequestedAt)}
+                          {u.subscriptionPaymentRef ? ` · Ref: ${u.subscriptionPaymentRef}` : ''}
+                        </p>
+                      )}
+
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500">
                         <span className="inline-flex items-center gap-1">
                           <Clock className="h-3 w-3 text-slate-400" />
                           <span>Registered {formatRecordTimestamp(u.createdAt)}</span>
@@ -1132,7 +1231,7 @@ export function AdminUsersPanel({
                         <button
                           type="button"
                           onClick={() => void handleQuickStatus(u, 'approved')}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-xs font-bold text-white hover:bg-emerald-700"
+                          className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-emerald-700"
                         >
                           <UserCheck className="h-3.5 w-3.5" />
                           <span>Approve</span>
@@ -1143,18 +1242,45 @@ export function AdminUsersPanel({
                         <button
                           type="button"
                           onClick={() => void handleQuickStatus(u, 'rejected')}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-xs font-bold text-white hover:bg-red-700"
+                          className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-red-700"
                         >
                           <X className="h-3.5 w-3.5" />
                           <span>Cancel</span>
                         </button>
                       )}
 
+                      {u.role !== 'admin' &&
+                        (u.subscriptionStatus === 'trial' ||
+                          u.subscriptionStatus === 'expired' ||
+                          u.isTrialExpired ||
+                          u.subscriptionPaymentRequested) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSubscriptionAction(u, 'activate_paid')}
+                            className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#0B63B8] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#09529a]"
+                          >
+                            <CreditCard className="h-3.5 w-3.5" />
+                            <span>Restore Paid</span>
+                          </button>
+                        )}
+
+                      {u.role !== 'admin' &&
+                        (u.subscriptionStatus === 'expired' || u.isTrialExpired) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSubscriptionAction(u, 'start_trial')}
+                            className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>30d Trial</span>
+                          </button>
+                        )}
+
                       {u.status === 'approved' && !isSelf && (
                         <button
                           type="button"
                           onClick={() => void handleQuickStatus(u, 'suspended')}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-xs font-bold text-amber-900 hover:bg-amber-100"
+                          className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100"
                         >
                           <Ban className="h-3.5 w-3.5" />
                           <span>Suspend</span>
@@ -1166,7 +1292,7 @@ export function AdminUsersPanel({
                           <button
                             type="button"
                             onClick={() => (isEditing ? setEditingId(null) : startEdit(u))}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                            className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                           >
                             <Edit3 className="h-3.5 w-3.5" />
                             <span>Edit</span>
@@ -1180,7 +1306,7 @@ export function AdminUsersPanel({
                               setEditingId(null);
                               setConfirmDeleteId(null);
                             }}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                            className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                           >
                             <KeyRound className="h-3.5 w-3.5" />
                             <span>Reset</span>
@@ -1196,7 +1322,7 @@ export function AdminUsersPanel({
                             setEditingId(null);
                             setResetUserId(null);
                           }}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 text-xs font-semibold text-red-700 hover:bg-red-100"
+                          className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           <span>Delete</span>
@@ -1218,7 +1344,7 @@ export function AdminUsersPanel({
                           value={editFullName}
                           onChange={(e) => setEditFullName(e.target.value)}
                           placeholder="Full name"
-                          className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-900"
+                          className="min-h-9 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900"
                         />
                         <input
                           type="text"
@@ -1226,7 +1352,7 @@ export function AdminUsersPanel({
                           value={editUsername}
                           onChange={(e) => setEditUsername(e.target.value)}
                           placeholder="Username"
-                          className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs font-semibold text-slate-900"
+                          className="min-h-9 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900"
                         />
                         <input
                           type="email"
@@ -1234,7 +1360,7 @@ export function AdminUsersPanel({
                           value={editEmail}
                           onChange={(e) => setEditEmail(e.target.value)}
                           placeholder="Email"
-                          className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-900"
+                          className="min-h-9 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
                         />
                         <div className="sm:col-span-2">
                           <ShopBranchSelect
@@ -1253,12 +1379,12 @@ export function AdminUsersPanel({
                             placeholder="Enter custom store / branch name"
                           />
                         </div>
-                        <div className="grid grid-cols-2 gap-2 sm:col-span-2">
+                        <div className="grid grid-cols-1 gap-2 sm:col-span-2 sm:grid-cols-2">
                           <select
                             value={editRole}
                             onChange={(e) => setEditRole(e.target.value as UserRole)}
                             disabled={isSelf}
-                            className="h-9 rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold text-slate-900 disabled:opacity-60"
+                            className="min-h-9 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-bold text-slate-900 disabled:opacity-60"
                           >
                             <option value="user">User</option>
                             <option value="admin">Admin</option>
@@ -1267,7 +1393,7 @@ export function AdminUsersPanel({
                             value={editStatus}
                             onChange={(e) => setEditStatus(e.target.value as UserStatus)}
                             disabled={isSelf}
-                            className="h-9 rounded-lg border border-slate-300 bg-white px-2 text-xs font-bold text-slate-900 disabled:opacity-60"
+                            className="min-h-9 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-bold text-slate-900 disabled:opacity-60"
                           >
                             <option value="approved">Approved</option>
                             <option value="pending">Pending</option>
@@ -1276,10 +1402,10 @@ export function AdminUsersPanel({
                           </select>
                         </div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="submit"
-                          className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#040D1E] px-3 text-xs font-bold text-white hover:bg-slate-800"
+                          className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#040D1E] px-3 py-1 text-xs font-bold text-white hover:bg-slate-800"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
                           <span>Save User</span>
@@ -1287,7 +1413,7 @@ export function AdminUsersPanel({
                         <button
                           type="button"
                           onClick={() => setEditingId(null)}
-                          className="inline-flex h-8 items-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700"
+                          className="inline-flex min-h-8 items-center rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700"
                         >
                           Cancel
                         </button>
@@ -1309,11 +1435,11 @@ export function AdminUsersPanel({
                           value={resetPasswordValue}
                           onChange={(e) => setResetPasswordValue(e.target.value)}
                           placeholder="Set new temporary password (min 8 chars)"
-                          className="h-9 min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-900"
+                          className="min-h-9 min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
                         />
                         <button
                           type="submit"
-                          className="inline-flex h-9 items-center gap-1 rounded-lg bg-[#C8161D] px-3 text-xs font-bold text-white hover:bg-[#a91218]"
+                          className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-[#C8161D] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#a91218]"
                         >
                           <KeyRound className="h-3.5 w-3.5" />
                           <span>Set Password</span>
@@ -1321,14 +1447,14 @@ export function AdminUsersPanel({
                       </form>
 
                       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2">
-                        <span className="text-[11px] font-medium text-slate-600">
+                        <span className="text-xs font-medium text-slate-600">
                           Or issue a 24-hour one-time recovery code for the login page:
                         </span>
                         <button
                           type="button"
                           disabled={isGeneratingRecovery}
                           onClick={() => void handleGenerateRecoveryCode(u)}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                          className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
                         >
                           <ShieldCheck className="h-3.5 w-3.5 text-[#0B63B8]" />
                           <span>
@@ -1348,7 +1474,7 @@ export function AdminUsersPanel({
                           <button
                             type="button"
                             onClick={() => void handleCopyRecoveryCode(generatedRecovery.code)}
-                            className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-300 bg-white px-2 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100"
+                            className="inline-flex min-h-7 items-center gap-1 rounded-md border border-emerald-300 bg-white px-2 py-1 text-xs font-bold text-emerald-800 hover:bg-emerald-100"
                           >
                             <Copy className="h-3 w-3" />
                             <span>Copy</span>
@@ -1364,18 +1490,18 @@ export function AdminUsersPanel({
                       <span className="text-xs font-bold text-red-800">
                         Permanently delete @{u.username}?
                       </span>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() => void handleDeleteUser(u)}
-                          className="inline-flex h-8 items-center rounded-lg bg-red-600 px-3 text-xs font-bold text-white hover:bg-red-700"
+                          className="inline-flex min-h-8 items-center rounded-lg bg-red-600 px-3 py-1 text-xs font-bold text-white hover:bg-red-700"
                         >
                           Confirm Delete
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
-                          className="inline-flex h-8 items-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700"
+                          className="inline-flex min-h-8 items-center rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700"
                         >
                           Cancel
                         </button>
@@ -1386,8 +1512,38 @@ export function AdminUsersPanel({
               );
             })}
           </ul>
-        )}
-      </section>
+            )}
+          </div>
+
+          {filteredUsers.length > userPageSize && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs text-slate-600">
+              <span>
+                Page {safeUserPage + 1} of {userPageCount} ({filteredUsers.length})
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeUserPage === 0}
+                  onClick={() => setUserPage((p) => Math.max(0, p - 1))}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Prev</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={safeUserPage >= userPageCount - 1}
+                  onClick={() => setUserPage((p) => Math.min(userPageCount - 1, p + 1))}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

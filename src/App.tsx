@@ -1,4 +1,4 @@
-import {type FormEvent, Suspense, lazy, useCallback, useEffect, useRef, useState} from 'react';
+import {type CSSProperties, type FormEvent, Suspense, lazy, useCallback, useEffect, useRef, useState} from 'react';
 import {
   ArrowLeft,
   Bell,
@@ -21,6 +21,7 @@ import {
 import {AuthGate} from './components/AuthGate.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {apiUrl} from './utils/apiUrl.ts';
+import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from './utils/textScale.ts';
 import {
   type ScanFeedbackMode,
   executeScanFeedback,
@@ -38,6 +39,9 @@ const BarcodeScannerViewport = lazy(() =>
     default: m.BarcodeScannerViewport,
   })),
 );
+const LandingHome = lazy(() =>
+  import('./components/LandingHome.tsx').then((m) => ({default: m.LandingHome})),
+);
 const PriceDisplayCard = lazy(() =>
   import('./components/PriceDisplayCard.tsx').then((m) => ({default: m.PriceDisplayCard})),
 );
@@ -47,10 +51,17 @@ const ProfileView = lazy(() =>
 const ScanHistoryList = lazy(() =>
   import('./components/ScanHistoryList.tsx').then((m) => ({default: m.ScanHistoryList})),
 );
+const StockReceivingPanel = lazy(() =>
+  import('./components/StockReceivingPanel.tsx').then((m) => ({default: m.StockReceivingPanel})),
+);
+const StockReportsPanel = lazy(() =>
+  import('./components/StockReportsPanel.tsx').then((m) => ({default: m.StockReportsPanel})),
+);
 import {
   clearScanHistoryInRedis,
   ensureCatalogSeeded,
   fetchScanHistoryFromRedis,
+  fetchStockReceipts,
   getDatabaseStats,
   getOrCreateClientDeviceId,
   getTodayDateString,
@@ -62,6 +73,7 @@ import {
   setCatalogAuthCallbacks,
   syncAppUsageWithServer,
   syncBarcodesSnapshot,
+  syncPendingStockReceipts,
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
 import type {
@@ -74,10 +86,16 @@ import type {
   ScanHistoryEntry,
 } from './types/catalog.ts';
 
-type ActivePanel = 'scanner' | 'database' | 'profile' | 'admin';
+type ActivePanel =
+  | 'home'
+  | 'scanner'
+  | 'receiving'
+  | 'reports'
+  | 'database'
+  | 'profile'
+  | 'admin';
 
 const MAX_HISTORY_ITEMS = 15;
-const SCALE_STEPS = [0.85, 1, 1.15, 1.3];
 
 async function fetchWithTimeout(
   input: string,
@@ -156,7 +174,11 @@ export default function App() {
   const [pendingAdminCount, setPendingAdminCount] = useState(0);
 
   // Scanner & panel state
-  const [activePanel, setActivePanel] = useState<ActivePanel>('scanner');
+  const [activePanel, setActivePanel] = useState<ActivePanel>('home');
+  const [receiptSummary, setReceiptSummary] = useState<{total: number; expiringSoon: number}>({
+    total: 0,
+    expiringSoon: 0,
+  });
   const [barcode, setBarcode] = useState('');
   const [isScanning, setIsScanning] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -165,7 +187,7 @@ export default function App() {
   const [lookupResult, setLookupResult] = useState<LookupResponse | null>(null);
   const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
   const [dbStats, setDbStats] = useState<DatabaseStats | null>(null);
-  const [scaleIndex, setScaleIndex] = useState(1);
+  const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [canFullscreen] = useState(() => isFullscreenSupported());
   const [feedbackMode, setFeedbackMode] = useState<ScanFeedbackMode>(() =>
@@ -191,7 +213,23 @@ export default function App() {
       currentUser.status === 'approved' &&
       authToken,
   );
-  const textScale = SCALE_STEPS[scaleIndex] ?? 1;
+  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
+
+  useEffect(() => {
+    saveScaleIndex(scaleIndex);
+  }, [scaleIndex]);
+
+  useEffect(() => {
+    const syncScale = () => {
+      setScaleIndex(loadSavedScaleIndex());
+    };
+    window.addEventListener('demaadi:text-scale-changed', syncScale);
+    window.addEventListener('storage', syncScale);
+    return () => {
+      window.removeEventListener('demaadi:text-scale-changed', syncScale);
+      window.removeEventListener('storage', syncScale);
+    };
+  }, []);
 
   const showSyncCompletionNotice = useCallback((message: string) => {
     setSyncDoneBanner(message);
@@ -265,18 +303,21 @@ export default function App() {
     }
   }, []);
 
-  const handleUnauthorized = useCallback(() => {
-    authEpochRef.current += 1;
-    activeRequestIdRef.current += 1;
-    authTokenRef.current = null;
-    setAuthToken(null);
-    setCurrentUser(null);
-    setIsScanning(false);
-    setActivePanel('scanner');
-    setPendingAdminCount(0);
-    setAuthNotice('Your session expired. Please sign in again.');
-    void refreshAuthStatus();
-  }, [refreshAuthStatus]);
+  const handleUnauthorized = useCallback(
+    (reason?: string) => {
+      authEpochRef.current += 1;
+      activeRequestIdRef.current += 1;
+      authTokenRef.current = null;
+      setAuthToken(null);
+      setCurrentUser(null);
+      setIsScanning(false);
+      setActivePanel('home');
+      setPendingAdminCount(0);
+      setAuthNotice(reason || 'Your session expired. Please sign in again.');
+      void refreshAuthStatus();
+    },
+    [refreshAuthStatus],
+  );
 
   useEffect(() => {
     setCatalogAuthCallbacks({
@@ -388,6 +429,29 @@ export default function App() {
     [isApprovedSession, showSyncCompletionNotice],
   );
 
+  const refreshReceiptSummary = useCallback(async () => {
+    if (!isApprovedSession || !currentUser) {
+      return;
+    }
+    try {
+      const {receipts} = await fetchStockReceipts(isOnline, {
+        userStoreBranch: currentUser.storeBranch,
+        isAdmin: currentUser.role === 'admin',
+      });
+      const today = getTodayDateString();
+      const todayMs = new Date(`${today}T00:00:00`).getTime();
+      const expiringSoon = receipts.filter((r) => {
+        const expMs = new Date(`${r.expiryDate}T00:00:00`).getTime();
+        if (Number.isNaN(expMs)) return false;
+        const diffDays = Math.ceil((expMs - todayMs) / (1000 * 60 * 60 * 24));
+        return diffDays <= 30;
+      }).length;
+      setReceiptSummary({total: receipts.length, expiringSoon});
+    } catch {
+      // Ignore transient receipt summary error
+    }
+  }, [isApprovedSession, currentUser, isOnline]);
+
   useEffect(() => {
     const wentOnline = isOnline && !prevOnlineRef.current;
     prevOnlineRef.current = isOnline;
@@ -397,9 +461,18 @@ export default function App() {
     if (wentOnline && isApprovedSession) {
       void triggerDailySyncIfDue(false);
       void syncBarcodesSnapshot();
+      void syncPendingStockReceipts().then(() => {
+        void refreshReceiptSummary();
+      });
       void syncAppUsageWithServer(true).then(() => getDatabaseStats().then(setDbStats).catch(() => {}));
     }
-  }, [isOnline, isApprovedSession, refreshAuthStatus, triggerDailySyncIfDue]);
+  }, [
+    isOnline,
+    isApprovedSession,
+    refreshAuthStatus,
+    triggerDailySyncIfDue,
+    refreshReceiptSummary,
+  ]);
 
   const handleAuthenticated = useCallback((token: string | null, user: AuthUser) => {
     authEpochRef.current += 1;
@@ -408,7 +481,7 @@ export default function App() {
     setAuthToken(token);
     setCurrentUser(user);
     setAuthNotice(null);
-    setActivePanel('scanner');
+    setActivePanel('home');
     void recordLocalAppUse('session', false);
   }, []);
 
@@ -432,7 +505,8 @@ export default function App() {
     setBarcode('');
     setLookupResult(null);
     setHistory([]);
-    setActivePanel('scanner');
+    setReceiptSummary({total: 0, expiringSoon: 0});
+    setActivePanel('home');
     setPendingAdminCount(0);
     setAdminApprovalAlert(null);
     lastPendingCountRef.current = null;
@@ -500,13 +574,30 @@ export default function App() {
         if (active && Array.isArray(data.users)) {
           const pendingUsers = data.users.filter((u) => u.status === 'pending');
           const recoveryUsers = data.users.filter((u) => Boolean(u.adminResetRequested));
-          const nextPending = pendingUsers.length + recoveryUsers.length;
+          const paymentUsers = data.users.filter((u) => Boolean(u.subscriptionPaymentRequested));
+          const nextPending = data.users.filter(
+            (u) =>
+              u.status === 'pending' ||
+              Boolean(u.adminResetRequested) ||
+              Boolean(u.subscriptionPaymentRequested),
+          ).length;
           const prevPending = lastPendingCountRef.current;
           setPendingAdminCount(nextPending);
           lastPendingCountRef.current = nextPending;
 
           if (nextPending > 0 && (prevPending === null || nextPending > prevPending)) {
-            if (recoveryUsers.length > 0 && pendingUsers.length === 0) {
+            if (
+              paymentUsers.length > 0 &&
+              pendingUsers.length === 0 &&
+              recoveryUsers.length === 0
+            ) {
+              const latestPay = paymentUsers[0];
+              setAdminApprovalAlert(
+                paymentUsers.length === 1 && latestPay
+                  ? `Subscription payment confirmation submitted: ${latestPay.fullName || latestPay.username}`
+                  : `${paymentUsers.length} subscription payment confirmations waiting in Admin Control.`,
+              );
+            } else if (recoveryUsers.length > 0 && pendingUsers.length === 0) {
               const latestRec = recoveryUsers[0];
               setAdminApprovalAlert(
                 recoveryUsers.length === 1 && latestRec
@@ -516,7 +607,10 @@ export default function App() {
             } else {
               const latest = pendingUsers[0];
               setAdminApprovalAlert(
-                pendingUsers.length === 1 && latest && recoveryUsers.length === 0
+                pendingUsers.length === 1 &&
+                  latest &&
+                  recoveryUsers.length === 0 &&
+                  paymentUsers.length === 0
                   ? `Account pending admin approval: ${latest.fullName || latest.username}`
                   : `${nextPending} user requests waiting in Admin Control.`,
               );
@@ -619,6 +713,15 @@ export default function App() {
     };
   }, [isApprovedSession, activePanel, isOnline]);
 
+  // Load receipt metrics for landing tiles when authenticated
+  useEffect(() => {
+    if (!isApprovedSession) {
+      setReceiptSummary({total: 0, expiringSoon: 0});
+      return;
+    }
+    void refreshReceiptSummary();
+  }, [isApprovedSession, currentUser?.id, refreshReceiptSummary]);
+
   useEffect(() => {
     if (!isApprovedSession) {
       return;
@@ -626,13 +729,16 @@ export default function App() {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
         void syncBarcodesSnapshot();
+        void syncPendingStockReceipts().then(() => {
+          void refreshReceiptSummary();
+        });
         void syncAppUsageWithServer(true);
         void triggerDailySyncIfDue(false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [isApprovedSession, triggerDailySyncIfDue]);
+  }, [isApprovedSession, triggerDailySyncIfDue, refreshReceiptSummary]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -898,14 +1004,20 @@ export default function App() {
   }, []);
 
   const handleHeaderBack = useCallback(() => {
-    if (activePanel !== 'scanner') {
-      setActivePanel('scanner');
+    if (activePanel !== 'home') {
+      setIsScanning(false);
+      setActivePanel('home');
+    }
+  }, [activePanel]);
+
+  const handleExitButton = useCallback(() => {
+    if (activePanel !== 'home') {
+      setIsScanning(false);
+      setActivePanel('home');
       return;
     }
-    if (isScanning || lookupResult || barcode) {
-      handleClear();
-    }
-  }, [activePanel, isScanning, lookupResult, barcode, handleClear]);
+    void handleExitApp();
+  }, [activePanel, handleExitApp]);
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -1016,7 +1128,10 @@ export default function App() {
   // Brief initial auth session check before rendering gate
   if (!authStatusLoaded && !isApprovedSession) {
     return (
-      <div className="min-h-screen-safe flex w-full flex-col items-center justify-center bg-[#F6F7F9] px-4 text-center">
+      <div
+        style={{'--app-text-scale': String(textScale)} as CSSProperties}
+        className="app-scaled-surface min-h-screen-safe flex w-full flex-col items-center justify-center bg-[#F6F7F9] px-4 text-center"
+      >
         <img
           src="/demaadi-logo.png"
           alt="Demaadi"
@@ -1046,33 +1161,53 @@ export default function App() {
       ? Math.min(100, Math.round((syncProgress.processed / syncProgress.total) * 100))
       : 0;
 
+  // Keep Sign In, Landing Page, and Stock Details fixed-screen without scrolling; allow scrolling on all other pages
+  const isViewportLocked = activePanel === 'home' || activePanel === 'scanner';
+
   return (
-    <div className="h-screen-safe lg:h-screen-safe-auto flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220] lg:overflow-visible">
+    <div
+      style={{'--app-text-scale': String(textScale)} as CSSProperties}
+      className={
+        isViewportLocked
+          ? 'h-screen-safe flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220]'
+          : 'min-h-screen-safe flex w-full flex-col overflow-x-clip bg-[#F6F7F9] text-[#0B1220]'
+      }
+    >
       {/* Crimson Red Top App Bar */}
-      <header className="z-30 shrink-0 bg-[#C8161D] text-white shadow-sm lg:sticky lg:top-0">
+      <header className="sticky top-0 z-30 shrink-0 bg-[#C8161D] text-white shadow-sm">
         <div className="mx-auto flex h-11 max-w-6xl items-center justify-between gap-1.5 px-2 sm:h-14 sm:gap-3 sm:px-6">
           <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
+            {activePanel !== 'home' && (
+              <button
+                type="button"
+                onClick={handleHeaderBack}
+                aria-label="Back to home operations"
+                title="Back to Home"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:w-10"
+              >
+                <ArrowLeft className="h-4 w-4 sm:h-5 sm:w-5" />
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={handleHeaderBack}
-              aria-label={
-                activePanel !== 'scanner' ? 'Back to price scanner' : 'Reset scanner to standby'
-              }
-              title={activePanel !== 'scanner' ? 'Back to scanner' : 'Reset to standby'}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:w-10"
+              onClick={() => {
+                setIsScanning(false);
+                setActivePanel('home');
+              }}
+              className="flex min-w-0 items-center gap-1.5 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:gap-2"
+              aria-label="Go to home screen"
             >
-              <ArrowLeft className="h-4 w-4 sm:h-5 sm:w-5" />
+              <img
+                src="/demaadi-logo.png"
+                alt="Demaadi"
+                className="h-7 w-7 shrink-0 rounded-lg object-cover shadow-xs sm:h-8 sm:w-8"
+              />
+
+              <h1 className="truncate font-display text-xs font-bold tracking-tight text-white sm:text-lg">
+                Demaadi
+              </h1>
             </button>
-
-            <img
-              src="/demaadi-logo.png"
-              alt="Demaadi"
-              className="h-7 w-7 shrink-0 rounded-lg object-cover shadow-xs sm:h-8 sm:w-8"
-            />
-
-            <h1 className="truncate font-display text-xs font-bold tracking-tight text-white sm:text-lg">
-              Demaadi
-            </h1>
           </div>
 
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
@@ -1087,7 +1222,7 @@ export default function App() {
                   onClick={() => {
                     if (!isAdmin) return;
                     setIsScanning(false);
-                    setActivePanel((prev) => (prev === 'database' ? 'scanner' : 'database'));
+                    setActivePanel((prev) => (prev === 'database' ? 'home' : 'database'));
                   }}
                   aria-label={
                     !isAdmin
@@ -1151,7 +1286,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setIsScanning(false);
-                  setActivePanel((prev) => (prev === 'admin' ? 'scanner' : 'admin'));
+                  setActivePanel((prev) => (prev === 'admin' ? 'home' : 'admin'));
                 }}
                 aria-label="Manage user approvals and accounts"
                 title="Admin User Control"
@@ -1173,7 +1308,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setIsScanning(false);
-                setActivePanel((prev) => (prev === 'profile' ? 'scanner' : 'profile'));
+                setActivePanel((prev) => (prev === 'profile' ? 'home' : 'profile'));
               }}
               aria-label="Open profile and password settings"
               title={`Profile (@${currentUser.username})`}
@@ -1186,7 +1321,7 @@ export default function App() {
 
             <PWAInstallButton compact />
 
-            {/* Text Scale Adjuster (- T 1x +) */}
+            {/* Text Scale Adjuster (- T 1x..20x +) */}
             <div
               role="group"
               aria-label="Adjust display text size"
@@ -1202,15 +1337,31 @@ export default function App() {
                 <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
               </button>
 
-              <span className="min-w-[34px] px-0.5 text-center font-mono text-[10px] font-bold text-white sm:min-w-[46px] sm:px-1 sm:text-xs">
-                <span className="font-serif text-[11px] font-semibold sm:text-sm">T</span>{' '}
-                {`${textScale}x`}
-              </span>
+              <label className="relative flex min-w-[40px] cursor-pointer items-center justify-center px-1 font-mono text-[10px] font-bold text-white sm:min-w-[52px] sm:text-xs">
+                <span className="pointer-events-none select-none">
+                  <span className="font-serif text-[11px] font-semibold sm:text-sm">T</span>{' '}
+                  {`${textScale}x`}
+                </span>
+                <select
+                  aria-label="Select text size multiplier from 0.5x to 20x"
+                  value={scaleIndex}
+                  onChange={(e) => setScaleIndex(Number(e.target.value))}
+                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0 text-slate-900"
+                >
+                  {TEXT_SCALE_STEPS.map((step, idx) => (
+                    <option key={step} value={idx}>
+                      {`${step}x`}
+                    </option>
+                  ))}
+                </select>
+              </label>
 
               <button
                 type="button"
-                onClick={() => setScaleIndex((prev) => Math.min(SCALE_STEPS.length - 1, prev + 1))}
-                disabled={scaleIndex === SCALE_STEPS.length - 1}
+                onClick={() =>
+                  setScaleIndex((prev) => Math.min(TEXT_SCALE_STEPS.length - 1, prev + 1))
+                }
+                disabled={scaleIndex === TEXT_SCALE_STEPS.length - 1}
                 aria-label="Increase text size"
                 className="flex h-6 w-6 items-center justify-center rounded-full text-white transition-colors hover:bg-white/15 disabled:opacity-40 sm:h-7 sm:w-7"
               >
@@ -1235,16 +1386,18 @@ export default function App() {
               </button>
             )}
 
-            {/* Exit Button */}
+            {/* Exit Button: sub-page -> tile landing, tile landing -> sign out */}
             <button
               type="button"
-              onClick={() => void handleExitApp()}
-              aria-label="Exit session"
-              title="Exit"
+              onClick={handleExitButton}
+              aria-label={activePanel === 'home' ? 'Sign out' : 'Exit to home tiles'}
+              title={activePanel === 'home' ? 'Sign Out' : 'Exit to Home'}
               className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-full bg-white/15 px-2 text-xs font-bold text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3"
             >
               <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-              <span className="hidden sm:inline">Exit</span>
+              <span className="hidden sm:inline">
+                {activePanel === 'home' ? 'Sign Out' : 'Exit'}
+              </span>
             </button>
           </div>
         </div>
@@ -1367,7 +1520,13 @@ export default function App() {
       )}
 
       {/* Main Content */}
-      <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-2.5 pt-1.5 pb-1.5 sm:px-6 sm:py-5 lg:block lg:flex-initial lg:overflow-visible">
+      <main
+        className={`app-scaled-surface mx-auto flex w-full max-w-6xl flex-1 flex-col px-2.5 pt-1.5 sm:px-6 sm:py-4 ${
+          isViewportLocked
+            ? 'min-h-0 overflow-hidden pb-1.5'
+            : 'overflow-visible pb-6'
+        }`}
+      >
         <Suspense
           fallback={
             <div className="flex flex-1 items-center justify-center py-10 text-xs font-semibold text-slate-500">
@@ -1375,8 +1534,53 @@ export default function App() {
             </div>
           }
         >
-          {activePanel === 'database' && currentUser.role === 'admin' ? (
-            <div className="mx-auto h-full w-full max-w-2xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
+          {activePanel === 'home' ? (
+            <div className="mx-auto h-full w-full max-w-6xl overflow-hidden">
+              <LandingHome
+                user={currentUser}
+                isOnline={isOnline}
+                textScale={textScale}
+                receiptsCount={receiptSummary.total}
+                expiringSoonCount={receiptSummary.expiringSoon}
+                onOpenStockDetails={() => {
+                  setIsScanning(false);
+                  setActivePanel('scanner');
+                }}
+                onOpenReceiving={() => {
+                  setIsScanning(false);
+                  setActivePanel('receiving');
+                }}
+                onOpenReports={() => {
+                  setIsScanning(false);
+                  setActivePanel('reports');
+                }}
+              />
+            </div>
+          ) : activePanel === 'receiving' ? (
+            <div className="mx-auto w-full max-w-6xl overflow-visible">
+              <StockReceivingPanel
+                user={currentUser}
+                isOnline={isOnline}
+                textScale={textScale}
+                feedbackMode={feedbackMode}
+                onFeedbackModeChange={(mode) => {
+                  setFeedbackMode(mode);
+                  saveScanFeedbackMode(mode);
+                }}
+                onOpenReports={() => {
+                  setActivePanel('reports');
+                }}
+                onReceiptsChanged={(totalCount, expiringSoonCount) => {
+                  setReceiptSummary({total: totalCount, expiringSoon: expiringSoonCount});
+                }}
+              />
+            </div>
+          ) : activePanel === 'reports' ? (
+            <div className="mx-auto w-full max-w-6xl overflow-visible">
+              <StockReportsPanel user={currentUser} isOnline={isOnline} />
+            </div>
+          ) : activePanel === 'database' && currentUser.role === 'admin' ? (
+            <div className="mx-auto w-full max-w-4xl overflow-visible">
               <ScanHistoryList
                 entries={history}
                 dbStats={dbStats}
@@ -1396,7 +1600,7 @@ export default function App() {
               />
             </div>
           ) : activePanel === 'profile' ? (
-            <div className="mx-auto h-full w-full max-w-2xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
+            <div className="mx-auto w-full max-w-4xl overflow-visible">
               <ProfileView
                 user={currentUser}
                 authToken={authToken}
@@ -1405,6 +1609,8 @@ export default function App() {
                 envAdminOverride={Boolean(authStatus?.envAdminOverride)}
                 defaultAdminUsername={authStatus?.defaultAdminUsername}
                 dbStats={dbStats}
+                scaleIndex={scaleIndex}
+                onScaleIndexChange={setScaleIndex}
                 onUserUpdated={handleUserUpdated}
                 onSelectCode={(selectedCode) => {
                   setActivePanel('scanner');
@@ -1415,7 +1621,7 @@ export default function App() {
               />
             </div>
           ) : activePanel === 'admin' && currentUser.role === 'admin' ? (
-            <div className="mx-auto h-full w-full max-w-3xl overflow-y-auto pr-0.5 lg:h-auto lg:overflow-visible">
+            <div className="mx-auto w-full max-w-5xl overflow-visible">
               <AdminUsersPanel
                 authToken={authToken}
                 currentUser={currentUser}
@@ -1424,7 +1630,7 @@ export default function App() {
               />
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1 flex-col justify-between gap-1.5 overflow-y-auto sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6 lg:overflow-visible">
+            <div className="flex h-full min-h-0 flex-1 flex-col justify-between gap-1.5 overflow-hidden sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
               {/* Scanner + Query Box + Desktop Action Buttons */}
               <div className="flex shrink-0 flex-col lg:col-span-5 lg:space-y-3">
                 <BarcodeScannerViewport
@@ -1496,7 +1702,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleClear}
-                    className="inline-flex h-11 items-center justify-center gap-2 rounded-2xl bg-[#FCD223] px-4 text-sm font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 whitespace-nowrap shrink-0 sm:h-13 sm:text-base"
+                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-[#FCD223] px-4 py-1.5 text-base font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 whitespace-nowrap shrink-0 sm:min-h-13"
                   >
                     <RotateCcw className="h-4 w-4 sm:h-5 sm:w-5" />
                     <span>Clear</span>
@@ -1505,7 +1711,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={isScanning ? handleStopScan : handleStartScan}
-                    className={`inline-flex h-11 items-center justify-center gap-2 rounded-2xl px-4 text-sm font-bold text-white shadow-xs transition-colors active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 sm:h-13 sm:text-base ${
+                    className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl px-4 py-1.5 text-base font-bold text-white shadow-xs transition-colors active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 sm:min-h-13 ${
                       isScanning
                         ? 'bg-slate-800 hover:bg-slate-900 focus-visible:outline-slate-900'
                         : 'bg-[#EA3829] hover:bg-[#D52C1E] focus-visible:outline-[#EA3829]'

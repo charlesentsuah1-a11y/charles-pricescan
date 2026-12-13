@@ -2,6 +2,7 @@ import {type FormEvent, useEffect, useState} from 'react';
 import {Barcode, Check, Plus, RotateCcw, Search, WifiOff, X} from 'lucide-react';
 import {searchLocalItems} from '../db/catalogDb.ts';
 import type {CatalogItem, LookupResponse} from '../types/catalog.ts';
+import {scaledClampStyle} from '../utils/textScale.ts';
 
 interface PriceDisplayCardProps {
   barcode: string;
@@ -245,25 +246,28 @@ export function PriceDisplayCard({
       {/* 1. ITEM DESCRIPTION CARD (Sky Blue) */}
       <section className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] px-3 py-1.5 sm:px-4 sm:py-3.5">
         <div className="flex items-start justify-between gap-2">
-          <span className="shrink-0 text-[10px] leading-tight font-extrabold tracking-wider text-[#0B63B8] uppercase sm:text-[11px]">
+          <span
+            style={scaledClampStyle(0.78, 2.4, 1.2, textScale, 1.2)}
+            className="shrink-0 font-extrabold tracking-wider text-[#0B63B8] uppercase"
+          >
             Item Description
           </span>
 
-          <span className="flex min-w-0 items-center justify-end gap-1 text-right text-[11px] font-bold text-[#0B63B8] sm:text-xs">
-            {!isOnline && <WifiOff className="h-3 w-3 shrink-0 text-amber-700" aria-hidden="true" />}
+          <span
+            style={scaledClampStyle(0.82, 2.5, 1.25, textScale, 1.2)}
+            className="flex min-w-0 items-center justify-end gap-1 text-right font-bold text-[#0B63B8]"
+          >
+            {!isOnline && <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />}
             <span className="truncate">{descriptionMeta}</span>
           </span>
         </div>
 
         <div className="mt-0.5 flex items-end justify-between gap-2 sm:mt-1.5">
           <h2
-            className={`line-clamp-2 min-w-0 flex-1 font-display font-extrabold tracking-tight uppercase ${
-              isLoading ? 'text-slate-600' : 'text-[#0B1220]'
-            }`}
-            style={{
-              fontSize: `clamp(0.88rem, calc(1rem * ${textScale}), 1.35rem)`,
-              lineHeight: 1.15,
-            }}
+            className={`min-w-0 flex-1 font-display font-extrabold tracking-tight uppercase ${
+              textScale > 1.25 ? 'break-words' : 'line-clamp-2'
+            } ${isLoading ? 'text-slate-600' : 'text-[#0B1220]'}`}
+            style={scaledClampStyle(1.3, 4.3, 2, textScale, 1.15)}
           >
             {descriptionTitle}
           </h2>
@@ -272,9 +276,9 @@ export function PriceDisplayCard({
             <button
               type="button"
               onClick={onRetry}
-              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#8FCBFF] bg-white px-2.5 text-xs font-bold text-[#0B4A8A] transition-colors hover:bg-sky-50 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-[#8FCBFF] bg-white px-2.5 py-1 text-xs font-bold text-[#0B4A8A] transition-colors hover:bg-sky-50 whitespace-nowrap shrink-0"
             >
-              <RotateCcw className="h-3 w-3" />
+              <RotateCcw className="h-3.5 w-3.5" />
               <span>Retry</span>
             </button>
           )}
@@ -285,15 +289,17 @@ export function PriceDisplayCard({
       <section className="rounded-2xl border border-[#ECD07E] bg-[#FFF7DA] px-3 py-1.5 sm:px-4 sm:py-3">
         <div className="grid grid-cols-2 gap-3">
           <div className="min-w-0">
-            <p className="text-[10px] font-extrabold tracking-wider text-[#8C4A0B] uppercase sm:text-[11px]">
+            <p
+              style={scaledClampStyle(0.78, 2.4, 1.2, textScale, 1.2)}
+              className="font-extrabold tracking-wider text-[#8C4A0B] uppercase"
+            >
               Item Code
             </p>
             <p
-              className="mt-0.5 truncate font-mono font-bold tracking-wider text-[#7A3B08] sm:mt-1"
-              style={{
-                fontSize: `clamp(1rem, calc(1.18rem * ${textScale}), 1.6rem)`,
-                lineHeight: 1.14,
-              }}
+              className={`mt-0.5 font-mono font-bold tracking-wider text-[#7A3B08] sm:mt-1 ${
+                textScale > 1.25 ? 'break-all' : 'truncate'
+              }`}
+              style={scaledClampStyle(1.28, 4.1, 2.24, textScale, 1.14)}
             >
               {displayedCode}
             </p>
@@ -302,12 +308,18 @@ export function PriceDisplayCard({
           <div className="min-w-0 border-l border-[#ECD07E]/80 pl-3">
             <div className="flex items-center justify-between gap-1">
               <div className="flex min-w-0 items-center gap-1.5">
-                <p className="text-[10px] font-extrabold tracking-wider text-[#8C4A0B] uppercase sm:text-[11px]">
+                <p
+                  style={scaledClampStyle(0.78, 2.4, 1.2, textScale, 1.2)}
+                  className="font-extrabold tracking-wider text-[#8C4A0B] uppercase"
+                >
                   Barcode
                 </p>
                 {item && primaryBarcode && (
-                  <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1 py-0.5 text-[9px] font-bold text-emerald-800 uppercase">
-                    <Check className="h-2.5 w-2.5" />
+                  <span
+                    style={scaledClampStyle(0.68, 2, 1.05, textScale, 1.1)}
+                    className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1 py-0.5 font-bold text-emerald-800 uppercase"
+                  >
+                    <Check className="h-3 w-3" />
                     <span>Stored</span>
                   </span>
                 )}
@@ -317,21 +329,19 @@ export function PriceDisplayCard({
                   type="button"
                   onClick={() => setShowLinkInput((prev) => !prev)}
                   title={primaryBarcode ? 'Add another barcode' : 'Link barcode to this item'}
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-[#ECD07E] bg-white/80 px-1.5 py-0.5 text-[10px] font-bold text-[#8C4A0B] hover:bg-white"
+                  style={scaledClampStyle(0.72, 2.2, 1.1, textScale, 1.1)}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-[#ECD07E] bg-white/80 px-1.5 py-0.5 font-bold text-[#8C4A0B] hover:bg-white"
                 >
-                  <Plus className="h-2.5 w-2.5" />
+                  <Plus className="h-3 w-3" />
                   <span>{primaryBarcode ? 'Add' : 'Link'}</span>
                 </button>
               )}
             </div>
             <p
-              className={`mt-0.5 truncate font-mono font-bold tracking-wider sm:mt-1 ${
-                primaryBarcode ? 'text-[#7A3B08]' : 'text-[#8C4A0B]/70'
-              }`}
-              style={{
-                fontSize: `clamp(0.95rem, calc(1.12rem * ${textScale}), 1.5rem)`,
-                lineHeight: 1.14,
-              }}
+              className={`mt-0.5 font-mono font-bold tracking-wider sm:mt-1 ${
+                textScale > 1.25 ? 'break-all' : 'truncate'
+              } ${primaryBarcode ? 'text-[#7A3B08]' : 'text-[#8C4A0B]/70'}`}
+              style={scaledClampStyle(1.22, 3.9, 2.12, textScale, 1.14)}
               title={allBarcodes.join(', ') || displayedBarcode}
             >
               {displayedBarcode}
@@ -342,15 +352,19 @@ export function PriceDisplayCard({
         {/* All Stored Barcodes visible inside Product Detail */}
         {item && allBarcodes.length > 1 && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-[#ECD07E]/60 pt-1.5">
-            <span className="mr-1 text-[10px] font-extrabold tracking-wide text-[#8C4A0B] uppercase">
+            <span
+              style={scaledClampStyle(0.76, 2.3, 1.15, textScale, 1.2)}
+              className="mr-1 font-extrabold tracking-wide text-[#8C4A0B] uppercase"
+            >
               Stored Barcodes ({allBarcodes.length}):
             </span>
             {allBarcodes.map((code) => (
               <span
                 key={code}
-                className="inline-flex items-center gap-1 rounded-md border border-[#ECD07E] bg-white/90 px-1.5 py-0.5 font-mono text-[11px] font-bold text-[#7A3B08]"
+                style={scaledClampStyle(0.84, 2.5, 1.25, textScale, 1.2)}
+                className="inline-flex items-center gap-1 rounded-md border border-[#ECD07E] bg-white/90 px-1.5 py-0.5 font-mono font-bold text-[#7A3B08]"
               >
-                <Barcode className="h-2.5 w-2.5 text-[#8C4A0B]" />
+                <Barcode className="h-3 w-3 text-[#8C4A0B]" />
                 {code}
               </span>
             ))}
@@ -358,13 +372,13 @@ export function PriceDisplayCard({
         )}
 
         {recentSavedNotice && (
-          <p className="mt-1.5 text-[11px] font-bold text-emerald-800">{recentSavedNotice}</p>
+          <p className="mt-1.5 text-xs font-bold text-emerald-800">{recentSavedNotice}</p>
         )}
 
         {/* 1-tap attach prompt when user just scanned an unknown barcode and then pulled up the matching item */}
         {showPendingAttachPrompt && (
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-white/90 px-2.5 py-1.5">
-            <p className="min-w-0 flex-1 text-[11px] font-semibold text-[#7A3B08]">
+            <p className="min-w-0 flex-1 text-xs font-semibold text-[#7A3B08]">
               Save last scanned barcode{' '}
               <span className="font-mono font-bold">{cleanPendingBarcode}</span> to this product?
             </p>
@@ -373,7 +387,7 @@ export function PriceDisplayCard({
                 type="button"
                 disabled={linkBusy}
                 onClick={() => void handleAttachPending()}
-                className="inline-flex h-7 items-center gap-1 rounded-lg bg-[#8C4A0B] px-2.5 text-[11px] font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
+                className="inline-flex min-h-7 items-center gap-1 rounded-lg bg-[#8C4A0B] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
               >
                 <Check className="h-3 w-3" />
                 <span>Store</span>
@@ -395,7 +409,7 @@ export function PriceDisplayCard({
         {/* Inline assign flow when scanned barcode is not yet linked to any item */}
         {result?.status === 'not_found' && unmatchedScannedCode && onAssignBarcodeToItem && (
           <div className="mt-2 border-t border-[#ECD07E]/70 pt-2">
-            <p className="text-[11px] font-bold text-[#7A3B08]">
+            <p className="text-xs font-bold text-[#7A3B08]">
               Link &amp; store barcode <span className="font-mono">{unmatchedScannedCode}</span>{' '}
               under its product for future scans:
             </p>
@@ -409,18 +423,18 @@ export function PriceDisplayCard({
                   setAssignError(null);
                 }}
                 placeholder="Search item name or type item code..."
-                className="h-8 w-full rounded-lg border border-[#ECD07E] bg-white pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#8C4A0B] focus:outline-none"
+                className="min-h-8 w-full rounded-lg border border-[#ECD07E] bg-white py-1 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#8C4A0B] focus:outline-none"
               />
             </div>
 
             {assignError && (
-              <p className="mt-1 text-[11px] font-semibold text-red-700">{assignError}</p>
+              <p className="mt-1 text-xs font-semibold text-red-700">{assignError}</p>
             )}
 
             {assignQuery.trim() && (
               <div className="mt-1.5 space-y-1">
                 {assignSearching ? (
-                  <p className="text-[11px] text-[#8C4A0B]">Searching catalog...</p>
+                  <p className="text-xs text-[#8C4A0B]">Searching catalog...</p>
                 ) : assignMatches.length > 0 ? (
                   <ul className="max-h-36 divide-y divide-[#ECD07E]/50 overflow-y-auto rounded-lg border border-[#ECD07E] bg-white">
                     {assignMatches.map((match) => (
@@ -432,7 +446,7 @@ export function PriceDisplayCard({
                           <p className="truncate text-xs font-bold text-slate-900">
                             {match.itemName || match.itemCode}
                           </p>
-                          <p className="font-mono text-[10px] text-slate-500">
+                          <p className="font-mono text-xs text-slate-500">
                             Code: {match.itemCode}
                             {match.sellingPrice ? ` · GH₵ ${match.sellingPrice}` : ''}
                           </p>
@@ -441,7 +455,7 @@ export function PriceDisplayCard({
                           type="button"
                           disabled={assignBusyCode !== null}
                           onClick={() => void handleAssignToTarget(match.itemCode)}
-                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[#8C4A0B] px-2 text-[11px] font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
+                          className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md bg-[#8C4A0B] px-2 py-1 text-xs font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
                         >
                           <Check className="h-3 w-3" />
                           <span>{assignBusyCode === match.itemCode ? 'Saving...' : 'Store'}</span>
@@ -451,7 +465,7 @@ export function PriceDisplayCard({
                   </ul>
                 ) : (
                   <div className="flex items-center justify-between gap-2 rounded-lg border border-[#ECD07E] bg-white px-2.5 py-1.5">
-                    <span className="truncate text-[11px] text-slate-600">
+                    <span className="truncate text-xs text-slate-600">
                       Link directly to item code{' '}
                       <span className="font-mono font-bold text-slate-900">
                         {assignQuery.trim().toUpperCase()}
@@ -461,7 +475,7 @@ export function PriceDisplayCard({
                       type="button"
                       disabled={assignBusyCode !== null}
                       onClick={() => void handleAssignToTarget(assignQuery)}
-                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[#8C4A0B] px-2 text-[11px] font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
+                      className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md bg-[#8C4A0B] px-2 py-1 text-xs font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
                     >
                       <Check className="h-3 w-3" />
                       <span>
@@ -487,12 +501,12 @@ export function PriceDisplayCard({
               onChange={(e) => setLinkCodeInput(e.target.value)}
               placeholder={`Scan or enter barcode for ${item.itemCode}`}
               autoFocus
-              className="h-8 min-w-[140px] flex-1 rounded-lg border border-[#ECD07E] bg-white px-2.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#8C4A0B] focus:outline-none"
+              className="min-h-8 min-w-[140px] flex-1 rounded-lg border border-[#ECD07E] bg-white px-2.5 py-1 font-mono text-xs font-semibold text-slate-900 focus:border-[#8C4A0B] focus:outline-none"
             />
             <button
               type="submit"
               disabled={linkBusy}
-              className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#8C4A0B] px-2.5 text-[11px] font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
+              className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#8C4A0B] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#7A3B08] disabled:opacity-60"
             >
               <Check className="h-3 w-3" />
               <span>Save</span>
@@ -509,7 +523,7 @@ export function PriceDisplayCard({
               <X className="h-3.5 w-3.5" />
             </button>
             {linkError && (
-              <p className="w-full text-[11px] font-semibold text-red-700">{linkError}</p>
+              <p className="w-full text-xs font-semibold text-red-700">{linkError}</p>
             )}
           </form>
         )}
@@ -518,61 +532,73 @@ export function PriceDisplayCard({
       {/* 3. 2x2 METRICS GRID: Price, Promo Price, Shop Stock Qty, Warehouse Stock Qty */}
       <div className="grid grid-cols-2 gap-1.5 sm:gap-3">
         {/* Price */}
-        <section className="flex min-h-[54px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[100px] sm:p-4">
-          <p className="truncate text-[11px] font-bold text-[#2E5BFF] sm:text-xs">Price</p>
+        <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
           <p
-            className="truncate font-mono font-bold tracking-tight text-[#0B1220]"
-            style={{
-              fontSize: `clamp(1rem, calc(1.22rem * ${textScale}), 1.7rem)`,
-              lineHeight: 1.12,
-            }}
+            style={scaledClampStyle(0.84, 2.6, 1.3, textScale, 1.2)}
+            className="truncate font-bold text-[#2E5BFF]"
+          >
+            Price
+          </p>
+          <p
+            className={`font-mono font-bold tracking-tight text-[#0B1220] ${
+              textScale > 1.25 ? 'break-all' : 'truncate'
+            }`}
+            style={scaledClampStyle(1.4, 4.7, 2.36, textScale, 1.12)}
           >
             {displayedPrice}
           </p>
         </section>
 
         {/* Promo Price */}
-        <section className="flex min-h-[54px] flex-col justify-between rounded-2xl border border-[#A2E3BB] bg-[#EEFAF2] px-2.5 py-1.5 sm:min-h-[100px] sm:p-4">
-          <p className="truncate text-[11px] font-bold text-[#0F8A4B] sm:text-xs">Promo Price</p>
+        <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#A2E3BB] bg-[#EEFAF2] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
           <p
-            className="truncate font-mono font-bold tracking-tight text-[#0A8748]"
-            style={{
-              fontSize: `clamp(1rem, calc(1.22rem * ${textScale}), 1.7rem)`,
-              lineHeight: 1.12,
-            }}
+            style={scaledClampStyle(0.84, 2.6, 1.3, textScale, 1.2)}
+            className="truncate font-bold text-[#0F8A4B]"
+          >
+            Promo Price
+          </p>
+          <p
+            className={`font-mono font-bold tracking-tight text-[#0A8748] ${
+              textScale > 1.25 ? 'break-all' : 'truncate'
+            }`}
+            style={scaledClampStyle(1.4, 4.7, 2.36, textScale, 1.12)}
           >
             {displayedPromo}
           </p>
         </section>
 
         {/* Shop Stock Qty */}
-        <section className="flex min-h-[54px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[100px] sm:p-4">
-          <p className="truncate text-[11px] font-bold text-[#2E5BFF] sm:text-xs">
+        <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
+          <p
+            style={scaledClampStyle(0.84, 2.6, 1.3, textScale, 1.2)}
+            className="truncate font-bold text-[#2E5BFF]"
+          >
             Shop Stock Qty
           </p>
 
           <p
-            className="truncate font-mono font-bold tracking-tight text-[#0B1220]"
-            style={{
-              fontSize: `clamp(1rem, calc(1.22rem * ${textScale}), 1.7rem)`,
-              lineHeight: 1.12,
-            }}
+            className={`font-mono font-bold tracking-tight text-[#0B1220] ${
+              textScale > 1.25 ? 'break-all' : 'truncate'
+            }`}
+            style={scaledClampStyle(1.4, 4.7, 2.36, textScale, 1.12)}
           >
             {displayedShopMetric}
           </p>
         </section>
 
         {/* Warehouse Stock Qty */}
-        <section className="flex min-h-[54px] flex-col justify-between rounded-2xl border border-[#F0D68A] bg-[#FFFBEA] px-2.5 py-1.5 sm:min-h-[100px] sm:p-4">
-          <p className="truncate text-[11px] font-bold text-[#9A530B] sm:text-xs">
+        <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#F0D68A] bg-[#FFFBEA] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
+          <p
+            style={scaledClampStyle(0.84, 2.6, 1.3, textScale, 1.2)}
+            className="truncate font-bold text-[#9A530B]"
+          >
             Warehouse Stock Qty
           </p>
           <p
-            className="truncate font-mono font-bold tracking-tight text-[#0B1220]"
-            style={{
-              fontSize: `clamp(1rem, calc(1.22rem * ${textScale}), 1.7rem)`,
-              lineHeight: 1.12,
-            }}
+            className={`font-mono font-bold tracking-tight text-[#0B1220] ${
+              textScale > 1.25 ? 'break-all' : 'truncate'
+            }`}
+            style={scaledClampStyle(1.4, 4.7, 2.36, textScale, 1.12)}
           >
             {displayedWarehouse}
           </p>
@@ -580,29 +606,75 @@ export function PriceDisplayCard({
       </div>
 
       {/* 4. ADDITIONAL ITEM DETAILS (Dept, Type, Pack Size, GRN Date, Pending PO, Sales) */}
-      <section className="rounded-2xl border border-slate-200 bg-white px-3 py-2 sm:px-4 sm:py-2.5">
-        <div className="grid grid-cols-3 gap-x-3 gap-y-1.5 text-[11px] sm:grid-cols-5">
+      <section className="rounded-2xl border border-slate-200 bg-white px-3 py-1.5 sm:px-4 sm:py-2.5">
+        <div className="grid grid-cols-3 gap-x-3 gap-y-1 sm:grid-cols-5">
           <div className="min-w-0">
-            <p className="text-[10px] font-semibold text-slate-400 uppercase">Type</p>
-            <p className="truncate font-mono font-bold text-slate-800">{item?.type || '—'}</p>
+            <p
+              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
+              className="font-semibold text-slate-400 uppercase"
+            >
+              Type
+            </p>
+            <p
+              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
+              className="truncate font-mono font-bold text-slate-800"
+            >
+              {item?.type || '—'}
+            </p>
           </div>
           <div className="min-w-0">
-            <p className="text-[10px] font-semibold text-slate-400 uppercase">Pack Size</p>
-            <p className="truncate font-mono font-bold text-slate-800">{item?.packSize || '—'}</p>
+            <p
+              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
+              className="font-semibold text-slate-400 uppercase"
+            >
+              Pack Size
+            </p>
+            <p
+              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
+              className="truncate font-mono font-bold text-slate-800"
+            >
+              {item?.packSize || '—'}
+            </p>
           </div>
           <div className="min-w-0">
-            <p className="text-[10px] font-semibold text-slate-400 uppercase">GRN Date</p>
-            <p className="truncate font-mono font-bold text-slate-800">{item?.grnDate || '—'}</p>
+            <p
+              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
+              className="font-semibold text-slate-400 uppercase"
+            >
+              GRN Date
+            </p>
+            <p
+              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
+              className="truncate font-mono font-bold text-slate-800"
+            >
+              {item?.grnDate || '—'}
+            </p>
           </div>
           <div className="min-w-0">
-            <p className="text-[10px] font-semibold text-slate-400 uppercase">Pending PO</p>
-            <p className="truncate font-mono font-bold text-slate-800">
+            <p
+              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
+              className="font-semibold text-slate-400 uppercase"
+            >
+              Pending PO
+            </p>
+            <p
+              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
+              className="truncate font-mono font-bold text-slate-800"
+            >
               {item ? item.penPo || '0' : '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p className="text-[10px] font-semibold text-slate-400 uppercase">Sales</p>
-            <p className="truncate font-mono font-bold text-slate-800">
+            <p
+              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
+              className="font-semibold text-slate-400 uppercase"
+            >
+              Sales
+            </p>
+            <p
+              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
+              className="truncate font-mono font-bold text-slate-800"
+            >
               {item ? item.sales || '0' : '—'}
             </p>
           </div>

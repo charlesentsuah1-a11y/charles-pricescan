@@ -2,6 +2,7 @@ import {type FormEvent, useEffect, useState} from 'react';
 import {
   Barcode,
   Check,
+  ChevronLeft,
   ChevronRight,
   Database,
   Plus,
@@ -25,6 +26,8 @@ interface ScanHistoryListProps {
   onClearHistory: () => void;
   onLinkBarcode: (itemCode: string, barcode: string) => Promise<CatalogItem | null>;
 }
+
+type DbTab = 'overview' | 'catalog' | 'recent';
 
 function formatTime(iso: string): string {
   try {
@@ -58,17 +61,21 @@ export function ScanHistoryList({
   onClearHistory,
   onLinkBarcode,
 }: ScanHistoryListProps) {
+  const [activeTab, setActiveTab] = useState<DbTab>('overview');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<CatalogItem[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [linkingCode, setLinkingCode] = useState<string | null>(null);
   const [newBarcodeInput, setNewBarcodeInput] = useState('');
   const [linkStatusMsg, setLinkStatusMsg] = useState<string | null>(null);
+  const [catalogPage, setCatalogPage] = useState(0);
+  const [recentPage, setRecentPage] = useState(0);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
     if (!trimmed) {
       setSearchResults([]);
+      setCatalogPage(0);
       return;
     }
 
@@ -79,6 +86,7 @@ export function ScanHistoryList({
         .then((items) => {
           if (!cancelled) {
             setSearchResults(items);
+            setCatalogPage(0);
           }
         })
         .finally(() => {
@@ -121,178 +129,238 @@ export function ScanHistoryList({
       ? Math.min(100, Math.round((progress.processed / progress.total) * 100))
       : 0;
 
-  return (
-    <div className="space-y-4 pb-4">
-      {/* Offline Database & Daily Sync Panel */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="flex items-center gap-2 font-display text-base font-bold text-slate-900">
-              {isOnline ? (
-                <Database className="h-4 w-4 text-[#C8161D]" />
-              ) : (
-                <WifiOff className="h-4 w-4 text-amber-600" />
-              )}
-              <span>Internal Price Database</span>
-            </h2>
-            <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500">
-              {isOnline ? (
-                <>
-                  <Wifi className="h-3.5 w-3.5 text-emerald-600" />
-                  <span>Online · Syncs items &amp; barcodes once daily after 00:00</span>
-                </>
-              ) : (
-                <>
-                  <WifiOff className="h-3.5 w-3.5 text-amber-600" />
-                  <span>Offline Mode · Serving stored internal database</span>
-                </>
-              )}
-            </p>
-          </div>
+  const catalogPageSize = 4;
+  const catalogPageCount = Math.max(1, Math.ceil(searchResults.length / catalogPageSize));
+  const safeCatalogPage = Math.min(catalogPage, catalogPageCount - 1);
+  const pagedSearchResults = searchResults.slice(
+    safeCatalogPage * catalogPageSize,
+    (safeCatalogPage + 1) * catalogPageSize,
+  );
 
-          <div className="flex flex-wrap items-center gap-2">
-            <PWAInstallButton />
+  const recentPageSize = 5;
+  const recentPageCount = Math.max(1, Math.ceil(entries.length / recentPageSize));
+  const safeRecentPage = Math.min(recentPage, recentPageCount - 1);
+  const pagedEntries = entries.slice(
+    safeRecentPage * recentPageSize,
+    (safeRecentPage + 1) * recentPageSize,
+  );
+
+  return (
+    <div className="flex flex-col gap-2.5 sm:gap-3">
+      {/* Compact Tab Switcher */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-2 sm:px-4 sm:py-2.5">
+        <div className="flex flex-1 flex-wrap gap-1 rounded-xl bg-slate-100 p-1 sm:flex-initial">
+          {(
+            [
+              {id: 'overview', label: 'Database'},
+              {id: 'catalog', label: 'Search Items'},
+              {id: 'recent', label: `Recent (${entries.length})`},
+            ] as const
+          ).map((tab) => (
             <button
+              key={tab.id}
               type="button"
-              disabled={isSyncing || !isOnline}
-              onClick={onSyncNow}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+              onClick={() => setActiveTab(tab.id)}
+              className={`min-h-8 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors whitespace-nowrap sm:flex-initial ${
+                activeTab === tab.id
+                  ? 'bg-white text-[#0B1220] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-              <span>{isSyncing ? 'Syncing...' : 'Sync Now'}</span>
+              {tab.label}
             </button>
-          </div>
+          ))}
         </div>
 
-        {(isSyncing || progress?.status === 'running' || progress?.status === 'paused') &&
-          progress &&
-          progress.total > 0 && (
-            <div className="mt-3 rounded-xl bg-slate-50 p-3">
-              <div className="flex items-center justify-between text-xs font-medium text-slate-700">
-                <span>
-                  {progress.status === 'paused'
-                    ? 'Sync paused (offline)'
-                    : 'Pulling live prices & barcodes from Live Server'}
-                </span>
-                <span className="font-mono font-bold">
-                  {progress.processed.toLocaleString()} / {progress.total.toLocaleString()} ({pct}%)
-                </span>
+        <button
+          type="button"
+          disabled={isSyncing || !isOnline}
+          onClick={onSyncNow}
+          className="hidden min-h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap sm:inline-flex"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+          <span>{isSyncing ? 'Syncing...' : 'Sync Now'}</span>
+        </button>
+      </div>
+
+      {activeTab === 'overview' && (
+        <section className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="flex items-center gap-2 font-display text-base font-bold text-slate-900">
+                  {isOnline ? (
+                    <Database className="h-4 w-4 text-[#C8161D]" />
+                  ) : (
+                    <WifiOff className="h-4 w-4 text-amber-600" />
+                  )}
+                  <span>Internal Price Database</span>
+                </h2>
+                <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500">
+                  {isOnline ? (
+                    <>
+                      <Wifi className="h-3.5 w-3.5 text-emerald-600" />
+                      <span>Online · Daily catalog &amp; barcode sync</span>
+                    </>
+                  ) : (
+                    <>
+                      <WifiOff className="h-3.5 w-3.5 text-amber-600" />
+                      <span>Offline · Serving stored internal database</span>
+                    </>
+                  )}
+                </p>
               </div>
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-                <div
-                  className="h-full rounded-full bg-[#C8161D] transition-all duration-300"
-                  style={{width: `${pct}%`}}
-                />
+
+              <div className="flex flex-wrap items-center gap-2">
+                <PWAInstallButton />
+                <button
+                  type="button"
+                  disabled={isSyncing || !isOnline}
+                  onClick={onSyncNow}
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap sm:hidden"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                  <span>Sync</span>
+                </button>
               </div>
             </div>
-          )}
 
-        <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 sm:grid-cols-5">
-          <div>
-            <p className="text-[11px] font-medium text-slate-500">App Uses</p>
-            <p className="mt-0.5 font-mono text-base font-bold text-[#C8161D]">
-              {dbStats ? dbStats.appUses.toLocaleString() : '—'}
+            {(isSyncing || progress?.status === 'running' || progress?.status === 'paused') &&
+              progress &&
+              progress.total > 0 && (
+                <div className="mt-3 rounded-xl bg-slate-50 p-3">
+                  <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                    <span>
+                      {progress.status === 'paused'
+                        ? 'Sync paused (offline)'
+                        : 'Pulling live prices & barcodes'}
+                    </span>
+                    <span className="font-mono font-bold">
+                      {progress.processed.toLocaleString()}/{progress.total.toLocaleString()} ({pct}%)
+                    </span>
+                  </div>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="h-full rounded-full bg-[#C8161D] transition-all duration-300"
+                      style={{width: `${pct}%`}}
+                    />
+                  </div>
+                </div>
+              )}
+
+            <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 sm:grid-cols-5">
+              <div>
+                <p className="text-xs font-medium text-slate-500">App Uses</p>
+                <p className="mt-0.5 font-mono text-lg font-bold text-[#C8161D]">
+                  {dbStats ? dbStats.appUses.toLocaleString() : '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-500">Stored Items</p>
+                <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
+                  {dbStats ? dbStats.totalItems.toLocaleString() : '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-500">Barcodes</p>
+                <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
+                  {dbStats ? dbStats.barcodesCount.toLocaleString() : '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-500">Live Synced</p>
+                <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
+                  {dbStats ? dbStats.liveUpdatedCount.toLocaleString() : '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-500">New Added</p>
+                <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
+                  {dbStats ? dbStats.customAddedCount.toLocaleString() : '—'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1 border-t border-slate-100 pt-3 text-xs text-slate-500">
+            <p>
+              App usage:{' '}
+              <span className="font-mono font-semibold text-slate-800">
+                {dbStats ? dbStats.appUses.toLocaleString() : '0'} total uses
+              </span>
+              {dbStats
+                ? ` · ${dbStats.totalLookups.toLocaleString()} lookups · ${dbStats.totalSignIns.toLocaleString()} sign-ins`
+                : ''}
+            </p>
+            <p className="truncate">
+              Last daily sync:{' '}
+              <span className="font-medium text-slate-700">
+                {formatDateTime(dbStats?.lastDailySyncAt || null)}
+              </span>
+              {dbStats?.lastSyncSummary ? ` · ${dbStats.lastSyncSummary}` : ''}
             </p>
           </div>
-          <div>
-            <p className="text-[11px] font-medium text-slate-500">Stored Items</p>
-            <p className="mt-0.5 font-mono text-base font-bold text-slate-900">
-              {dbStats ? dbStats.totalItems.toLocaleString() : '—'}
+        </section>
+      )}
+
+      {activeTab === 'catalog' && (
+        <section className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div className="shrink-0">
+            <h2 className="font-display text-base font-bold text-slate-900">
+              Catalog Lookup &amp; Barcodes
+            </h2>
+            <p className="text-xs text-slate-500">
+              Search local items by name, code, or barcode and attach missing barcodes
             </p>
+
+            <div className="relative mt-2.5">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setLinkStatusMsg(null);
+                }}
+                placeholder="Search item name, code, or barcode..."
+                className="min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            {linkStatusMsg && (
+              <p className="mt-2 text-xs font-medium text-emerald-700">{linkStatusMsg}</p>
+            )}
           </div>
-          <div>
-            <p className="text-[11px] font-medium text-slate-500">Barcodes</p>
-            <p className="mt-0.5 font-mono text-base font-bold text-slate-900">
-              {dbStats ? dbStats.barcodesCount.toLocaleString() : '—'}
-            </p>
-          </div>
-          <div>
-            <p className="text-[11px] font-medium text-slate-500">Live Synced</p>
-            <p className="mt-0.5 font-mono text-base font-bold text-slate-900">
-              {dbStats ? dbStats.liveUpdatedCount.toLocaleString() : '—'}
-            </p>
-          </div>
-          <div>
-            <p className="text-[11px] font-medium text-slate-500">New Added</p>
-            <p className="mt-0.5 font-mono text-base font-bold text-slate-900">
-              {dbStats ? dbStats.customAddedCount.toLocaleString() : '—'}
-            </p>
-          </div>
-        </div>
 
-        <div className="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
-          <p>
-            App usage:{' '}
-            <span className="font-mono font-semibold text-slate-800">
-              {dbStats ? dbStats.appUses.toLocaleString() : '0'} total uses
-            </span>
-            {dbStats
-              ? ` · ${dbStats.totalLookups.toLocaleString()} lookups · ${dbStats.totalSignIns.toLocaleString()} sign-ins · ${dbStats.localAppUses.toLocaleString()} on this device`
-              : ''}
-          </p>
-          <p>
-            Last daily sync:{' '}
-            <span className="font-medium text-slate-700">
-              {formatDateTime(dbStats?.lastDailySyncAt || null)}
-            </span>
-            {dbStats?.lastSyncSummary ? ` · ${dbStats.lastSyncSummary}` : ''}
-          </p>
-        </div>
-      </section>
-
-      {/* Database Search & Barcode Linking for Recollection */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div>
-          <h2 className="font-display text-base font-bold text-slate-900">
-            Catalog Lookup &amp; Barcodes
-          </h2>
-          <p className="text-xs text-slate-500">
-            Search offline items by name, item code, or barcode and attach missing barcodes
-          </p>
-        </div>
-
-        <div className="relative mt-3">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setLinkStatusMsg(null);
-            }}
-            placeholder="Search item name, code, or barcode..."
-            className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-          />
-        </div>
-
-        {linkStatusMsg && (
-          <p className="mt-2 text-xs font-medium text-emerald-700">{linkStatusMsg}</p>
-        )}
-
-        {searchQuery.trim() && (
-          <div className="mt-3 border-t border-slate-100 pt-2">
-            {isSearching ? (
-              <p className="py-2 text-xs text-slate-500">Searching local catalog...</p>
+          <div className="pt-2">
+            {!searchQuery.trim() ? (
+              <p className="py-8 text-center text-xs text-slate-500">
+                Type an item name, code, or barcode above to inspect or attach barcodes.
+              </p>
+            ) : isSearching ? (
+              <p className="py-6 text-center text-xs text-slate-500">Searching local catalog...</p>
             ) : searchResults.length === 0 ? (
-              <p className="py-2 text-xs text-slate-500">No matching items in local database.</p>
+              <p className="py-6 text-center text-xs text-slate-500">
+                No matching items in local database.
+              </p>
             ) : (
-              <ul className="divide-y divide-slate-100">
-                {searchResults.map((item) => {
+              <ul className="divide-y divide-slate-100 border-t border-slate-100">
+                {pagedSearchResults.map((item) => {
                   const barcodes = item.barcodes ?? (item.barcode ? [item.barcode] : []);
                   const isEditingThis = linkingCode === item.itemCode;
 
                   return (
-                    <li key={item.itemCode} className="py-2.5">
-                      <div className="flex items-start justify-between gap-2">
+                    <li key={item.itemCode} className="py-2">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
                         <button
                           type="button"
                           onClick={() => onSelectEntry(barcodes[0] || item.itemCode)}
                           className="min-w-0 flex-1 text-left hover:opacity-80"
                         >
-                          <p className="truncate text-sm font-semibold text-slate-900">
+                          <p className="truncate text-xs font-semibold text-slate-900 sm:text-sm">
                             {item.itemName || 'Unnamed Item'}
                           </p>
-                          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
+                          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
                             <span className="font-mono font-semibold text-slate-700">
                               Code: {item.itemCode}
                             </span>
@@ -306,7 +374,7 @@ export function ScanHistoryList({
                         </button>
 
                         <div className="flex shrink-0 items-center gap-2">
-                          <span className="font-mono text-sm font-bold text-slate-900">
+                          <span className="font-mono text-xs font-bold text-slate-900 sm:text-sm">
                             {item.sellingPrice ? `GH₵ ${item.sellingPrice}` : '—'}
                           </span>
                           <button
@@ -316,7 +384,7 @@ export function ScanHistoryList({
                               setNewBarcodeInput('');
                               setLinkStatusMsg(null);
                             }}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                            className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
                           >
                             <Plus className="h-3 w-3" />
                             <span>Barcode</span>
@@ -327,7 +395,7 @@ export function ScanHistoryList({
                       {isEditingThis && (
                         <form
                           onSubmit={(e) => void handleSaveBarcodeLink(e, item.itemCode)}
-                          className="mt-2 flex items-center gap-2"
+                          className="mt-1.5 flex flex-wrap items-center gap-2"
                         >
                           <input
                             type="text"
@@ -335,11 +403,11 @@ export function ScanHistoryList({
                             onChange={(e) => setNewBarcodeInput(e.target.value.toUpperCase())}
                             placeholder="Scan or type barcode..."
                             autoFocus
-                            className="h-9 min-w-0 flex-1 rounded-lg border border-slate-300 px-2.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                            className="min-h-8 min-w-[140px] flex-1 rounded-lg border border-slate-300 px-2.5 py-1 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:outline-none"
                           />
                           <button
                             type="submit"
-                            className="inline-flex h-9 items-center gap-1 rounded-lg bg-[#C8161D] px-3 text-xs font-semibold text-white hover:bg-[#a81218] whitespace-nowrap shrink-0"
+                            className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#C8161D] px-3 py-1 text-xs font-semibold text-white hover:bg-[#a81218] whitespace-nowrap shrink-0"
                           >
                             <Check className="h-3.5 w-3.5" />
                             <span>Save</span>
@@ -352,108 +420,152 @@ export function ScanHistoryList({
               </ul>
             )}
           </div>
-        )}
-      </section>
 
-      {/* Recent Scans */}
-      <section id="history" className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex items-center justify-between gap-4">
-          <div>
-            <h2 className="font-display text-base font-bold text-slate-900">Recent Scans</h2>
-            <p className="text-xs text-slate-500">Tap any item to look up price again</p>
+          {searchResults.length > catalogPageSize && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs text-slate-600">
+              <span>
+                Page {safeCatalogPage + 1} of {catalogPageCount}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeCatalogPage === 0}
+                  onClick={() => setCatalogPage((p) => Math.max(0, p - 1))}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Prev</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={safeCatalogPage >= catalogPageCount - 1}
+                  onClick={() => setCatalogPage((p) => Math.min(catalogPageCount - 1, p + 1))}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === 'recent' && (
+        <section
+          id="history"
+          className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5"
+        >
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-2.5">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900">Recent Scans</h2>
+              <p className="text-xs text-slate-500">Tap any item to look up price again</p>
+            </div>
+
+            {entries.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearHistory}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Clear</span>
+              </button>
+            )}
           </div>
 
-          {entries.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearHistory}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap shrink-0"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Clear History</span>
-            </button>
-          )}
-        </div>
+          <div>
+            {entries.length === 0 ? (
+              <p className="py-10 text-center text-sm text-slate-500">
+                Your scanned barcodes and price checks will appear here for quick reference.
+              </p>
+            ) : (
+              <ul className="divide-y divide-slate-100">
+                {pagedEntries.map((entry) => {
+                  const title =
+                    entry.status === 'found' && entry.item?.itemName
+                      ? entry.item.itemName
+                      : entry.status === 'not_found'
+                        ? 'Item not found'
+                        : 'Lookup unavailable';
 
-        {entries.length === 0 ? (
-          <p className="mt-4 border-t border-slate-100 pt-4 text-sm text-slate-500">
-            Your scanned barcodes and price checks will appear here for quick reference.
-          </p>
-        ) : (
-          <ul className="mt-4 divide-y divide-slate-100 border-t border-slate-100">
-            {entries.map((entry) => {
-              const title =
-                entry.status === 'found' && entry.item?.itemName
-                  ? entry.item.itemName
-                  : entry.status === 'not_found'
-                    ? 'Item not found'
-                    : 'Lookup unavailable';
+                  const priceText =
+                    entry.status === 'found' && entry.item?.sellingPrice
+                      ? `GH₵ ${entry.item.sellingPrice}`
+                      : entry.status === 'not_found'
+                        ? 'Not found'
+                        : 'Unavailable';
 
-              const priceText =
-                entry.status === 'found' && entry.item?.sellingPrice
-                  ? `GH₵ ${entry.item.sellingPrice}`
-                  : entry.status === 'not_found'
-                    ? 'Not found'
-                    : 'Unavailable';
+                  const itemCode = entry.item?.itemCode;
 
-              const storedBarcode = entry.item?.barcode;
-              const itemCode = entry.item?.itemCode;
-
-              return (
-                <li key={entry.id}>
-                  <button
-                    type="button"
-                    onClick={() => onSelectEntry(entry.barcode)}
-                    className="flex min-h-[56px] w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:bg-slate-50/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold text-slate-900">{title}</p>
-                      <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500">
-                        <span className="font-mono">{entry.barcode}</span>
-                        {itemCode && itemCode !== entry.barcode && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono">Code {itemCode}</span>
-                          </>
-                        )}
-                        {storedBarcode && storedBarcode !== entry.barcode && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono text-[#0B63B8]">BC {storedBarcode}</span>
-                          </>
-                        )}
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {entry.dataSource === 'live'
-                            ? entry.syncChange === 'updated'
-                              ? 'Live (Updated)'
-                              : entry.syncChange === 'added'
-                                ? 'Live (Added)'
-                                : 'Live'
-                            : 'Offline DB'}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{formatTime(entry.scannedAt)}</span>
-                      </p>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span
-                        className={`font-mono text-sm font-bold ${
-                          entry.status === 'found' ? 'text-slate-900' : 'text-slate-500'
-                        }`}
+                  return (
+                    <li key={entry.id}>
+                      <button
+                        type="button"
+                        onClick={() => onSelectEntry(entry.barcode)}
+                        className="flex w-full items-center justify-between gap-3 py-2.5 text-left transition-colors hover:bg-slate-50/80"
                       >
-                        {priceText}
-                      </span>
-                      <ChevronRight className="h-4 w-4 text-slate-400" />
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-semibold text-slate-900 sm:text-sm">
+                            {title}
+                          </p>
+                          <p className="mt-0.5 truncate text-xs text-slate-500">
+                            <span className="font-mono">{entry.barcode}</span>
+                            {itemCode && itemCode !== entry.barcode ? ` · Code ${itemCode}` : ''}
+                            {' · '}
+                            <span>{entry.dataSource === 'live' ? 'Live' : 'Offline DB'}</span>
+                            {' · '}
+                            <span>{formatTime(entry.scannedAt)}</span>
+                          </p>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span
+                            className={`font-mono text-xs font-bold sm:text-sm ${
+                              entry.status === 'found' ? 'text-slate-900' : 'text-slate-500'
+                            }`}
+                          >
+                            {priceText}
+                          </span>
+                          <ChevronRight className="h-4 w-4 text-slate-400" />
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          {entries.length > recentPageSize && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs text-slate-600">
+              <span>
+                Page {safeRecentPage + 1} of {recentPageCount}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeRecentPage === 0}
+                  onClick={() => setRecentPage((p) => Math.max(0, p - 1))}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Prev</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={safeRecentPage >= recentPageCount - 1}
+                  onClick={() => setRecentPage((p) => Math.min(recentPageCount - 1, p + 1))}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-semibold disabled:opacity-40"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

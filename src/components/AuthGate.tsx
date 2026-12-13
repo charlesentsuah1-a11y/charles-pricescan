@@ -1,10 +1,12 @@
-import {type FormEvent, useEffect, useState} from 'react';
+import {type CSSProperties, type FormEvent, useEffect, useState} from 'react';
 import {
   ArrowLeft,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
+  Minus,
+  Plus,
   Share2,
   ShieldCheck,
   UserCheck,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {apiUrl} from '../utils/apiUrl.ts';
+import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from '../utils/textScale.ts';
 import {getOrCreateClientDeviceId} from '../db/catalogDb.ts';
 import {
   CUSTOM_SHOP_SENTINEL,
@@ -105,6 +108,17 @@ export function AuthGate({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(externalNotice ?? null);
   const [linkShareNotice, setLinkShareNotice] = useState<string | null>(null);
+  const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
+  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
+
+  const updateScaleIndex = (next: number) => {
+    const safe = Math.max(0, Math.min(TEXT_SCALE_STEPS.length - 1, next));
+    setScaleIndex(safe);
+    saveScaleIndex(safe);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('demaadi:text-scale-changed'));
+    }
+  };
 
   // Login fields
   const [loginEmail, setLoginEmail] = useState('');
@@ -119,6 +133,11 @@ export function AuthGate({
   const [signupCustomBranch, setSignupCustomBranch] = useState('');
   const [signupPassword, setSignupPassword] = useState('');
   const [signupConfirmPassword, setSignupConfirmPassword] = useState('');
+  const [acceptedTrialTerms, setAcceptedTrialTerms] = useState(false);
+
+  // Expired trial payment submission state
+  const [trialExpiredPrompt, setTrialExpiredPrompt] = useState(false);
+  const [paymentRefInput, setPaymentRefInput] = useState('');
 
   // Account recovery fields
   const [recoverStep, setRecoverStep] = useState<RecoverStep>('request');
@@ -142,6 +161,7 @@ export function AuthGate({
     setErrorMsg(null);
     setInfoMsg(null);
     setLinkShareNotice(null);
+    setTrialExpiredPrompt(false);
   };
 
   const handleShareSignupUrl = async () => {
@@ -203,17 +223,73 @@ export function AuthGate({
         return;
       }
       if (!res.ok || !data.token || !data.user) {
-        if (data.status === 'pending') {
+        if (data.code === 'TRIAL_EXPIRED' || data.trialExpired) {
+          setTrialExpiredPrompt(true);
+          setErrorMsg(
+            data.message ||
+              'Your 30-day free trial has expired. A subscription payment is required to restore full access.',
+          );
+        } else if (data.status === 'pending') {
+          setTrialExpiredPrompt(false);
           setInfoMsg(
             data.message ||
               'Your account is pending system administrator approval. You will be able to sign in once approved.',
           );
         } else {
+          setTrialExpiredPrompt(false);
           setErrorMsg(data.message || 'Invalid email or password');
         }
         return;
       }
+      setTrialExpiredPrompt(false);
       onAuthenticated(data.token, data.user);
+    } catch {
+      setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSubmitPaymentRef = async () => {
+    setErrorMsg(null);
+    setInfoMsg(null);
+    const cleanRef = paymentRefInput.trim();
+    if (!loginEmail.trim() || !loginPassword) {
+      setErrorMsg('Keep your email/username and password entered above to confirm payment.');
+      return;
+    }
+    if (cleanRef.length < 2) {
+      setErrorMsg('Enter your subscription payment reference or receipt number.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await fetchAuthWithTimeout('/api/auth/subscription-request', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          identifier: loginEmail.trim(),
+          password: loginPassword,
+          paymentRef: cleanRef,
+        }),
+      });
+      const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server returned HTTP ${res.status} submitting payment confirmation.`);
+        return;
+      }
+      if (!res.ok) {
+        setErrorMsg(data.message || 'Could not submit payment confirmation.');
+        return;
+      }
+      setPaymentRefInput('');
+      setTrialExpiredPrompt(false);
+      setInfoMsg(
+        data.message ||
+          'Payment confirmation submitted. Full access will be restored once verified.',
+      );
     } catch {
       setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
     } finally {
@@ -231,6 +307,12 @@ export function AuthGate({
     setErrorMsg(null);
     setInfoMsg(null);
 
+    if (!acceptedTrialTerms) {
+      setErrorMsg(
+        'Please check "I understand and agree to the 30-day free trial terms and conditions." before completing registration.',
+      );
+      return;
+    }
     if (signupName.trim().length < 2) {
       setErrorMsg('Please enter your full name.');
       return;
@@ -259,6 +341,7 @@ export function AuthGate({
           email: signupEmail.trim(),
           storeBranch: resolvedSignupBranch || undefined,
           password: signupPassword,
+          acceptedTrialTerms: true,
         }),
       });
       const {data, nonJson} = await parseJsonResponse<
@@ -280,13 +363,14 @@ export function AuthGate({
         setSignupCustomBranch('');
         setSignupPassword('');
         setSignupConfirmPassword('');
+        setAcceptedTrialTerms(false);
         if (submittedEmail) {
           setLoginEmail(submittedEmail);
         }
         switchMode('login');
         setInfoMsg(
           data.message ||
-            'Signup submitted for system administrator approval. You will be able to sign in once an administrator approves your account.',
+            '30-day free trial registration submitted for system administrator approval. You will receive 30 days of full access once approved.',
         );
         return;
       }
@@ -392,54 +476,118 @@ export function AuthGate({
     }
   };
 
+  const lockAuthViewport = mode === 'login' && !trialExpiredPrompt;
+
   return (
-    <div className="h-screen-safe flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220]">
+    <div
+      style={{'--app-text-scale': String(textScale)} as CSSProperties}
+      className={
+        lockAuthViewport
+          ? 'h-screen-safe flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220]'
+          : 'min-h-screen-safe flex w-full flex-col overflow-x-clip bg-[#F6F7F9] text-[#0B1220]'
+      }
+    >
       {/* Brand Header */}
-      <header className="shrink-0 bg-[#C8161D] px-4 py-2.5 text-white shadow-sm sm:px-6 sm:py-3">
-        <div className="mx-auto flex max-w-md items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+      <header className="sticky top-0 z-20 shrink-0 bg-[#C8161D] px-3 py-2 text-white shadow-sm sm:px-6 sm:py-3">
+        <div className="mx-auto flex max-w-md items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <img
               src="/demaadi-logo.png"
               alt="Demaadi"
-              className="h-9 w-9 rounded-xl object-cover shadow-xs"
+              className="h-8 w-8 shrink-0 rounded-xl object-cover shadow-xs sm:h-9 sm:w-9"
             />
-            <div>
-              <h1 className="font-display text-base font-bold tracking-tight sm:text-lg">
+            <div className="min-w-0">
+              <h1 className="truncate font-display text-sm font-bold tracking-tight sm:text-lg">
                 Demaadi
               </h1>
-              <p className="text-[11px] leading-tight text-white/85">Authorized Access Gate</p>
+              <p className="truncate text-[10px] leading-tight text-white/85 sm:text-[11px]">
+                Authorized Access Gate
+              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
             {!isOnline && (
               <span className="inline-flex items-center gap-1 rounded-lg bg-[#040D1E]/40 px-2 py-1 text-xs font-semibold text-[#FCD223]">
                 <WifiOff className="h-3.5 w-3.5" />
-                <span>Offline</span>
+                <span className="hidden sm:inline">Offline</span>
               </span>
             )}
+
+            {/* Text Scale Adjuster (- T 0.5x..20x +) */}
+            <div
+              role="group"
+              aria-label="Adjust display text size"
+              className="flex items-center rounded-full bg-white/15 px-0.5 py-0.5 sm:px-1.5 sm:py-1"
+            >
+              <button
+                type="button"
+                onClick={() => updateScaleIndex(scaleIndex - 1)}
+                disabled={scaleIndex === 0}
+                aria-label="Decrease text size"
+                className="flex h-6 w-6 items-center justify-center rounded-full text-white transition-colors hover:bg-white/15 disabled:opacity-40 sm:h-7 sm:w-7"
+              >
+                <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
+              </button>
+
+              <label className="relative flex min-w-[40px] cursor-pointer items-center justify-center px-1 font-mono text-[10px] font-bold text-white sm:min-w-[50px] sm:text-xs">
+                <span className="pointer-events-none select-none">
+                  <span className="font-serif text-[11px] font-semibold sm:text-sm">T</span>{' '}
+                  {`${textScale}x`}
+                </span>
+                <select
+                  aria-label="Select text size multiplier from 0.5x to 20x"
+                  value={scaleIndex}
+                  onChange={(e) => updateScaleIndex(Number(e.target.value))}
+                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0 text-slate-900"
+                >
+                  {TEXT_SCALE_STEPS.map((step, idx) => (
+                    <option key={step} value={idx}>
+                      {`${step}x`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <button
+                type="button"
+                onClick={() => updateScaleIndex(scaleIndex + 1)}
+                disabled={scaleIndex === TEXT_SCALE_STEPS.length - 1}
+                aria-label="Increase text size"
+                className="flex h-6 w-6 items-center justify-center rounded-full text-white transition-colors hover:bg-white/15 disabled:opacity-40 sm:h-7 sm:w-7"
+              >
+                <Plus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
+              </button>
+            </div>
+
             <PWAInstallButton compact />
           </div>
         </div>
       </header>
 
-      <main className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain touch-pan-y px-4 pt-4 pb-14 sm:pt-6">
-        <div className="mx-auto flex min-h-full w-full max-w-md flex-col">
-          <div className="my-auto w-full rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
-            <div className="mb-4 flex flex-col items-center text-center sm:mb-5">
+      <main
+        className={`app-scaled-surface flex flex-1 justify-center px-3 sm:px-4 ${
+          lockAuthViewport
+            ? 'min-h-0 items-center overflow-hidden py-1.5 sm:py-4'
+            : 'items-start overflow-y-auto py-3 sm:items-center sm:py-5'
+        }`}
+      >
+        <div className="mx-auto flex w-full max-w-md flex-col">
+          <div className="w-full rounded-3xl border border-slate-200 bg-white p-3.5 shadow-sm sm:p-6">
+            <div className="mb-2 flex flex-col items-center text-center sm:mb-3">
               <img
                 src="/demaadi-logo.png"
                 alt="Demaadi logo"
-                className="h-32 w-32 rounded-3xl object-cover shadow-md ring-1 ring-slate-200/80 sm:h-40 sm:w-40"
+                className="h-10 w-10 rounded-2xl object-cover shadow-sm ring-1 ring-slate-200/80 sm:h-14 sm:w-14"
               />
             </div>
 
             {/* Mode Switcher Tabs */}
-            <div className="mb-5 grid grid-cols-2 gap-1 rounded-2xl bg-slate-100 p-1">
+            <div className="mb-2.5 grid grid-cols-2 gap-1 rounded-2xl bg-slate-100 p-1 sm:mb-3.5">
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className={`flex h-9 items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
+                className={`flex min-h-9 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
                   mode === 'login'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -451,7 +599,7 @@ export function AuthGate({
               <button
                 type="button"
                 onClick={() => switchMode('signup')}
-                className={`flex h-9 items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
+                className={`flex min-h-9 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
                   mode === 'signup'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -463,30 +611,30 @@ export function AuthGate({
             </div>
 
             {errorMsg && (
-              <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">
+              <div className="mb-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
                 {errorMsg}
               </div>
             )}
 
             {infoMsg && (
-              <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
+              <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
                 {infoMsg}
               </div>
             )}
 
             {mode === 'login' && (
-              <form onSubmit={handleLoginSubmit} className="space-y-3">
+              <form onSubmit={handleLoginSubmit} className="space-y-2">
                 <div>
-                  <h2 className="font-display text-lg font-bold text-slate-900">
+                  <h2 className="font-display text-lg leading-tight font-bold text-slate-900">
                     Sign In to Demaadi
                   </h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
+                  <p className="mt-0.5 text-xs leading-snug text-slate-500">
                     Sign in with your registered email or username and password.
                   </p>
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
                     Email or Username
                   </label>
                   <input
@@ -496,12 +644,12 @@ export function AuthGate({
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
                     placeholder="name@company.com or username"
-                    className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                   />
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
                     Password
                   </label>
                   <div className="relative">
@@ -512,7 +660,7 @@ export function AuthGate({
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
                       placeholder="Enter password"
-                      className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 pr-11 pl-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 py-1.5 pr-11 pl-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                     />
                     <button
                       type="button"
@@ -532,13 +680,13 @@ export function AuthGate({
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#EA3829] px-4 text-sm font-bold text-white transition-colors hover:bg-[#D52C1E] disabled:opacity-60"
+                  className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#EA3829] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-[#D52C1E] disabled:opacity-60"
                 >
                   <UserCheck className="h-4 w-4" />
                   <span>{isSubmitting ? 'Signing In...' : 'Sign In'}</span>
                 </button>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs leading-snug">
                   <button
                     type="button"
                     onClick={() => {
@@ -547,7 +695,7 @@ export function AuthGate({
                     }}
                     className="font-semibold text-slate-600 hover:text-[#C8161D] hover:underline"
                   >
-                    Forgot password / Recover account?
+                    Forgot password / Recover?
                   </button>
                   <button
                     type="button"
@@ -557,38 +705,67 @@ export function AuthGate({
                     Need an account? Sign up
                   </button>
                 </div>
+
+                {trialExpiredPrompt && (
+                  <div className="mt-2 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-xs">
+                    <p className="font-bold text-amber-950">
+                      Subscription Payment Required
+                    </p>
+                    <p className="mt-0.5 text-xs leading-snug text-amber-900">
+                      Submit your payment reference below so an administrator can confirm payment
+                      and restore your full access.
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={paymentRefInput}
+                        onChange={(e) => setPaymentRefInput(e.target.value)}
+                        placeholder="Payment ref / receipt no."
+                        className="min-h-9 min-w-[140px] flex-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => void handleSubmitPaymentRef()}
+                        className="min-h-9 shrink-0 rounded-lg bg-[#C8161D] px-3 py-1 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-60"
+                      >
+                        Submit Ref
+                      </button>
+                    </div>
+                  </div>
+                )}
               </form>
             )}
 
             {mode === 'recover' && (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="font-display text-lg font-bold text-slate-900">
+                    <h2 className="font-display text-base font-bold text-slate-900 sm:text-lg">
                       Recover Account
                     </h2>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      Request an administrator reset or enter a one-time recovery code.
+                    <p className="text-xs text-slate-500">
+                      Request an admin reset or enter a recovery code.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => switchMode('login')}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                    className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" />
                     <span>Sign In</span>
                   </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
+                <div className="grid grid-cols-1 gap-1 rounded-xl bg-slate-100 p-1 sm:grid-cols-2">
                   <button
                     type="button"
                     onClick={() => {
                       setRecoverStep('request');
                       setErrorMsg(null);
                     }}
-                    className={`h-8 rounded-lg text-[11px] font-bold transition-colors ${
+                    className={`min-h-8 rounded-lg px-2 py-1 text-xs font-bold transition-colors ${
                       recoverStep === 'request'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -602,7 +779,7 @@ export function AuthGate({
                       setRecoverStep('code');
                       setErrorMsg(null);
                     }}
-                    className={`h-8 rounded-lg text-[11px] font-bold transition-colors ${
+                    className={`min-h-8 rounded-lg px-2 py-1 text-xs font-bold transition-colors ${
                       recoverStep === 'code'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -613,9 +790,9 @@ export function AuthGate({
                 </div>
 
                 {recoverStep === 'request' ? (
-                  <form onSubmit={handleRecoverRequestSubmit} className="space-y-3">
+                  <form onSubmit={handleRecoverRequestSubmit} className="space-y-2.5">
                     <div>
-                      <label className="mb-1 block text-xs font-bold text-slate-700">
+                      <label className="mb-0.5 block text-xs font-bold text-slate-700">
                         Email or Username
                       </label>
                       <input
@@ -625,12 +802,12 @@ export function AuthGate({
                         value={recoverIdentifier}
                         onChange={(e) => setRecoverIdentifier(e.target.value)}
                         placeholder="name@company.com or username"
-                        className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                       />
                     </div>
 
                     <div>
-                      <label className="mb-1 block text-xs font-bold text-slate-700">
+                      <label className="mb-0.5 block text-xs font-bold text-slate-700">
                         Branch or Contact Note (Optional)
                       </label>
                       <input
@@ -639,14 +816,14 @@ export function AuthGate({
                         value={recoverNote}
                         onChange={(e) => setRecoverNote(e.target.value)}
                         placeholder="e.g. Accra Central branch · phone or shift"
-                        className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                       />
                     </div>
 
                     <button
                       type="submit"
                       disabled={isSubmitting}
-                      className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#040D1E] px-4 text-sm font-bold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
+                      className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#040D1E] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
                     >
                       <ShieldCheck className="h-4 w-4" />
                       <span>{isSubmitting ? 'Sending Request...' : 'Request Account Recovery'}</span>
@@ -666,118 +843,116 @@ export function AuthGate({
                     </div>
                   </form>
                 ) : (
-                  <form onSubmit={handleRecoverCompleteSubmit} className="space-y-3">
-                    <div>
-                      <label className="mb-1 block text-xs font-bold text-slate-700">
-                        Email or Username
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        autoComplete="username"
-                        value={recoverIdentifier}
-                        onChange={(e) => setRecoverIdentifier(e.target.value)}
-                        placeholder="name@company.com or username"
-                        className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                      />
+                  <form onSubmit={handleRecoverCompleteSubmit} className="space-y-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Email or Username
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          autoComplete="username"
+                          value={recoverIdentifier}
+                          onChange={(e) => setRecoverIdentifier(e.target.value)}
+                          placeholder="username"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Recovery Code
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          autoComplete="one-time-code"
+                          value={recoveryCode}
+                          onChange={(e) => setRecoveryCode(e.target.value.toUpperCase())}
+                          placeholder="K9P4M7QX"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold tracking-wider text-slate-900 uppercase focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                        />
+                      </div>
                     </div>
 
-                    <div>
-                      <label className="mb-1 block text-xs font-bold text-slate-700">
-                        One-Time Recovery Code
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        autoComplete="one-time-code"
-                        value={recoveryCode}
-                        onChange={(e) => setRecoveryCode(e.target.value.toUpperCase())}
-                        placeholder="e.g. K9P4M7QX"
-                        className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 font-mono text-sm font-bold tracking-wider text-slate-900 uppercase focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                      />
-                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          New Password (8+)
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            minLength={8}
+                            autoComplete="new-password"
+                            value={recoverNewPassword}
+                            onChange={(e) => setRecoverNewPassword(e.target.value)}
+                            placeholder="New password"
+                            className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 py-1.5 pr-9 pl-2.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                            className="absolute top-1/2 right-1 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70"
+                          >
+                            {showPassword ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
 
-                    <div>
-                      <label className="mb-1 block text-xs font-bold text-slate-700">
-                        New Password (min 8 chars)
-                      </label>
-                      <div className="relative">
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Confirm Password
+                        </label>
                         <input
                           type={showPassword ? 'text' : 'password'}
                           required
                           minLength={8}
                           autoComplete="new-password"
-                          value={recoverNewPassword}
-                          onChange={(e) => setRecoverNewPassword(e.target.value)}
-                          placeholder="Create new password"
-                          className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 pr-11 pl-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                          value={recoverConfirmPassword}
+                          onChange={(e) => setRecoverConfirmPassword(e.target.value)}
+                          placeholder="Confirm"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
                         />
-                        <button
-                          type="button"
-                          onClick={() => setShowPassword((prev) => !prev)}
-                          aria-label={showPassword ? 'Hide password' : 'Show password'}
-                          className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70"
-                        >
-                          {showPassword ? (
-                            <EyeOff className="h-4 w-4" />
-                          ) : (
-                            <Eye className="h-4 w-4" />
-                          )}
-                        </button>
                       </div>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-xs font-bold text-slate-700">
-                        Confirm New Password
-                      </label>
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        minLength={8}
-                        autoComplete="new-password"
-                        value={recoverConfirmPassword}
-                        onChange={(e) => setRecoverConfirmPassword(e.target.value)}
-                        placeholder="Re-enter new password"
-                        className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                      />
                     </div>
 
                     <button
                       type="submit"
                       disabled={isSubmitting}
-                      className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#C8161D] px-4 text-sm font-bold text-white transition-colors hover:bg-[#a91218] disabled:opacity-60"
+                      className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#C8161D] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-[#a91218] disabled:opacity-60"
                     >
                       <KeyRound className="h-4 w-4" />
-                      <span>{isSubmitting ? 'Resetting Password...' : 'Reset Password & Sign In'}</span>
+                      <span>{isSubmitting ? 'Resetting...' : 'Reset Password & Sign In'}</span>
                     </button>
                   </form>
                 )}
-
-                <p className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
-                  Administrators using a server-configured password can update{' '}
-                  <span className="font-mono font-semibold text-slate-800">ADMIN_PASSWORD</span>{' '}
-                  in environment settings.
-                </p>
               </div>
             )}
 
             {mode === 'signup' && (
-              <form onSubmit={handleSignupSubmit} className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
+              <form onSubmit={handleSignupSubmit} className="space-y-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h2 className="font-display text-lg font-bold text-slate-900">
+                    <h2 className="font-display text-base font-bold text-slate-900 sm:text-lg">
                       Create Account
                     </h2>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      Create your Demaadi account. Access requires system administrator approval.
+                    <p className="text-xs text-slate-500">
+                      Requires system administrator approval.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => void handleShareSignupUrl()}
                     title="Share signup link"
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                    className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
                   >
                     <Share2 className="h-3.5 w-3.5" />
                     <span>Share</span>
@@ -785,28 +960,62 @@ export function AuthGate({
                 </div>
 
                 {linkShareNotice && (
-                  <p className="text-[11px] font-semibold text-emerald-700">{linkShareNotice}</p>
+                  <p className="text-xs font-semibold text-emerald-700">{linkShareNotice}</p>
                 )}
 
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Full Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={signupName}
-                    onChange={(e) => setSignupName(e.target.value)}
-                    placeholder="Kwame Mensah"
-                    className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                  />
+                {/* Prominent 30-Day Free Trial Notification & Terms */}
+                <section
+                  aria-label="30-day free trial details"
+                  className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] p-3 text-[#0B1220]"
+                >
+                  <p className="font-display text-xs font-extrabold tracking-wide text-[#0B4A8A] uppercase sm:text-sm">
+                    WELCOME! YOU ARE ABOUT TO ENTER THE 30-DAY FREE TRIAL VERSION.
+                  </p>
+                  <ol className="mt-1.5 space-y-1 text-xs leading-snug font-medium text-slate-800">
+                    <li>1. Every eligible new user receives 30 days of free access.</li>
+                    <li>2. All application features will be available during the trial.</li>
+                    <li>3. A subscription payment will be required after the trial expires.</li>
+                    <li>4. Full access will be restored after successful payment.</li>
+                  </ol>
+                </section>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Full Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={signupName}
+                      onChange={(e) => setSignupName(e.target.value)}
+                      placeholder="Kwame Mensah"
+                      className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Email
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={signupEmail}
+                      onChange={(e) => setSignupEmail(e.target.value)}
+                      placeholder="name@company.com"
+                      className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                    />
+                  </div>
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
                     Shop / Branch (Optional)
                   </label>
                   <ShopBranchSelect
+                    compact
                     selection={signupBranchSelection}
                     customValue={signupCustomBranch}
                     extraBranches={authStatus?.availableBranches}
@@ -822,71 +1031,76 @@ export function AuthGate({
                   />
                 </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Email
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    autoComplete="email"
-                    value={signupEmail}
-                    onChange={(e) => setSignupEmail(e.target.value)}
-                    placeholder="name@company.com"
-                    className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                  />
-                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Password (8+)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        autoComplete="new-password"
+                        value={signupPassword}
+                        onChange={(e) => setSignupPassword(e.target.value)}
+                        placeholder="Password"
+                        className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 py-1.5 pr-9 pl-2.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute top-1/2 right-1 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Password (min 8 chars)
-                  </label>
-                  <div className="relative">
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Confirm
+                    </label>
                     <input
                       type={showPassword ? 'text' : 'password'}
                       required
                       minLength={8}
                       autoComplete="new-password"
-                      value={signupPassword}
-                      onChange={(e) => setSignupPassword(e.target.value)}
-                      placeholder="Create a strong password"
-                      className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 pr-11 pl-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      value={signupConfirmPassword}
+                      onChange={(e) => setSignupConfirmPassword(e.target.value)}
+                      placeholder="Re-enter"
+                      className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70"
-                    >
-                      {showPassword ? (
-                        <EyeOff className="h-4 w-4" />
-                      ) : (
-                        <Eye className="h-4 w-4" />
-                      )}
-                    </button>
                   </div>
                 </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Confirm Password
-                  </label>
+                {/* Mandatory 30-Day Free Trial Acceptance Checkbox */}
+                <label
+                  htmlFor="trial-terms-checkbox"
+                  className="flex cursor-pointer items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs leading-snug font-semibold text-slate-800 hover:bg-slate-100"
+                >
                   <input
-                    type={showPassword ? 'text' : 'password'}
+                    id="trial-terms-checkbox"
+                    type="checkbox"
                     required
-                    minLength={8}
-                    autoComplete="new-password"
-                    value={signupConfirmPassword}
-                    onChange={(e) => setSignupConfirmPassword(e.target.value)}
-                    placeholder="Re-enter password"
-                    className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    checked={acceptedTrialTerms}
+                    onChange={(e) => setAcceptedTrialTerms(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 text-[#C8161D] accent-[#C8161D] focus:ring-[#C8161D]"
                   />
-                </div>
+                  <span>
+                    I understand and agree to the 30-day free trial terms and conditions.
+                  </span>
+                </label>
 
                 <button
                   type="submit"
-                  disabled={isSubmitting}
-                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#C8161D] px-4 text-sm font-bold text-white transition-colors hover:bg-[#a91218] disabled:opacity-60"
+                  disabled={isSubmitting || !acceptedTrialTerms}
+                  className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#C8161D] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-[#a91218] disabled:cursor-not-allowed disabled:opacity-55"
                 >
                   <UserPlus className="h-4 w-4" />
                   <span>{isSubmitting ? 'Creating Account...' : 'Sign Up'}</span>

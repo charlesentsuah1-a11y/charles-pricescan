@@ -1,3 +1,9 @@
+import {
+  DEFAULT_STORE_DEPARTMENTS,
+  mergeDepartmentOptions,
+  normalizeDepartmentLabel,
+} from '../constants/departments.ts';
+import {resolveKnownOrCustomBranch} from '../constants/storeBranches.ts';
 import type {
   AppCollectionName,
   AppEntityRecord,
@@ -12,6 +18,9 @@ import type {
   LookupSyncChange,
   ScanHistoryEntry,
   ShopReportsResponse,
+  StockReceiptDraft,
+  StockReceiptRecord,
+  StoreDepartmentActivity,
   SyncBatchResponse,
   SyncStatusResponse,
 } from '../types/catalog.ts';
@@ -37,6 +46,8 @@ const META_PENDING_USAGE_LOOKUPS = 'pendingUsageLookups';
 const META_SERVER_TOTAL_USES = 'serverTotalUses';
 const META_SERVER_TOTAL_LOOKUPS = 'serverTotalLookups';
 const META_SERVER_TOTAL_SIGNINS = 'serverTotalSignIns';
+const META_PENDING_RECEIPTS = 'pendingStockReceipts';
+const META_CACHED_RECEIPTS = 'cachedStockReceipts';
 
 const SYNC_BATCH_SIZE = 100;
 
@@ -63,7 +74,7 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 let seedPromise: Promise<void> | null = null;
 let dailySyncPromise: Promise<DatabaseStats> | null = null;
 let authTokenGetter: () => string | null = () => null;
-let unauthorizedHandler: (() => void) | null = null;
+let unauthorizedHandler: ((reason?: string) => void) | null = null;
 let inMemoryDeviceId: string | null = null;
 
 export function getOrCreateClientDeviceId(): string {
@@ -80,7 +91,7 @@ export function getOrCreateClientDeviceId(): string {
 
 export function setCatalogAuthCallbacks(options: {
   getToken: () => string | null;
-  onUnauthorized?: () => void;
+  onUnauthorized?: (reason?: string) => void;
 }): void {
   authTokenGetter = options.getToken;
   unauthorizedHandler = options.onUnauthorized ?? null;
@@ -144,13 +155,18 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
 
     try {
       const cloned = response.clone();
-      const errBody = (await cloned.json().catch(() => ({}))) as {status?: string};
+      const errBody = (await cloned.json().catch(() => ({}))) as {
+        status?: string;
+        code?: string;
+        message?: string;
+      };
       if (
         errBody.status === 'suspended' ||
         errBody.status === 'pending' ||
-        errBody.status === 'rejected'
+        errBody.status === 'rejected' ||
+        errBody.code === 'TRIAL_EXPIRED'
       ) {
-        unauthorizedHandler();
+        unauthorizedHandler(errBody.message);
       }
     } catch {
       // Ignore parse errors
@@ -1701,4 +1717,368 @@ export async function deleteCollectionItemInRedis(
   }
 }
 
+// --- Stock Receipts, Pre-Save Drafts & Department Discovery ---
+
+function normalizeBranchKey(branch?: string): string {
+  return resolveKnownOrCustomBranch(branch || '').toLowerCase();
+}
+
+function filterReceiptsForStoreScope(
+  list: StockReceiptRecord[],
+  options?: {branchFilter?: string; departmentFilter?: string; userStoreBranch?: string; isAdmin?: boolean},
+): StockReceiptRecord[] {
+  const isAdmin = Boolean(options?.isAdmin);
+  const userBranchKey = normalizeBranchKey(options?.userStoreBranch);
+  const requestedBranchKey = normalizeBranchKey(options?.branchFilter);
+  const deptKey = normalizeDepartmentLabel(options?.departmentFilter).toLowerCase();
+
+  return list.filter((rec) => {
+    const recBranchKey = normalizeBranchKey(rec.storeBranch);
+    if (!isAdmin) {
+      if (!userBranchKey || recBranchKey !== userBranchKey) return false;
+    } else if (requestedBranchKey) {
+      if (recBranchKey !== requestedBranchKey) return false;
+    }
+    if (deptKey) {
+      const recDeptKey = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
+      if (recDeptKey !== deptKey) return false;
+    }
+    return true;
+  });
+}
+
+export async function getKnownCatalogDepartments(): Promise<string[]> {
+  try {
+    const db = await openDatabase();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_ITEMS, 'readonly');
+      const store = tx.objectStore(STORE_ITEMS);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const items = Array.isArray(req.result) ? (req.result as CatalogItem[]) : [];
+        const depts: string[] = [];
+        for (const item of items) {
+          if (item && typeof item.department === 'string' && item.department.trim()) {
+            depts.push(item.department);
+          }
+        }
+        resolve(mergeDepartmentOptions(DEFAULT_STORE_DEPARTMENTS, depts));
+      };
+      req.onerror = () => resolve([...DEFAULT_STORE_DEPARTMENTS]);
+    });
+  } catch {
+    return [...DEFAULT_STORE_DEPARTMENTS];
+  }
+}
+
+function getDraftStorageKey(userId: string, storeBranch?: string): string {
+  const branchSeg = normalizeBranchKey(storeBranch) || 'unassigned';
+  const userSeg = (userId || 'anon').trim().toLowerCase();
+  return `demaadi_stock_drafts:${branchSeg}:${userSeg}`;
+}
+
+function getSessionDepartmentStorageKey(userId: string, storeBranch?: string): string {
+  const branchSeg = normalizeBranchKey(storeBranch) || 'unassigned';
+  const userSeg = (userId || 'anon').trim().toLowerCase();
+  return `demaadi_receiving_dept:${branchSeg}:${userSeg}`;
+}
+
+export function loadStockReceiptDrafts(userId: string, storeBranch?: string): StockReceiptDraft[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(getDraftStorageKey(userId, storeBranch));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as StockReceiptDraft[];
+    return Array.isArray(parsed)
+      ? parsed
+          .filter((d) => Boolean(d && d.id && d.itemCode))
+          .map((d) => ({
+            ...d,
+            qty: typeof d.qty === 'number' && Number.isFinite(d.qty) && d.qty > 0 ? d.qty : d.cartons,
+          }))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveStockReceiptDrafts(
+  userId: string,
+  storeBranch: string | undefined,
+  drafts: StockReceiptDraft[],
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(getDraftStorageKey(userId, storeBranch), JSON.stringify(drafts));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
+export function loadReceivingSessionDepartment(userId: string, storeBranch?: string): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return normalizeDepartmentLabel(
+      window.localStorage.getItem(getSessionDepartmentStorageKey(userId, storeBranch)) || '',
+    );
+  } catch {
+    return '';
+  }
+}
+
+export function saveReceivingSessionDepartment(
+  userId: string,
+  storeBranch: string | undefined,
+  department: string,
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = normalizeDepartmentLabel(department);
+    const key = getSessionDepartmentStorageKey(userId, storeBranch);
+    if (clean) {
+      window.localStorage.setItem(key, clean);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export async function syncPendingStockReceipts(): Promise<number> {
+  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return 0;
+  }
+  try {
+    const db = await openDatabase();
+    const pending = ((await getMeta<StockReceiptRecord[]>(db, META_PENDING_RECEIPTS)) ?? []).filter(
+      Boolean,
+    );
+    if (pending.length === 0) {
+      return 0;
+    }
+
+    const remaining: StockReceiptRecord[] = [];
+    let syncedCount = 0;
+
+    for (const item of pending) {
+      try {
+        const res = await authedFetch('/api/stock-receipts', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            itemCode: item.itemCode,
+            itemName: item.itemName,
+            barcode: item.barcode,
+            department: normalizeDepartmentLabel(item.department) || 'GENERAL',
+            storeBranch: item.storeBranch,
+            cartons: item.cartons ?? item.quantity,
+            quantity: item.quantity,
+            receivedDate: item.receivedDate,
+            expiryDate: item.expiryDate,
+          }),
+          skipUnauthorizedRedirect: true,
+        });
+        if (res.ok) {
+          syncedCount += 1;
+        } else {
+          remaining.push(item);
+        }
+      } catch {
+        remaining.push(item);
+      }
+    }
+
+    await setMetaEntries(db, [[META_PENDING_RECEIPTS, remaining]]);
+    return syncedCount;
+  } catch {
+    return 0;
+  }
+}
+
+export async function fetchStockReceipts(
+  isOnline: boolean,
+  options?:
+    | string
+    | {
+        branchFilter?: string;
+        departmentFilter?: string;
+        userStoreBranch?: string;
+        isAdmin?: boolean;
+      },
+): Promise<{
+  receipts: StockReceiptRecord[];
+  branches: string[];
+  departments: string[];
+  activities: StoreDepartmentActivity[];
+  pendingCount: number;
+}> {
+  const opts = typeof options === 'string' ? {branchFilter: options, isAdmin: true} : options;
+  const branchFilter = opts?.branchFilter;
+  const departmentFilter = opts?.departmentFilter;
+
+  const db = await openDatabase().catch(() => null);
+  const localDepts = await getKnownCatalogDepartments();
+
+  if (isOnline && authTokenGetter()) {
+    await syncPendingStockReceipts();
+    try {
+      const params = new URLSearchParams();
+      if (branchFilter) params.set('branch', branchFilter);
+      if (departmentFilter) params.set('department', departmentFilter);
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      const res = await authedFetch(`/api/stock-receipts${qs}`, {skipUnauthorizedRedirect: true});
+      if (res.ok) {
+        const data = (await res.json()) as {
+          receipts?: StockReceiptRecord[];
+          branches?: string[];
+          departments?: string[];
+          activities?: StoreDepartmentActivity[];
+        };
+        const serverReceipts = Array.isArray(data.receipts) ? data.receipts : [];
+        const rawPending = db
+          ? ((await getMeta<StockReceiptRecord[]>(db, META_PENDING_RECEIPTS)) ?? [])
+          : [];
+        const scopedPending = filterReceiptsForStoreScope(rawPending, opts);
+        if (db && !branchFilter && !departmentFilter) {
+          await setMetaEntries(db, [[META_CACHED_RECEIPTS, serverReceipts]]).catch(() => {});
+        }
+        return {
+          receipts: [...scopedPending, ...serverReceipts],
+          branches: Array.isArray(data.branches) ? data.branches : [],
+          departments: mergeDepartmentOptions(
+            localDepts,
+            Array.isArray(data.departments) ? data.departments : [],
+          ),
+          activities: Array.isArray(data.activities) ? data.activities : [],
+          pendingCount: scopedPending.length,
+        };
+      }
+    } catch {
+      // Fall through to cached local receipts
+    }
+  }
+
+  if (!db) {
+    return {
+      receipts: [],
+      branches: [],
+      departments: localDepts,
+      activities: [],
+      pendingCount: 0,
+    };
+  }
+  const [cached, pending] = await Promise.all([
+    getMeta<StockReceiptRecord[]>(db, META_CACHED_RECEIPTS),
+    getMeta<StockReceiptRecord[]>(db, META_PENDING_RECEIPTS),
+  ]);
+  const pendingList = filterReceiptsForStoreScope(Array.isArray(pending) ? pending : [], opts);
+  const cachedList = filterReceiptsForStoreScope(Array.isArray(cached) ? cached : [], opts);
+  const mergedDepts = mergeDepartmentOptions(
+    localDepts,
+    cachedList.map((r) => r.department || 'GENERAL'),
+    pendingList.map((r) => r.department || 'GENERAL'),
+  );
+  return {
+    receipts: [...pendingList, ...cachedList],
+    branches: opts?.userStoreBranch ? [opts.userStoreBranch] : [],
+    departments: mergedDepts,
+    activities: [],
+    pendingCount: pendingList.length,
+  };
+}
+
+export async function saveStockReceipt(
+  input: {
+    itemCode: string;
+    itemName: string;
+    barcode?: string;
+    department: string;
+    cartons: number;
+    quantity: number;
+    receivedDate: string;
+    expiryDate: string;
+    storeBranch?: string;
+    receivedBy: string;
+    receivedByName?: string;
+  },
+  isOnline: boolean,
+): Promise<{receipt: StockReceiptRecord; savedOffline: boolean}> {
+  const cleanDepartment = normalizeDepartmentLabel(input.department);
+  if (!cleanDepartment) {
+    throw new Error('Select a department before saving stock receipts.');
+  }
+
+  if (isOnline && authTokenGetter()) {
+    let validationError: Error | null = null;
+    try {
+      const res = await authedFetch('/api/stock-receipts', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          itemCode: input.itemCode,
+          itemName: input.itemName,
+          barcode: input.barcode,
+          department: cleanDepartment,
+          storeBranch: input.storeBranch,
+          cartons: input.cartons,
+          quantity: input.quantity,
+          receivedDate: input.receivedDate,
+          expiryDate: input.expiryDate,
+        }),
+        skipUnauthorizedRedirect: true,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        receipt?: StockReceiptRecord;
+        message?: string;
+      };
+      if (res.ok && data.receipt) {
+        const db = await openDatabase().catch(() => null);
+        if (db) {
+          const cached = (await getMeta<StockReceiptRecord[]>(db, META_CACHED_RECEIPTS)) ?? [];
+          await setMetaEntries(db, [[META_CACHED_RECEIPTS, [data.receipt, ...cached]]]).catch(
+            () => {},
+          );
+        }
+        return {receipt: data.receipt, savedOffline: false};
+      }
+      if (res.status >= 400 && res.status < 500) {
+        validationError = new Error(
+          data.message || 'Please check the department, cartons, qty, and dates.',
+        );
+      }
+    } catch {
+      // Network/server error -> fall through to offline queue
+    }
+    if (validationError) {
+      throw validationError;
+    }
+  }
+
+  const now = new Date().toISOString();
+  const offlineReceipt: StockReceiptRecord = {
+    id: `offline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    itemCode: normalizeCode(input.itemCode),
+    itemName: input.itemName.trim() || normalizeCode(input.itemCode),
+    barcode: input.barcode ? normalizeCode(input.barcode) : undefined,
+    department: cleanDepartment,
+    cartons: input.cartons,
+    quantity: input.quantity,
+    receivedDate: input.receivedDate,
+    expiryDate: input.expiryDate,
+    storeBranch: resolveKnownOrCustomBranch(input.storeBranch || '') || undefined,
+    receivedBy: input.receivedBy,
+    receivedByName: input.receivedByName,
+    status: 'saved',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const db = await openDatabase();
+  const pending = ((await getMeta<StockReceiptRecord[]>(db, META_PENDING_RECEIPTS)) ?? []).filter(
+    Boolean,
+  );
+  await setMetaEntries(db, [[META_PENDING_RECEIPTS, [offlineReceipt, ...pending]]]);
+  return {receipt: offlineReceipt, savedOffline: true};
+}
 
