@@ -16,10 +16,12 @@ import type {AuthUser, StockReceiptRecord, StoreDepartmentActivity} from '../typ
 interface StockReportsPanelProps {
   user: AuthUser;
   isOnline: boolean;
+  initialExpiryPreset?: ExpiryPreset;
+  initialPresetNonce?: number;
 }
 
 type ReportTab = 'expiry' | 'receipts';
-type ExpiryPreset = 'all' | 'expired' | '1day' | '7days' | '30days' | 'thisMonth';
+export type ExpiryPreset = 'all' | 'expired' | '1day' | '7days' | '14days' | '30days' | 'thisMonth';
 
 function diffDaysFromToday(dateStr: string, todayStr: string): number | null {
   const target = new Date(`${dateStr}T00:00:00`).getTime();
@@ -79,7 +81,12 @@ function escapeCsvCell(val: unknown): string {
   return str;
 }
 
-export function StockReportsPanel({user, isOnline}: StockReportsPanelProps) {
+export function StockReportsPanel({
+  user,
+  isOnline,
+  initialExpiryPreset = 'all',
+  initialPresetNonce = 0,
+}: StockReportsPanelProps) {
   const isAdmin = user.role === 'admin';
   const assignedStore = (user.storeBranch || '').trim();
   const hasStoreAccess = isAdmin || Boolean(assignedStore);
@@ -95,11 +102,21 @@ export function StockReportsPanel({user, isOnline}: StockReportsPanelProps) {
   const [pendingCount, setPendingCount] = useState(0);
 
   // Expiry report filters
-  const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>('all');
+  const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>(initialExpiryPreset);
   const [expiryFrom, setExpiryFrom] = useState('');
   const [expiryTo, setExpiryTo] = useState('');
   const [expiryExactDate, setExpiryExactDate] = useState('');
-  const [expiryWithinDays, setExpiryWithinDays] = useState('');
+  const [expiryWithinDays, setExpiryWithinDays] = useState(() =>
+    initialExpiryPreset === '1day'
+      ? '1'
+      : initialExpiryPreset === '7days'
+        ? '7'
+        : initialExpiryPreset === '14days'
+          ? '14'
+          : initialExpiryPreset === '30days'
+            ? '30'
+            : '',
+  );
   const [expirySearch, setExpirySearch] = useState('');
 
   // Stock receipt report filters
@@ -134,36 +151,48 @@ export function StockReportsPanel({user, isOnline}: StockReportsPanelProps) {
     void loadData();
   }, [loadData]);
 
-  const applyExpiryPreset = (preset: ExpiryPreset) => {
-    setExpiryPreset(preset);
-    setExpiryExactDate('');
-    if (preset === 'all') {
-      setExpiryFrom('');
-      setExpiryTo('');
-      setExpiryWithinDays('');
-    } else if (preset === 'expired') {
-      setExpiryFrom('');
-      setExpiryTo('');
-      setExpiryWithinDays('');
-    } else if (preset === '1day') {
-      setExpiryFrom('');
-      setExpiryTo('');
-      setExpiryWithinDays('1');
-    } else if (preset === '7days') {
-      setExpiryFrom('');
-      setExpiryTo('');
-      setExpiryWithinDays('7');
-    } else if (preset === '30days') {
-      setExpiryFrom('');
-      setExpiryTo('');
-      setExpiryWithinDays('30');
-    } else if (preset === 'thisMonth') {
-      const {start, end} = getMonthBounds(today);
-      setExpiryFrom(start);
-      setExpiryTo(end);
-      setExpiryWithinDays('');
-    }
-  };
+  const applyExpiryPreset = useCallback(
+    (preset: ExpiryPreset) => {
+      setExpiryPreset(preset);
+      setExpiryExactDate('');
+      if (preset === 'all') {
+        setExpiryFrom('');
+        setExpiryTo('');
+        setExpiryWithinDays('');
+      } else if (preset === 'expired') {
+        setExpiryFrom('');
+        setExpiryTo('');
+        setExpiryWithinDays('');
+      } else if (preset === '1day') {
+        setExpiryFrom('');
+        setExpiryTo('');
+        setExpiryWithinDays('1');
+      } else if (preset === '7days') {
+        setExpiryFrom('');
+        setExpiryTo('');
+        setExpiryWithinDays('7');
+      } else if (preset === '14days') {
+        setExpiryFrom('');
+        setExpiryTo('');
+        setExpiryWithinDays('14');
+      } else if (preset === '30days') {
+        setExpiryFrom('');
+        setExpiryTo('');
+        setExpiryWithinDays('30');
+      } else if (preset === 'thisMonth') {
+        const {start, end} = getMonthBounds(today);
+        setExpiryFrom(start);
+        setExpiryTo(end);
+        setExpiryWithinDays('');
+      }
+    },
+    [today],
+  );
+
+  useEffect(() => {
+    setActiveTab('expiry');
+    applyExpiryPreset(initialExpiryPreset);
+  }, [initialExpiryPreset, initialPresetNonce, applyExpiryPreset]);
 
   const deptScopedReceipts = useMemo(() => {
     const deptKey = normalizeDepartmentLabel(selectedDepartment).toLowerCase();
@@ -556,6 +585,7 @@ export function StockReportsPanel({user, isOnline}: StockReportsPanelProps) {
                   {id: 'expired', label: 'Expired'},
                   {id: '1day', label: 'Expiring in 1 Day'},
                   {id: '7days', label: 'Close to Expiry (7d)'},
+                  {id: '14days', label: 'Close to Expiry (14d)'},
                   {id: '30days', label: 'Close to Expiry (30d)'},
                   {id: 'thisMonth', label: 'This Month'},
                 ] as const

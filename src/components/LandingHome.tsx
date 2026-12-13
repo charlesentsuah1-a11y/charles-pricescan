@@ -1,4 +1,4 @@
-import {ArrowRight, FileSpreadsheet, PackagePlus, ScanBarcode} from 'lucide-react';
+import {AlertTriangle, ArrowRight, FileSpreadsheet, PackagePlus, ScanBarcode} from 'lucide-react';
 import type {AuthUser} from '../types/catalog.ts';
 
 interface LandingHomeProps {
@@ -7,9 +7,12 @@ interface LandingHomeProps {
   textScale?: number;
   receiptsCount: number;
   expiringSoonCount: number;
+  expiring7DaysCount: number;
+  expiring14DaysCount: number;
   onOpenStockDetails: () => void;
   onOpenReceiving: () => void;
   onOpenReports: () => void;
+  onOpenExpiryAlert: (preset: '7days' | '14days') => void;
 }
 
 export function LandingHome({
@@ -18,12 +21,16 @@ export function LandingHome({
   textScale = 1,
   receiptsCount,
   expiringSoonCount,
+  expiring7DaysCount,
+  expiring14DaysCount,
   onOpenStockDetails,
   onOpenReceiving,
   onOpenReports,
+  onOpenExpiryAlert,
 }: LandingHomeProps) {
   const firstName = (user.fullName || user.username || 'Staff').trim().split(/\s+/)[0];
   const clampDescriptions = textScale <= 1.25;
+  const hasUrgentExpiryAlert = expiring7DaysCount > 0 || expiring14DaysCount > 0;
 
   return (
     <div className="mx-auto flex h-full w-full max-w-6xl flex-col justify-between gap-2 overflow-hidden py-0.5 sm:justify-center sm:gap-5 sm:py-3">
@@ -109,10 +116,17 @@ export function LandingHome({
         </button>
 
         {/* Tile 2: Stock Receipt & Expiry date */}
-        <button
-          type="button"
+        <div
+          role="button"
+          tabIndex={0}
           onClick={onOpenReceiving}
-          className="group flex h-full min-h-0 flex-col justify-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-left transition-all duration-150 hover:border-[#8C4A0B]/50 hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D] active:scale-[0.99] md:min-h-[300px] md:items-stretch md:justify-between md:gap-0 md:p-6"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onOpenReceiving();
+            }
+          }}
+          className="group flex h-full min-h-0 cursor-pointer flex-col justify-between gap-1 rounded-2xl border border-slate-200 bg-white px-3.5 py-2 text-left transition-all duration-150 hover:border-[#8C4A0B]/50 hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D] active:scale-[0.99] md:min-h-[300px] md:items-stretch md:justify-between md:gap-0 md:p-6"
         >
           <div className="flex w-full items-center justify-between gap-2.5 md:flex-col md:items-start md:gap-0">
             <div className="flex min-w-0 flex-1 items-center gap-2.5 md:w-full md:flex-col md:items-start md:gap-0">
@@ -140,11 +154,62 @@ export function LandingHome({
             </p>
           </div>
 
+          {/* Next 7-day & 14-day Expiry Alert Strip */}
+          <div
+            role={hasUrgentExpiryAlert ? 'status' : undefined}
+            aria-label={`Expiry alert: ${expiring7DaysCount} expiring in next 7 days, ${expiring14DaysCount} expiring in next 14 days`}
+            className={`flex w-full flex-wrap items-center justify-between gap-1 rounded-xl border px-2 py-1 text-xs font-bold md:mt-2 md:px-2.5 md:py-1.5 ${
+              expiring7DaysCount > 0
+                ? 'border-red-300 bg-red-50 text-[#C8161D]'
+                : expiring14DaysCount > 0
+                  ? 'border-amber-300 bg-[#FFF7DA] text-[#8C4A0B]'
+                  : 'border-slate-200 bg-slate-50 text-slate-600'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>Expiry Alert</span>
+            </span>
+
+            <div className="flex flex-wrap items-center gap-1 font-mono tabular-nums">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenExpiryAlert('7days');
+                }}
+                title="View items expiring in the next 7 days"
+                className={`rounded-md px-1.5 py-0.5 whitespace-nowrap transition-colors ${
+                  expiring7DaysCount > 0
+                    ? 'bg-[#C8161D] text-white hover:bg-[#a91218]'
+                    : 'bg-white text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                Next 7d: {expiring7DaysCount}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenExpiryAlert('14days');
+                }}
+                title="View items expiring in the next 14 days"
+                className={`rounded-md px-1.5 py-0.5 whitespace-nowrap transition-colors ${
+                  expiring14DaysCount > 0
+                    ? 'bg-[#D97706] text-white hover:bg-[#b45309]'
+                    : 'bg-white text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                Next 14d: {expiring14DaysCount}
+              </button>
+            </div>
+          </div>
+
           <div className="hidden shrink-0 items-center justify-between border-t border-slate-100 pt-3.5 text-sm font-bold text-[#8C4A0B] md:mt-4 md:flex">
             <span className="whitespace-nowrap">Receive stock</span>
             <ArrowRight className="h-4 w-4 transition-transform duration-150 group-hover:translate-x-1" />
           </div>
-        </button>
+        </div>
 
         {/* Tile 3: Generate Report */}
         <button

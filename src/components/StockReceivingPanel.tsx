@@ -8,6 +8,7 @@ import {
   useState,
 } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   ChevronLeft,
   ChevronRight,
@@ -54,8 +55,13 @@ interface StockReceivingPanelProps {
   textScale?: number;
   feedbackMode: ScanFeedbackMode;
   onFeedbackModeChange: (mode: ScanFeedbackMode) => void;
-  onOpenReports: () => void;
-  onReceiptsChanged?: (totalCount: number, expiringSoonCount: number) => void;
+  onOpenReports: (preset?: '7days' | '14days') => void;
+  onReceiptsChanged?: (
+    totalCount: number,
+    expiringSoonCount: number,
+    expiring7DaysCount: number,
+    expiring14DaysCount: number,
+  ) => void;
 }
 
 type ReceivingSubView = 'entry' | 'drafts' | 'saved';
@@ -63,15 +69,25 @@ type ReceivingSubView = 'entry' | 'drafts' | 'saved';
 const SAVED_PAGE_SIZE = 5;
 const DRAFTS_PAGE_SIZE = 5;
 
-function countExpiringSoon(receipts: StockReceiptRecord[]): number {
+function summarizeExpiryAlerts(receipts: StockReceiptRecord[]): {
+  expiringSoon: number;
+  expiring7Days: number;
+  expiring14Days: number;
+} {
   const today = getTodayDateString();
   const todayMs = new Date(`${today}T00:00:00`).getTime();
-  return receipts.filter((r) => {
+  let expiringSoon = 0;
+  let expiring7Days = 0;
+  let expiring14Days = 0;
+  for (const r of receipts) {
     const expMs = new Date(`${r.expiryDate}T00:00:00`).getTime();
-    if (Number.isNaN(expMs)) return false;
-    const diffDays = Math.ceil((expMs - todayMs) / (1000 * 60 * 60 * 24));
-    return diffDays <= 30;
-  }).length;
+    if (Number.isNaN(expMs)) continue;
+    const diffDays = Math.round((expMs - todayMs) / (1000 * 60 * 60 * 24));
+    if (diffDays <= 30) expiringSoon += 1;
+    if (diffDays >= 0 && diffDays <= 7) expiring7Days += 1;
+    if (diffDays >= 0 && diffDays <= 14) expiring14Days += 1;
+  }
+  return {expiringSoon, expiring7Days, expiring14Days};
 }
 
 export function StockReceivingPanel({
@@ -161,7 +177,13 @@ export function StockReceivingPanel({
       setDepartments(combinedDepts);
       setStoreReceipts(res.receipts);
       setPendingOfflineCount(res.pendingCount);
-      onReceiptsChanged?.(res.receipts.length, countExpiringSoon(res.receipts));
+      const summary = summarizeExpiryAlerts(res.receipts);
+      onReceiptsChanged?.(
+        res.receipts.length,
+        summary.expiringSoon,
+        summary.expiring7Days,
+        summary.expiring14Days,
+      );
     } catch {
       // Ignore transient refresh failure
     }
@@ -708,6 +730,11 @@ export function StockReceivingPanel({
     [storeReceipts, safeSavedPage],
   );
 
+  const expiryAlertSummary = useMemo(
+    () => summarizeExpiryAlerts(storeReceipts),
+    [storeReceipts],
+  );
+
   const isDepartmentLockedByDrafts = drafts.length > 0 || Boolean(editingDraftId);
 
   return (
@@ -801,7 +828,7 @@ export function StockReceivingPanel({
 
                 <button
                   type="button"
-                  onClick={onOpenReports}
+                  onClick={() => onOpenReports()}
                   style={scaledStyle(0.75)}
                   className="inline-flex min-h-8 items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-slate-100 whitespace-nowrap sm:text-xs"
                 >
@@ -896,6 +923,47 @@ export function StockReceivingPanel({
 
           {/* Middle Content Area */}
           <div className="flex flex-1 flex-col justify-center gap-2 py-2">
+            {(expiryAlertSummary.expiring7Days > 0 || expiryAlertSummary.expiring14Days > 0) && (
+              <div
+                role="status"
+                style={scaledStyle(0.72)}
+                className={`flex shrink-0 flex-wrap items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold sm:text-xs ${
+                  expiryAlertSummary.expiring7Days > 0
+                    ? 'border-red-300 bg-red-50 text-[#C8161D]'
+                    : 'border-amber-300 bg-[#FFF7DA] text-[#8C4A0B]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>Expiry Alert:</span>
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono tabular-nums">
+                  <button
+                    type="button"
+                    onClick={() => onOpenReports('7days')}
+                    className={`rounded-lg px-2 py-0.5 whitespace-nowrap ${
+                      expiryAlertSummary.expiring7Days > 0
+                        ? 'bg-[#C8161D] text-white hover:bg-[#a91218]'
+                        : 'bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Next 7d: {expiryAlertSummary.expiring7Days}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenReports('14days')}
+                    className={`rounded-lg px-2 py-0.5 whitespace-nowrap ${
+                      expiryAlertSummary.expiring14Days > 0
+                        ? 'bg-[#D97706] text-white hover:bg-[#b45309]'
+                        : 'bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Next 14d: {expiryAlertSummary.expiring14Days}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {saveSuccess && (
               <div
                 role="status"

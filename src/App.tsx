@@ -57,6 +57,7 @@ const StockReceivingPanel = lazy(() =>
 const StockReportsPanel = lazy(() =>
   import('./components/StockReportsPanel.tsx').then((m) => ({default: m.StockReportsPanel})),
 );
+import type {ExpiryPreset} from './components/StockReportsPanel.tsx';
 import {
   clearScanHistoryInRedis,
   ensureCatalogSeeded,
@@ -175,9 +176,18 @@ export default function App() {
 
   // Scanner & panel state
   const [activePanel, setActivePanel] = useState<ActivePanel>('home');
-  const [receiptSummary, setReceiptSummary] = useState<{total: number; expiringSoon: number}>({
+  const [reportPreset, setReportPreset] = useState<ExpiryPreset>('all');
+  const [reportPresetNonce, setReportPresetNonce] = useState(0);
+  const [receiptSummary, setReceiptSummary] = useState<{
+    total: number;
+    expiringSoon: number;
+    expiring7Days: number;
+    expiring14Days: number;
+  }>({
     total: 0,
     expiringSoon: 0,
+    expiring7Days: 0,
+    expiring14Days: 0,
   });
   const [barcode, setBarcode] = useState('');
   const [isScanning, setIsScanning] = useState(false);
@@ -440,13 +450,18 @@ export default function App() {
       });
       const today = getTodayDateString();
       const todayMs = new Date(`${today}T00:00:00`).getTime();
-      const expiringSoon = receipts.filter((r) => {
+      let expiringSoon = 0;
+      let expiring7Days = 0;
+      let expiring14Days = 0;
+      for (const r of receipts) {
         const expMs = new Date(`${r.expiryDate}T00:00:00`).getTime();
-        if (Number.isNaN(expMs)) return false;
-        const diffDays = Math.ceil((expMs - todayMs) / (1000 * 60 * 60 * 24));
-        return diffDays <= 30;
-      }).length;
-      setReceiptSummary({total: receipts.length, expiringSoon});
+        if (Number.isNaN(expMs)) continue;
+        const diffDays = Math.round((expMs - todayMs) / (1000 * 60 * 60 * 24));
+        if (diffDays <= 30) expiringSoon += 1;
+        if (diffDays >= 0 && diffDays <= 7) expiring7Days += 1;
+        if (diffDays >= 0 && diffDays <= 14) expiring14Days += 1;
+      }
+      setReceiptSummary({total: receipts.length, expiringSoon, expiring7Days, expiring14Days});
     } catch {
       // Ignore transient receipt summary error
     }
@@ -505,7 +520,7 @@ export default function App() {
     setBarcode('');
     setLookupResult(null);
     setHistory([]);
-    setReceiptSummary({total: 0, expiringSoon: 0});
+    setReceiptSummary({total: 0, expiringSoon: 0, expiring7Days: 0, expiring14Days: 0});
     setActivePanel('home');
     setPendingAdminCount(0);
     setAdminApprovalAlert(null);
@@ -713,14 +728,16 @@ export default function App() {
     };
   }, [isApprovedSession, activePanel, isOnline]);
 
-  // Load receipt metrics for landing tiles when authenticated
+  // Load receipt metrics for landing tiles when authenticated or returning home
   useEffect(() => {
     if (!isApprovedSession) {
-      setReceiptSummary({total: 0, expiringSoon: 0});
+      setReceiptSummary({total: 0, expiringSoon: 0, expiring7Days: 0, expiring14Days: 0});
       return;
     }
-    void refreshReceiptSummary();
-  }, [isApprovedSession, currentUser?.id, refreshReceiptSummary]);
+    if (activePanel === 'home') {
+      void refreshReceiptSummary();
+    }
+  }, [isApprovedSession, currentUser?.id, activePanel, refreshReceiptSummary]);
 
   useEffect(() => {
     if (!isApprovedSession) {
@@ -1542,6 +1559,8 @@ export default function App() {
                 textScale={textScale}
                 receiptsCount={receiptSummary.total}
                 expiringSoonCount={receiptSummary.expiringSoon}
+                expiring7DaysCount={receiptSummary.expiring7Days}
+                expiring14DaysCount={receiptSummary.expiring14Days}
                 onOpenStockDetails={() => {
                   setIsScanning(false);
                   setActivePanel('scanner');
@@ -1552,6 +1571,14 @@ export default function App() {
                 }}
                 onOpenReports={() => {
                   setIsScanning(false);
+                  setReportPreset('all');
+                  setReportPresetNonce((n) => n + 1);
+                  setActivePanel('reports');
+                }}
+                onOpenExpiryAlert={(preset) => {
+                  setIsScanning(false);
+                  setReportPreset(preset);
+                  setReportPresetNonce((n) => n + 1);
                   setActivePanel('reports');
                 }}
               />
@@ -1567,17 +1594,29 @@ export default function App() {
                   setFeedbackMode(mode);
                   saveScanFeedbackMode(mode);
                 }}
-                onOpenReports={() => {
+                onOpenReports={(preset) => {
+                  setReportPreset(preset ?? 'all');
+                  setReportPresetNonce((n) => n + 1);
                   setActivePanel('reports');
                 }}
-                onReceiptsChanged={(totalCount, expiringSoonCount) => {
-                  setReceiptSummary({total: totalCount, expiringSoon: expiringSoonCount});
+                onReceiptsChanged={(totalCount, expiringSoonCount, expiring7Days, expiring14Days) => {
+                  setReceiptSummary({
+                    total: totalCount,
+                    expiringSoon: expiringSoonCount,
+                    expiring7Days,
+                    expiring14Days,
+                  });
                 }}
               />
             </div>
           ) : activePanel === 'reports' ? (
             <div className="mx-auto w-full max-w-6xl overflow-visible">
-              <StockReportsPanel user={currentUser} isOnline={isOnline} />
+              <StockReportsPanel
+                user={currentUser}
+                isOnline={isOnline}
+                initialExpiryPreset={reportPreset}
+                initialPresetNonce={reportPresetNonce}
+              />
             </div>
           ) : activePanel === 'database' && currentUser.role === 'admin' ? (
             <div className="mx-auto w-full max-w-4xl overflow-visible">
