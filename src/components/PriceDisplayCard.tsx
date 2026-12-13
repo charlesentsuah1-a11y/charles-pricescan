@@ -306,8 +306,8 @@ export function PriceDisplayCard({
           </div>
 
           <div className="min-w-0 border-l border-[#ECD07E]/80 pl-3">
-            <div className="flex items-center justify-between gap-1">
-              <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <div className="flex min-w-0 flex-wrap items-center gap-1">
                 <p
                   style={scaledClampStyle(0.78, 2.4, 1.2, textScale, 1.2)}
                   className="font-extrabold tracking-wider text-[#8C4A0B] uppercase"
@@ -317,9 +317,9 @@ export function PriceDisplayCard({
                 {item && primaryBarcode && (
                   <span
                     style={scaledClampStyle(0.68, 2, 1.05, textScale, 1.1)}
-                    className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1 py-0.5 font-bold text-emerald-800 uppercase"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-100 px-1 py-0.5 font-bold whitespace-nowrap text-emerald-800 uppercase"
                   >
-                    <Check className="h-3 w-3" />
+                    <Check className="h-3 w-3 shrink-0" />
                     <span>Stored</span>
                   </span>
                 )}

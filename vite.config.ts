@@ -42,6 +42,7 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
           'default-catalog.json',
+          'demaadi-user-guide.pdf',
         ],
         manifest: {
           id: '/',
@@ -79,7 +80,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json,pdf}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           clientsClaim: true,
           skipWaiting: true,

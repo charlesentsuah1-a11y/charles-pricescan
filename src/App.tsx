@@ -34,6 +34,9 @@ import {
 const AdminUsersPanel = lazy(() =>
   import('./components/AdminUsersPanel.tsx').then((m) => ({default: m.AdminUsersPanel})),
 );
+const AppUserGuideModal = lazy(() =>
+  import('./components/AppUserGuideModal.tsx').then((m) => ({default: m.AppUserGuideModal})),
+);
 const BarcodeScannerViewport = lazy(() =>
   import('./components/BarcodeScannerViewport.tsx').then((m) => ({
     default: m.BarcodeScannerViewport,
@@ -206,6 +209,7 @@ export default function App() {
   const [adminApprovalAlert, setAdminApprovalAlert] = useState<string | null>(null);
   const [appUpdateBanner, setAppUpdateBanner] = useState(false);
   const [pendingScannedBarcode, setPendingScannedBarcode] = useState<string | null>(null);
+  const [showUserGuide, setShowUserGuide] = useState(false);
 
   const authTokenRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
@@ -1581,6 +1585,7 @@ export default function App() {
                   setReportPresetNonce((n) => n + 1);
                   setActivePanel('reports');
                 }}
+                onOpenUserGuide={() => setShowUserGuide(true)}
               />
             </div>
           ) : activePanel === 'receiving' ? (
@@ -1769,6 +1774,12 @@ export default function App() {
           )}
         </Suspense>
       </main>
+
+      {showUserGuide && (
+        <Suspense fallback={null}>
+          <AppUserGuideModal onClose={() => setShowUserGuide(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

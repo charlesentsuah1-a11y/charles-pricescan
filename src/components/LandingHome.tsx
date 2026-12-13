@@ -1,4 +1,4 @@
-import {AlertTriangle, ArrowRight, FileSpreadsheet, PackagePlus, ScanBarcode} from 'lucide-react';
+import {AlertTriangle, ArrowRight, BookOpen, FileSpreadsheet, PackagePlus, ScanBarcode} from 'lucide-react';
 import type {AuthUser} from '../types/catalog.ts';
 
 interface LandingHomeProps {
@@ -13,6 +13,7 @@ interface LandingHomeProps {
   onOpenReceiving: () => void;
   onOpenReports: () => void;
   onOpenExpiryAlert: (preset: '7days' | '14days') => void;
+  onOpenUserGuide: () => void;
 }
 
 export function LandingHome({
@@ -27,6 +28,7 @@ export function LandingHome({
   onOpenReceiving,
   onOpenReports,
   onOpenExpiryAlert,
+  onOpenUserGuide,
 }: LandingHomeProps) {
   const firstName = (user.fullName || user.username || 'Staff').trim().split(/\s+/)[0];
   const clampDescriptions = textScale <= 1.25;
@@ -56,9 +58,24 @@ export function LandingHome({
           )}
         </div>
 
-        <h2 className="mt-0.5 font-display text-2xl leading-tight font-extrabold tracking-tight text-[#0B1220] text-balance sm:text-3xl">
-          Choose an operation
-        </h2>
+        <div className="mt-0.5 flex items-center justify-between gap-2">
+          <h2 className="min-w-0 font-display text-2xl leading-tight font-extrabold tracking-tight text-[#0B1220] text-balance sm:text-3xl">
+            Choose an operation
+          </h2>
+
+          <button
+            type="button"
+            onClick={onOpenUserGuide}
+            aria-label="Open pictorial PDF user guide"
+            title="View or download the pictorial PDF user guide"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#C8161D]/25 bg-[#FFF5F5] px-2.5 py-1.5 text-xs font-extrabold text-[#C8161D] shadow-2xs transition-colors hover:border-[#C8161D]/50 hover:bg-[#FEE8E8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D] sm:px-3.5 sm:py-2 sm:text-sm"
+          >
+            <BookOpen className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
+            <span className="whitespace-nowrap sm:hidden">PDF Guide</span>
+            <span className="hidden whitespace-nowrap sm:inline">User Guide (PDF)</span>
+          </button>
+        </div>
+
         <p className="mt-1 hidden max-w-2xl text-sm leading-snug text-slate-600 sm:block">
           Check live prices and stock levels, receive incoming deliveries with expiry dates, or
           generate stock receipt and expiry reports.
