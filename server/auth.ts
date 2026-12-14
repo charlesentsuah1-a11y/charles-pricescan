@@ -411,7 +411,7 @@ export async function requireApprovedUser(
         trialExpired: true,
         trialExpiresAt: user.trialExpiresAt,
         message:
-          'Your 30-day free trial has expired. A subscription payment is required to restore full access.',
+          'Your Trial Version has expired. A subscription payment is required to restore full access.',
       } satisfies AuthMessageResponse);
       return;
     }
@@ -493,7 +493,7 @@ export function createAuthRouter(): express.Router {
         res.status(400).json({
           ok: false,
           message:
-            'You must accept the 30-day free trial terms and conditions before completing registration.',
+            'You must accept the Trial Version terms and conditions before completing registration.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -575,7 +575,7 @@ export function createAuthRouter(): express.Router {
           status: savedUser.status,
           user: toPublicUser(savedUser),
           message:
-            '30-day free trial registration submitted for system administrator approval. You will receive 30 days of full access once approved.',
+            'Trial Version registration submitted for system administrator approval. You will receive full access once approved.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -652,7 +652,7 @@ export function createAuthRouter(): express.Router {
           trialExpired: true,
           trialExpiresAt: user.trialExpiresAt,
           message:
-            'Your 30-day free trial has expired. Subscription payment is required, and full access will be restored after successful payment.',
+            'Your Trial Version has expired. Subscription payment is required, and full access will be restored after successful payment.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -967,7 +967,7 @@ export function createAuthRouter(): express.Router {
           trialExpired: true,
           trialExpiresAt: user.trialExpiresAt,
           message:
-            'Your 30-day free trial has expired. A subscription payment is required to restore full access.',
+            'Your Trial Version has expired. A subscription payment is required to restore full access.',
         } satisfies AuthMessageResponse);
         return;
       }

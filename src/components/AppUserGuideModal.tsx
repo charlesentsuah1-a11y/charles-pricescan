@@ -32,14 +32,14 @@ const GUIDE_STEPS: GuideStep[] = [
   },
   {
     step: '2',
-    title: 'New Staff: 30-Day Free Trial Sign Up',
+    title: 'New Staff: Trial Version Sign Up',
     badge: 'Registration',
     badgeColor: 'bg-[#FFF7DA] text-[#8C4A0B] border-amber-300',
     image: '/guide/02-signup-trial.png',
     summary:
-      'New staff members can request an account under the 30-day free trial from the Sign Up tab.',
+      'New staff members can request an account under the Trial Version from the Sign Up tab.',
     bullets: [
-      'Read the 30-day free trial notice and select your assigned store branch.',
+      'Read the Trial Version notice and select your assigned store branch.',
       'Tick the mandatory trial terms checkbox before tapping Create Account.',
       'Your administrator approves your account so you can sign in and access all features.',
     ],
@@ -109,7 +109,7 @@ const GUIDE_STEPS: GuideStep[] = [
     summary:
       'Manage your account details, default display text size, password, and offline database status in Profile.',
     bullets: [
-      'Check your store branch and remaining 30-day free trial status at the top.',
+      'Check your store branch and remaining Trial Version status at the top.',
       'Adjust Display Settings (Text Size) between 0.5x and 20x anytime.',
       'View offline stored items and barcodes synced for offline shop lookups.',
     ],
@@ -195,7 +195,7 @@ export function AppUserGuideModal({onClose}: AppUserGuideModalProps) {
             </p>
             <div className="mt-2 grid grid-cols-2 gap-2 text-xs font-semibold text-slate-700 sm:grid-cols-4">
               <div className="rounded-xl bg-slate-50 px-3 py-2">
-                1. Sign in or start 30-day trial
+                1. Sign in or start Trial Version
               </div>
               <div className="rounded-xl bg-slate-50 px-3 py-2">
                 2. Pick Stock Details or Receiving

@@ -52,7 +52,7 @@ export function LandingHome({
             <>
               <span aria-hidden="true">·</span>
               <span className="font-semibold text-[#8C4A0B]">
-                30-day trial ({user.trialDaysRemaining}d left)
+                Trial Version ({user.trialDaysRemaining}d left)
               </span>
             </>
           )}

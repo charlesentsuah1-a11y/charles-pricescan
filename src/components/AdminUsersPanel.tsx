@@ -350,7 +350,7 @@ export function AdminUsersPanel({
         text:
           subscriptionAction === 'activate_paid'
             ? `Restored paid full access for @${data.user.username}.`
-            : `Started fresh 30-day free trial for @${data.user.username}.`,
+            : `Started fresh Trial Version for @${data.user.username}.`,
       });
     } catch {
       setFeedback({type: 'err', text: 'Unable to update subscription right now.'});
@@ -532,21 +532,21 @@ export function AdminUsersPanel({
     }
   };
 
-  const handleCreateStoreUser = async (e: FormEvent) => {
+  const handleCreateStoreUser = async (e: FormEvent): Promise<boolean> => {
     e.preventDefault();
     setFeedback(null);
     const cleanBranch = resolveSelectedShopBranch(addStoreBranch, addCustomBranch);
     if (cleanBranch.length < 2) {
       setFeedback({type: 'err', text: 'Please select a shop or add a store name.'});
-      return;
+      return false;
     }
     if (!addEmail.trim()) {
       setFeedback({type: 'err', text: 'Please enter a valid email address.'});
-      return;
+      return false;
     }
     if (addPassword.length < 8) {
       setFeedback({type: 'err', text: 'Password must be at least 8 characters.'});
-      return;
+      return false;
     }
     setIsCreatingUser(true);
     try {
@@ -567,11 +567,11 @@ export function AdminUsersPanel({
       const data = await parseJsonSafe<{user?: AuthUser; message?: string}>(res);
       if (!data) {
         setFeedback({type: 'err', text: `Server returned HTTP ${res.status} creating user.`});
-        return;
+        return false;
       }
       if (!res.ok || !data.user) {
         setFeedback({type: 'err', text: data.message || 'Could not create store user.'});
-        return;
+        return false;
       }
       const nextUsers = [data.user, ...users];
       setUsers(nextUsers);
@@ -587,8 +587,10 @@ export function AdminUsersPanel({
       setAddEmail('');
       setAddPassword('');
       setShowAddUser(false);
+      return true;
     } catch {
       setFeedback({type: 'err', text: 'Unable to create store user right now.'});
+      return false;
     } finally {
       setIsCreatingUser(false);
     }
@@ -774,8 +776,10 @@ export function AdminUsersPanel({
       {adminTab === 'add' && (
         <form
           onSubmit={(e) => {
-            void handleCreateStoreUser(e).then(() => {
-              setAdminTab('directory');
+            void handleCreateStoreUser(e).then((created) => {
+              if (created) {
+                setAdminTab('directory');
+              }
             });
           }}
           className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5"
@@ -1173,7 +1177,9 @@ export function AdminUsersPanel({
                         )}
                         {u.subscriptionStatus === 'trial' && !u.isTrialExpired && (
                           <span className="rounded-md bg-[#FFF7DA] px-2 py-0.5 text-xs font-extrabold text-[#8C4A0B] uppercase">
-                            Trial {typeof u.trialDaysRemaining === 'number' ? `${u.trialDaysRemaining}d` : '30d'}
+                            {typeof u.trialDaysRemaining === 'number'
+                              ? `Trial Version · ${u.trialDaysRemaining}d`
+                              : 'Trial Version'}
                           </span>
                         )}
                         {(u.subscriptionStatus === 'expired' || u.isTrialExpired) && (
@@ -1287,7 +1293,7 @@ export function AdminUsersPanel({
                             className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100"
                           >
                             <RotateCcw className="h-3.5 w-3.5" />
-                            <span>30d Trial</span>
+                            <span>Trial Version</span>
                           </button>
                         )}
 

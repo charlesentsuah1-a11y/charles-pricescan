@@ -414,7 +414,7 @@ export function ProfileView({
               </p>
               <p className="mt-0.5 text-xs font-bold text-slate-900">
                 {user.subscriptionStatus === 'trial'
-                  ? `30-Day Free Trial${
+                  ? `Trial Version${
                       typeof user.trialDaysRemaining === 'number'
                         ? ` · ${user.trialDaysRemaining} day${user.trialDaysRemaining === 1 ? '' : 's'} remaining`
                         : ''
@@ -422,7 +422,7 @@ export function ProfileView({
                   : user.subscriptionStatus === 'active'
                     ? 'Paid Subscription · Full Access Active'
                     : user.subscriptionStatus === 'expired'
-                      ? 'Free Trial Expired · Subscription Payment Required'
+                      ? 'Trial Version Expired · Subscription Payment Required'
                       : 'Standard Authorized Access'}
               </p>
             </div>

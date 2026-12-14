@@ -227,7 +227,7 @@ export function AuthGate({
           setTrialExpiredPrompt(true);
           setErrorMsg(
             data.message ||
-              'Your 30-day free trial has expired. A subscription payment is required to restore full access.',
+              'Your Trial Version has expired. A subscription payment is required to restore full access.',
           );
         } else if (data.status === 'pending') {
           setTrialExpiredPrompt(false);
@@ -309,7 +309,7 @@ export function AuthGate({
 
     if (!acceptedTrialTerms) {
       setErrorMsg(
-        'Please check "I understand and agree to the 30-day free trial terms and conditions." before completing registration.',
+        'Please check "I understand and agree to the Trial Version terms and conditions." before completing registration.',
       );
       return;
     }
@@ -370,7 +370,7 @@ export function AuthGate({
         switchMode('login');
         setInfoMsg(
           data.message ||
-            '30-day free trial registration submitted for system administrator approval. You will receive 30 days of full access once approved.',
+            'Trial Version registration submitted for system administrator approval. You will receive full access once approved.',
         );
         return;
       }
@@ -980,16 +980,16 @@ export function AuthGate({
                   <p className="text-xs font-semibold text-emerald-700">{linkShareNotice}</p>
                 )}
 
-                {/* Prominent 30-Day Free Trial Notification & Terms */}
+                {/* Prominent Trial Version Notification & Terms */}
                 <section
-                  aria-label="30-day free trial details"
+                  aria-label="Trial Version details"
                   className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] p-3 text-[#0B1220]"
                 >
                   <p className="font-display text-xs font-extrabold tracking-wide text-[#0B4A8A] uppercase sm:text-sm">
-                    WELCOME! YOU ARE ABOUT TO ENTER THE 30-DAY FREE TRIAL VERSION.
+                    WELCOME! YOU ARE ABOUT TO ENTER THE TRIAL VERSION.
                   </p>
                   <ol className="mt-1.5 space-y-1 text-xs leading-snug font-medium text-slate-800">
-                    <li>1. Every eligible new user receives 30 days of free access.</li>
+                    <li>1. Every eligible new user receives Trial Version access.</li>
                     <li>2. All application features will be available during the trial.</li>
                     <li>3. A subscription payment will be required after the trial expires.</li>
                     <li>4. Full access will be restored after successful payment.</li>
@@ -1112,7 +1112,7 @@ export function AuthGate({
                   </div>
                 </div>
 
-                {/* Mandatory 30-Day Free Trial Acceptance Checkbox */}
+                {/* Mandatory Trial Version Acceptance Checkbox */}
                 <label
                   htmlFor="trial-terms-checkbox"
                   className="flex cursor-pointer items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs leading-snug font-semibold text-slate-800 hover:bg-slate-100"
@@ -1126,7 +1126,7 @@ export function AuthGate({
                     className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 text-[#C8161D] accent-[#C8161D] focus:ring-[#C8161D]"
                   />
                   <span>
-                    I understand and agree to the 30-day free trial terms and conditions.
+                    I understand and agree to the Trial Version terms and conditions.
                   </span>
                 </label>
 
