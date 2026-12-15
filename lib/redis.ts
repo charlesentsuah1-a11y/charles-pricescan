@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import {Redis} from '@upstash/redis';
+import {FileBackedRedis} from './localRedisFallback.ts';
 import {
   DEFAULT_STORE_BRANCHES,
   resolveKnownOrCustomBranch,
@@ -91,15 +92,28 @@ interface StoredShopReport {
   recentLookups: ShopLookupEntry[];
 }
 
+let localRedisInstance: FileBackedRedis | null = null;
+let upstashRedisInstance: Redis | null = null;
+
+export function isUpstashConfigured(): boolean {
+  const url = process.env.UPSTASH_REDIS_REST_URL?.trim() || '';
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim() || '';
+  return Boolean(url && token);
+}
+
 export function getRedis(): Redis {
   const url = process.env.UPSTASH_REDIS_REST_URL?.trim() || '';
   const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim() || '';
   if (!url || !token) {
-    throw new Error(
-      'Upstash Redis is not configured. Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN.',
-    );
+    if (!localRedisInstance) {
+      localRedisInstance = new FileBackedRedis();
+    }
+    return localRedisInstance as unknown as Redis;
   }
-  return new Redis({url, token});
+  if (!upstashRedisInstance) {
+    upstashRedisInstance = new Redis({url, token});
+  }
+  return upstashRedisInstance;
 }
 
 export function hashPassword(password: string): string {

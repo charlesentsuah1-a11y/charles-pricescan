@@ -14,6 +14,11 @@ import type {
   CatalogSeedPayload,
   DatabaseStats,
   DatabaseSyncProgress,
+  ExpiryRegisterDataset,
+  ExpiryRegisterQueryResponse,
+  ExpiryRegisterRecord,
+  ExpiryRegisterSummary,
+  ExpiryUploadResponse,
   LookupResponse,
   LookupSyncChange,
   ScanHistoryEntry,
@@ -25,12 +30,19 @@ import type {
   SyncStatusResponse,
 } from '../types/catalog.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
+import {deriveStoreFromZone} from '../utils/expiryStoreMapping.ts';
+import {
+  exportExpiryRegisterOffline,
+  type ReportExportFormat,
+  triggerBlobDownload,
+} from '../utils/reportExporters.ts';
 
 const DB_NAME = 'demaadi_catalog_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_ITEMS = 'items';
 const STORE_ALIASES = 'aliases';
 const STORE_META = 'meta';
+const STORE_EXPIRY = 'expiry_records';
 
 const META_SEED_VERSION = 'seedVersion';
 const META_LAST_SYNC_DATE = 'lastDailySyncDate';
@@ -346,6 +358,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_META)) {
         db.createObjectStore(STORE_META, {keyPath: 'key'});
+      }
+      if (!db.objectStoreNames.contains(STORE_EXPIRY)) {
+        db.createObjectStore(STORE_EXPIRY, {keyPath: 'id'});
       }
 
       // Migrate any previously recorded non-itemCode aliases into items.barcode / items.barcodes
@@ -2080,5 +2095,661 @@ export async function saveStockReceipt(
   );
   await setMetaEntries(db, [[META_PENDING_RECEIPTS, [offlineReceipt, ...pending]]]);
   return {receipt: offlineReceipt, savedOffline: true};
+}
+
+// --- Expiry Register Database (Server + IndexedDB Offline Cache) ---
+
+export type ExpiryRegisterPreset =
+  | 'all'
+  | 'expired'
+  | '1day'
+  | '7days'
+  | '14days'
+  | '30days'
+  | 'thisMonth';
+
+export type ExpiryRegisterSortBy =
+  | 'expiryAsc'
+  | 'expiryDesc'
+  | 'valueDesc'
+  | 'valueAsc'
+  | 'qtyDesc'
+  | 'qtyAsc'
+  | 'nameAsc'
+  | 'nameDesc'
+  | 'zoneAsc'
+  | 'storeAsc'
+  | 'deptAsc';
+
+export const EXPIRY_SORT_OPTION_LABELS: Record<ExpiryRegisterSortBy, string> = {
+  expiryAsc: 'Expiry Date (Earliest First)',
+  expiryDesc: 'Expiry Date (Latest First)',
+  valueDesc: 'Highest Value (GH₵)',
+  valueAsc: 'Lowest Value (GH₵)',
+  qtyDesc: 'Highest Balance Qty',
+  qtyAsc: 'Lowest Balance Qty',
+  nameAsc: 'Item Description (A–Z)',
+  nameDesc: 'Item Description (Z–A)',
+  zoneAsc: 'Zone (A–Z)',
+  storeAsc: 'Store (A–Z)',
+  deptAsc: 'Department (A–Z)',
+};
+
+export interface ExpiryRegisterFilterParams {
+  store?: string;
+  stores?: string[];
+  zone?: string;
+  zones?: string[];
+  department?: string;
+  departments?: string[];
+  group?: string;
+  groups?: string[];
+  subGroup?: string;
+  subGroups?: string[];
+  preset?: ExpiryRegisterPreset;
+  expiryFrom?: string;
+  expiryTo?: string;
+  expiryExactDate?: string;
+  withinDays?: number | null;
+  q?: string;
+  sortBy?: ExpiryRegisterSortBy;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface ExpiryRegisterSummaryInfo {
+  available: boolean;
+  version: string;
+  reportDate: string;
+  sourceFile: string;
+  uploadedAt: string;
+  zonesCount: number;
+  departmentsCount: number;
+  groupsCount: number;
+  subGroupsCount: number;
+  summary: ExpiryRegisterSummary;
+  syncedOffline: boolean;
+}
+
+interface StoredExpirySnapshotRecord {
+  id: 'active';
+  dataset: ExpiryRegisterDataset;
+  syncedAt: string;
+}
+
+let cachedOfflineExpiryDataset: ExpiryRegisterDataset | null = null;
+
+function addDaysToIsoString(baseIso: string, days: number): string {
+  const [yStr, mStr, dStr] = baseIso.split('-');
+  const dt = new Date(Number(yStr), Number(mStr) - 1, Number(dStr) + days);
+  return getTodayDateString(dt);
+}
+
+function getMonthBoundsIso(baseIso: string): {start: string; end: string} {
+  const [yStr, mStr] = baseIso.split('-');
+  const lastDay = new Date(Number(yStr), Number(mStr), 0).getDate();
+  return {
+    start: `${yStr}-${mStr}-01`,
+    end: `${yStr}-${mStr}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
+function normalizeMultiFilterValues(single?: string, multi?: string[]): string[] {
+  const out: string[] = [];
+  const push = (v?: string) => {
+    const clean = (v ?? '').trim();
+    if (clean && !out.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      out.push(clean);
+    }
+  };
+  if (single) push(single);
+  if (Array.isArray(multi)) {
+    for (const v of multi) push(v);
+  }
+  return out;
+}
+
+function buildLocalIndexBitmap(list: string[], values: string[]): Uint8Array | null {
+  if (values.length === 0) return null;
+  const targetSet = new Set(values.map((v) => v.toLowerCase()));
+  const bitmap = new Uint8Array(list.length);
+  for (let i = 0; i < list.length; i += 1) {
+    if (targetSet.has(list[i].trim().toLowerCase())) {
+      bitmap[i] = 1;
+    }
+  }
+  return bitmap;
+}
+
+async function getOfflineExpiryDataset(): Promise<ExpiryRegisterDataset | null> {
+  if (cachedOfflineExpiryDataset) {
+    return cachedOfflineExpiryDataset;
+  }
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(STORE_EXPIRY)) return null;
+    const tx = db.transaction(STORE_EXPIRY, 'readonly');
+    const rec = (await idbRequest(
+      tx.objectStore(STORE_EXPIRY).get('active'),
+    )) as StoredExpirySnapshotRecord | undefined;
+    if (rec?.dataset && Array.isArray(rec.dataset.items)) {
+      cachedOfflineExpiryDataset = rec.dataset;
+      return rec.dataset;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+async function saveOfflineExpiryDataset(dataset: ExpiryRegisterDataset): Promise<void> {
+  cachedOfflineExpiryDataset = dataset;
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(STORE_EXPIRY)) return;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_EXPIRY, 'readwrite');
+      tx.objectStore(STORE_EXPIRY).put({
+        id: 'active',
+        dataset,
+        syncedAt: new Date().toISOString(),
+      } satisfies StoredExpirySnapshotRecord);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function queryLocalExpiryDataset(
+  dataset: ExpiryRegisterDataset,
+  params: ExpiryRegisterFilterParams,
+): ExpiryRegisterQueryResponse & {filtersSummary: string; todayStr: string} {
+  const todayStr = getTodayDateString();
+  const selectedStores = normalizeMultiFilterValues(params.store, params.stores);
+  const selectedZones = normalizeMultiFilterValues(params.zone, params.zones);
+  const selectedDepts = normalizeMultiFilterValues(params.department, params.departments);
+  const selectedGroups = normalizeMultiFilterValues(params.group, params.groups);
+  const selectedSubGroups = normalizeMultiFilterValues(params.subGroup, params.subGroups);
+
+  const zoneStores = dataset.zones.map((z) => deriveStoreFromZone(z));
+  const storeSet = new Set(selectedStores.map((s) => s.toLowerCase()));
+  const storeBitmap =
+    storeSet.size > 0
+      ? Uint8Array.from(zoneStores, (s) => (storeSet.has(s.toLowerCase()) ? 1 : 0))
+      : null;
+
+  const zoneBitmapFilter = buildLocalIndexBitmap(dataset.zones, selectedZones);
+  const deptBitmapFilter = buildLocalIndexBitmap(dataset.departments, selectedDepts);
+  const groupBitmapFilter = buildLocalIndexBitmap(dataset.groups, selectedGroups);
+  const subGroupBitmapFilter = buildLocalIndexBitmap(dataset.subGroups, selectedSubGroups);
+
+  const preset = params.preset || 'all';
+  let minExpiry = params.expiryFrom || '';
+  let maxExpiry = params.expiryTo || '';
+  const exactExpiry = params.expiryExactDate || '';
+  const withinDays =
+    typeof params.withinDays === 'number' && Number.isFinite(params.withinDays) && params.withinDays >= 0
+      ? Math.floor(params.withinDays)
+      : null;
+
+  let onlyExpired = false;
+  if (preset === 'expired') {
+    onlyExpired = true;
+  } else if (preset === '1day') {
+    minExpiry = minExpiry && minExpiry > todayStr ? minExpiry : todayStr;
+    const b = addDaysToIsoString(todayStr, 1);
+    maxExpiry = maxExpiry && maxExpiry < b ? maxExpiry : b;
+  } else if (preset === '7days') {
+    minExpiry = minExpiry && minExpiry > todayStr ? minExpiry : todayStr;
+    const b = addDaysToIsoString(todayStr, 7);
+    maxExpiry = maxExpiry && maxExpiry < b ? maxExpiry : b;
+  } else if (preset === '14days') {
+    minExpiry = minExpiry && minExpiry > todayStr ? minExpiry : todayStr;
+    const b = addDaysToIsoString(todayStr, 14);
+    maxExpiry = maxExpiry && maxExpiry < b ? maxExpiry : b;
+  } else if (preset === '30days') {
+    minExpiry = minExpiry && minExpiry > todayStr ? minExpiry : todayStr;
+    const b = addDaysToIsoString(todayStr, 30);
+    maxExpiry = maxExpiry && maxExpiry < b ? maxExpiry : b;
+  } else if (preset === 'thisMonth') {
+    const {start, end} = getMonthBoundsIso(todayStr);
+    minExpiry = minExpiry && minExpiry > start ? minExpiry : start;
+    maxExpiry = maxExpiry && maxExpiry < end ? maxExpiry : end;
+  }
+
+  if (withinDays !== null) {
+    minExpiry = minExpiry && minExpiry > todayStr ? minExpiry : todayStr;
+    const b = addDaysToIsoString(todayStr, withinDays);
+    maxExpiry = maxExpiry && maxExpiry < b ? maxExpiry : b;
+  }
+
+  const plus7Str = addDaysToIsoString(todayStr, 7);
+  const plus14Str = addDaysToIsoString(todayStr, 14);
+  const plus30Str = addDaysToIsoString(todayStr, 30);
+  const rawSearch = (params.q ?? '').trim().toUpperCase();
+  const hasSearch = rawSearch.length > 0;
+
+  const zoneBitmap = new Uint8Array(dataset.zones.length);
+  const deptBitmap = new Uint8Array(dataset.departments.length);
+  const groupBitmap = new Uint8Array(dataset.groups.length);
+  const subGroupBitmap = new Uint8Array(dataset.subGroups.length);
+
+  const matchedIndices: number[] = [];
+  let totalQty = 0;
+  let totalValue = 0;
+  let expiredCount = 0;
+  let expiredValue = 0;
+  let expiring7DaysCount = 0;
+  let expiring14DaysCount = 0;
+  let expiring30DaysCount = 0;
+  let expiring30DaysValue = 0;
+
+  const tuples = dataset.items;
+  for (let i = 0; i < tuples.length; i += 1) {
+    const t = tuples[i];
+    const zIdx = t[0];
+    const dIdx = t[1];
+    const gIdx = t[2];
+    const sgIdx = t[3];
+
+    if (storeBitmap && storeBitmap[zIdx] === 0) continue;
+    zoneBitmap[zIdx] = 1;
+    if (zoneBitmapFilter && zoneBitmapFilter[zIdx] === 0) continue;
+    deptBitmap[dIdx] = 1;
+    if (deptBitmapFilter && deptBitmapFilter[dIdx] === 0) continue;
+    groupBitmap[gIdx] = 1;
+    if (groupBitmapFilter && groupBitmapFilter[gIdx] === 0) continue;
+    subGroupBitmap[sgIdx] = 1;
+    if (subGroupBitmapFilter && subGroupBitmapFilter[sgIdx] === 0) continue;
+
+    const expDate = t[6];
+    if (onlyExpired && expDate >= todayStr) continue;
+    if (exactExpiry && expDate !== exactExpiry) continue;
+    if (minExpiry && expDate < minExpiry) continue;
+    if (maxExpiry && expDate > maxExpiry) continue;
+
+    if (hasSearch) {
+      const hit =
+        t[4].toUpperCase().includes(rawSearch) ||
+        t[5].toUpperCase().includes(rawSearch) ||
+        (dataset.zones[zIdx]?.toUpperCase().includes(rawSearch) ?? false) ||
+        (zoneStores[zIdx]?.toUpperCase().includes(rawSearch) ?? false) ||
+        (dataset.subGroups[sgIdx]?.toUpperCase().includes(rawSearch) ?? false);
+      if (!hit) continue;
+    }
+
+    matchedIndices.push(i);
+    totalQty += t[7];
+    totalValue += t[9];
+    if (expDate < todayStr) {
+      expiredCount += 1;
+      expiredValue += t[9];
+    } else {
+      if (expDate <= plus7Str) expiring7DaysCount += 1;
+      if (expDate <= plus14Str) expiring14DaysCount += 1;
+      if (expDate <= plus30Str) {
+        expiring30DaysCount += 1;
+        expiring30DaysValue += t[9];
+      }
+    }
+  }
+
+  const sortBy = params.sortBy || 'expiryAsc';
+  if (sortBy === 'expiryAsc') {
+    matchedIndices.sort(
+      (ia, ib) => tuples[ia][6].localeCompare(tuples[ib][6]) || tuples[ib][9] - tuples[ia][9],
+    );
+  } else if (sortBy === 'expiryDesc') {
+    matchedIndices.sort(
+      (ia, ib) => tuples[ib][6].localeCompare(tuples[ia][6]) || tuples[ib][9] - tuples[ia][9],
+    );
+  } else if (sortBy === 'valueDesc') {
+    matchedIndices.sort((ia, ib) => tuples[ib][9] - tuples[ia][9]);
+  } else if (sortBy === 'valueAsc') {
+    matchedIndices.sort((ia, ib) => tuples[ia][9] - tuples[ib][9]);
+  } else if (sortBy === 'qtyDesc') {
+    matchedIndices.sort((ia, ib) => tuples[ib][7] - tuples[ia][7]);
+  } else if (sortBy === 'qtyAsc') {
+    matchedIndices.sort((ia, ib) => tuples[ia][7] - tuples[ib][7]);
+  } else if (sortBy === 'nameAsc') {
+    matchedIndices.sort((ia, ib) => tuples[ia][4].localeCompare(tuples[ib][4]));
+  } else if (sortBy === 'nameDesc') {
+    matchedIndices.sort((ia, ib) => tuples[ib][4].localeCompare(tuples[ia][4]));
+  } else if (sortBy === 'zoneAsc') {
+    matchedIndices.sort(
+      (ia, ib) =>
+        (dataset.zones[tuples[ia][0]] ?? '').localeCompare(dataset.zones[tuples[ib][0]] ?? '') ||
+        tuples[ia][6].localeCompare(tuples[ib][6]),
+    );
+  } else if (sortBy === 'storeAsc') {
+    matchedIndices.sort(
+      (ia, ib) =>
+        (zoneStores[tuples[ia][0]] ?? '').localeCompare(zoneStores[tuples[ib][0]] ?? '') ||
+        tuples[ia][6].localeCompare(tuples[ib][6]),
+    );
+  } else if (sortBy === 'deptAsc') {
+    matchedIndices.sort(
+      (ia, ib) =>
+        (dataset.departments[tuples[ia][1]] ?? '').localeCompare(
+          dataset.departments[tuples[ib][1]] ?? '',
+        ) || tuples[ia][6].localeCompare(tuples[ib][6]),
+    );
+  }
+
+  const pageSize = Math.max(10, Math.min(200, Number(params.pageSize) || 50));
+  const totalPages = Math.max(1, Math.ceil(matchedIndices.length / pageSize));
+  const page = Math.min(Math.max(1, Math.floor(Number(params.page) || 1)), totalPages);
+  const start = (page - 1) * pageSize;
+
+  const records: ExpiryRegisterRecord[] = matchedIndices.slice(start, start + pageSize).map((idx) => {
+    const t = tuples[idx];
+    const zoneName = dataset.zones[t[0]] ?? 'UNSPECIFIED';
+    return {
+      id: `exp-${idx}`,
+      store: zoneStores[t[0]] ?? deriveStoreFromZone(zoneName),
+      zone: zoneName,
+      department: dataset.departments[t[1]] ?? 'UNSPECIFIED',
+      group: dataset.groups[t[2]] ?? 'UNSPECIFIED',
+      subGroup: dataset.subGroups[t[3]] ?? 'UNSPECIFIED',
+      itemName: t[4],
+      lotNo: t[5],
+      expiryDate: t[6],
+      balanceQty: t[7],
+      price: t[8],
+      valueOfGoods: t[9],
+    };
+  });
+
+  const collect = (arr: string[], bitmap?: Uint8Array) =>
+    arr
+      .filter((label, idx) => label !== 'UNSPECIFIED' && (!bitmap || bitmap[idx] === 1))
+      .sort((a, b) => a.localeCompare(b));
+
+  const storesSet = new Set<string>();
+  for (let i = 0; i < zoneStores.length; i += 1) {
+    if (zoneStores[i] && zoneStores[i] !== 'Unspecified') {
+      storesSet.add(zoneStores[i]);
+    }
+  }
+
+  const filterParts: string[] = [];
+  if (selectedStores.length > 0) filterParts.push(`Stores: ${selectedStores.join(', ')}`);
+  if (selectedZones.length > 0) filterParts.push(`Zones: ${selectedZones.join(', ')}`);
+  if (selectedDepts.length > 0) filterParts.push(`Dept: ${selectedDepts.join(', ')}`);
+  if (selectedGroups.length > 0) filterParts.push(`Groups: ${selectedGroups.join(', ')}`);
+  if (selectedSubGroups.length > 0) filterParts.push(`Sub Groups: ${selectedSubGroups.join(', ')}`);
+  if (preset !== 'all') filterParts.push(`Window: ${preset}`);
+  if (minExpiry || maxExpiry) filterParts.push(`Dates: ${minExpiry || '..'} to ${maxExpiry || '..'}`);
+  if (exactExpiry) filterParts.push(`Date: ${exactExpiry}`);
+  if (withinDays !== null) filterParts.push(`Within: ${withinDays}d`);
+  if (rawSearch) filterParts.push(`Search: "${rawSearch}"`);
+
+  return {
+    ok: true,
+    version: dataset.version,
+    reportDate: dataset.reportDate,
+    sourceFile: dataset.sourceFile,
+    uploadedAt: dataset.uploadedAt,
+    page,
+    pageSize,
+    totalPages,
+    records,
+    todayStr,
+    filtersSummary: filterParts.length > 0 ? filterParts.join(' | ') : 'All Records',
+    summary: {
+      totalRecords: dataset.count,
+      matchingRecords: matchedIndices.length,
+      totalQty: Math.round(totalQty * 100) / 100,
+      totalValue: Math.round(totalValue * 100) / 100,
+      expiredCount,
+      expiredValue: Math.round(expiredValue * 100) / 100,
+      expiring7DaysCount,
+      expiring14DaysCount,
+      expiring30DaysCount,
+      expiring30DaysValue: Math.round(expiring30DaysValue * 100) / 100,
+    },
+    facets: {
+      stores: Array.from(storesSet).sort((a, b) => a.localeCompare(b)),
+      zones: collect(dataset.zones, zoneBitmap),
+      departments: collect(dataset.departments, deptBitmap),
+      groups: collect(dataset.groups, groupBitmap),
+      subGroups: collect(dataset.subGroups, subGroupBitmap),
+    },
+  };
+}
+
+function buildExpirySearchParams(params: ExpiryRegisterFilterParams): URLSearchParams {
+  const qs = new URLSearchParams();
+  for (const s of normalizeMultiFilterValues(params.store, params.stores)) {
+    qs.append('stores', s);
+  }
+  for (const z of normalizeMultiFilterValues(params.zone, params.zones)) {
+    qs.append('zones', z);
+  }
+  for (const d of normalizeMultiFilterValues(params.department, params.departments)) {
+    qs.append('departments', d);
+  }
+  for (const g of normalizeMultiFilterValues(params.group, params.groups)) {
+    qs.append('groups', g);
+  }
+  for (const sg of normalizeMultiFilterValues(params.subGroup, params.subGroups)) {
+    qs.append('subGroups', sg);
+  }
+  if (params.preset && params.preset !== 'all') qs.set('preset', params.preset);
+  if (params.expiryFrom) qs.set('expiryFrom', params.expiryFrom);
+  if (params.expiryTo) qs.set('expiryTo', params.expiryTo);
+  if (params.expiryExactDate) qs.set('expiryExactDate', params.expiryExactDate);
+  if (typeof params.withinDays === 'number' && Number.isFinite(params.withinDays)) {
+    qs.set('withinDays', String(params.withinDays));
+  }
+  if (params.q) qs.set('q', params.q);
+  if (params.sortBy) qs.set('sortBy', params.sortBy);
+  if (params.page) qs.set('page', String(params.page));
+  if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+  return qs;
+}
+
+export async function syncExpiryRegisterSnapshot(): Promise<{
+  ok: boolean;
+  count: number;
+  version: string;
+}> {
+  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return {ok: false, count: 0, version: ''};
+  }
+  try {
+    const res = await authedFetch('/api/expiry-register/snapshot', {
+      skipUnauthorizedRedirect: true,
+    });
+    if (!res.ok) return {ok: false, count: 0, version: ''};
+    const dataset = (await res.json()) as ExpiryRegisterDataset;
+    if (!dataset || !Array.isArray(dataset.items)) {
+      return {ok: false, count: 0, version: ''};
+    }
+    await saveOfflineExpiryDataset(dataset);
+    return {ok: true, count: dataset.count, version: dataset.version};
+  } catch {
+    return {ok: false, count: 0, version: ''};
+  }
+}
+
+export async function fetchExpiryRegisterSummary(
+  isOnline: boolean,
+): Promise<ExpiryRegisterSummaryInfo | null> {
+  const offlineDs = await getOfflineExpiryDataset().catch(() => null);
+  if (isOnline && authTokenGetter()) {
+    try {
+      const res = await authedFetch('/api/expiry-register/summary', {
+        skipUnauthorizedRedirect: true,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as Omit<ExpiryRegisterSummaryInfo, 'syncedOffline'>;
+        return {
+          ...data,
+          syncedOffline: Boolean(offlineDs && offlineDs.version === data.version),
+        };
+      }
+    } catch {
+      // Fall through to offline summary
+    }
+  }
+
+  if (offlineDs) {
+    const queried = queryLocalExpiryDataset(offlineDs, {page: 1, pageSize: 10});
+    return {
+      available: true,
+      version: offlineDs.version,
+      reportDate: offlineDs.reportDate,
+      sourceFile: offlineDs.sourceFile,
+      uploadedAt: offlineDs.uploadedAt,
+      zonesCount: queried.facets.zones.length,
+      departmentsCount: queried.facets.departments.length,
+      groupsCount: queried.facets.groups.length,
+      subGroupsCount: queried.facets.subGroups.length,
+      summary: queried.summary,
+      syncedOffline: true,
+    };
+  }
+  return null;
+}
+
+export async function fetchExpiryRegisterQuery(
+  params: ExpiryRegisterFilterParams,
+  isOnline: boolean,
+): Promise<ExpiryRegisterQueryResponse> {
+  if (isOnline && authTokenGetter()) {
+    try {
+      const qs = buildExpirySearchParams(params).toString();
+      const res = await authedFetch(`/api/expiry-register${qs ? `?${qs}` : ''}`, {
+        skipUnauthorizedRedirect: true,
+      });
+      if (res.ok) {
+        return (await res.json()) as ExpiryRegisterQueryResponse;
+      }
+    } catch {
+      // Fall through to offline query
+    }
+  }
+
+  const offlineDs = await getOfflineExpiryDataset();
+  if (offlineDs) {
+    return queryLocalExpiryDataset(offlineDs, params);
+  }
+
+  return {
+    ok: true,
+    version: 'empty',
+    reportDate: '',
+    sourceFile: '',
+    uploadedAt: '',
+    page: 1,
+    pageSize: params.pageSize || 50,
+    totalPages: 1,
+    records: [],
+    summary: {
+      totalRecords: 0,
+      matchingRecords: 0,
+      totalQty: 0,
+      totalValue: 0,
+      expiredCount: 0,
+      expiredValue: 0,
+      expiring7DaysCount: 0,
+      expiring14DaysCount: 0,
+      expiring30DaysCount: 0,
+      expiring30DaysValue: 0,
+    },
+    facets: {stores: [], zones: [], departments: [], groups: [], subGroups: []},
+  };
+}
+
+export async function uploadExpiryRegisterCsv(
+  fileName: string,
+  csvContent: string,
+): Promise<ExpiryUploadResponse> {
+  const res = await authedFetch('/api/expiry-register/upload', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({fileName, csvContent}),
+    skipUnauthorizedRedirect: true,
+  });
+  const data = (await res.json().catch(() => ({}))) as Partial<ExpiryUploadResponse> & {
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'Failed to upload Item Expiry Register CSV.');
+  }
+  void syncExpiryRegisterSnapshot();
+  return data as ExpiryUploadResponse;
+}
+
+export async function reimportBundledExpiryRegister(): Promise<ExpiryUploadResponse> {
+  const res = await authedFetch('/api/expiry-register/reimport-bundled', {
+    method: 'POST',
+    skipUnauthorizedRedirect: true,
+  });
+  const data = (await res.json().catch(() => ({}))) as Partial<ExpiryUploadResponse> & {
+    message?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.message || 'Failed to re-import bundled EXPIRY CSV.');
+  }
+  void syncExpiryRegisterSnapshot();
+  return data as ExpiryUploadResponse;
+}
+
+export async function downloadExpiryRegisterFile(
+  params: ExpiryRegisterFilterParams,
+  format: ReportExportFormat,
+  isOnline: boolean,
+): Promise<void> {
+  const ext = format === 'xlsx' ? 'xlsx' : format === 'pdf' ? 'pdf' : 'csv';
+  let filename = `expiry-register-${getTodayDateString()}.${ext}`;
+
+  if (isOnline && authTokenGetter()) {
+    try {
+      const qs = buildExpirySearchParams(params);
+      qs.set('format', format);
+      const res = await authedFetch(`/api/expiry-register/export?${qs.toString()}`, {
+        skipUnauthorizedRedirect: true,
+      });
+      if (res.ok) {
+        const disp = res.headers.get('content-disposition') || '';
+        const fnMatch = disp.match(/filename="([^"]+)"/);
+        if (fnMatch?.[1]) filename = fnMatch[1];
+        const blob = await res.blob();
+        triggerBlobDownload(blob, filename);
+        return;
+      }
+    } catch {
+      // Fallback to offline export below
+    }
+  }
+
+  const offlineDs = await getOfflineExpiryDataset();
+  if (!offlineDs) return;
+
+  const allMatched = queryLocalExpiryDataset(offlineDs, {
+    ...params,
+    page: 1,
+    pageSize: Math.max(100, offlineDs.count),
+  });
+  const sortKey = params.sortBy || 'expiryAsc';
+  await exportExpiryRegisterOffline(format, {
+    records: allMatched.records,
+    summary: allMatched.summary,
+    reportDate: offlineDs.reportDate,
+    todayStr: allMatched.todayStr,
+    filtersSummary: allMatched.filtersSummary,
+    sortLabel: EXPIRY_SORT_OPTION_LABELS[sortKey] || EXPIRY_SORT_OPTION_LABELS.expiryAsc,
+  });
+}
+
+export async function downloadExpiryRegisterCsv(
+  params: ExpiryRegisterFilterParams,
+  isOnline: boolean,
+): Promise<void> {
+  return downloadExpiryRegisterFile(params, 'csv', isOnline);
 }
 

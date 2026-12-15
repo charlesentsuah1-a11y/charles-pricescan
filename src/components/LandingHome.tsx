@@ -6,6 +6,7 @@ interface LandingHomeProps {
   isOnline: boolean;
   textScale?: number;
   receiptsCount: number;
+  expiryRegisterCount?: number;
   expiringSoonCount: number;
   expiring7DaysCount: number;
   expiring14DaysCount: number;
@@ -21,6 +22,7 @@ export function LandingHome({
   isOnline,
   textScale = 1,
   receiptsCount,
+  expiryRegisterCount = 0,
   expiringSoonCount,
   expiring7DaysCount,
   expiring14DaysCount,
@@ -257,10 +259,17 @@ export function LandingHome({
             >
               Track expired or close-to-expiry items by date range and see when stock was received.
             </p>
-            {receiptsCount > 0 && (
-              <p className="mt-0.5 truncate font-mono text-xs font-semibold text-slate-500 md:mt-2">
-                {receiptsCount} {receiptsCount === 1 ? 'receipt' : 'receipts'}
-                {expiringSoonCount > 0 ? ` · ${expiringSoonCount} expiring soon` : ''}
+            {(receiptsCount > 0 || expiryRegisterCount > 0) && (
+              <p className="mt-0.5 truncate font-mono text-xs font-semibold text-slate-500 tabular-nums md:mt-2">
+                {expiryRegisterCount > 0
+                  ? `${expiryRegisterCount.toLocaleString()} register lots`
+                  : ''}
+                {expiryRegisterCount > 0 && receiptsCount > 0 ? ' · ' : ''}
+                {receiptsCount > 0
+                  ? `${receiptsCount} ${receiptsCount === 1 ? 'receipt' : 'receipts'}${
+                      expiringSoonCount > 0 ? ` · ${expiringSoonCount} expiring soon` : ''
+                    }`
+                  : ''}
               </p>
             )}
           </div>

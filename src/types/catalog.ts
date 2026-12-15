@@ -330,3 +330,92 @@ export interface StoreDepartmentActivity {
   lastReceivedDate: string;
   lastUpdatedAt: string;
 }
+
+export type ExpiryRegisterTuple = [
+  zoneIdx: number,
+  departmentIdx: number,
+  groupIdx: number,
+  subGroupIdx: number,
+  itemName: string,
+  lotNo: string,
+  expiryDate: string,
+  balanceQty: number,
+  price: number,
+  valueOfGoods: number,
+];
+
+export interface ExpiryRegisterDataset {
+  version: string;
+  reportDate: string;
+  sourceFile: string;
+  uploadedAt: string;
+  count: number;
+  zones: string[];
+  departments: string[];
+  groups: string[];
+  subGroups: string[];
+  items: ExpiryRegisterTuple[];
+}
+
+export interface ExpiryRegisterRecord {
+  id: string;
+  store: string;
+  zone: string;
+  department: string;
+  group: string;
+  subGroup: string;
+  itemName: string;
+  lotNo: string;
+  expiryDate: string;
+  balanceQty: number;
+  price: number;
+  valueOfGoods: number;
+}
+
+export interface ExpiryRegisterSummary {
+  totalRecords: number;
+  matchingRecords: number;
+  totalQty: number;
+  totalValue: number;
+  expiredCount: number;
+  expiredValue: number;
+  expiring7DaysCount: number;
+  expiring14DaysCount: number;
+  expiring30DaysCount: number;
+  expiring30DaysValue: number;
+}
+
+export interface ExpiryRegisterQueryResponse {
+  ok: boolean;
+  version: string;
+  reportDate: string;
+  sourceFile: string;
+  uploadedAt: string;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  records: ExpiryRegisterRecord[];
+  summary: ExpiryRegisterSummary;
+  facets: {
+    stores: string[];
+    zones: string[];
+    departments: string[];
+    groups: string[];
+    subGroups: string[];
+  };
+}
+
+export interface ExpiryUploadResponse {
+  ok: boolean;
+  message: string;
+  version: string;
+  reportDate: string;
+  sourceFile: string;
+  uploadedAt: string;
+  count: number;
+  zonesCount: number;
+  departmentsCount: number;
+  groupsCount: number;
+  subGroupsCount: number;
+}
+

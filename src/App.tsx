@@ -60,10 +60,11 @@ const StockReceivingPanel = lazy(() =>
 const StockReportsPanel = lazy(() =>
   import('./components/StockReportsPanel.tsx').then((m) => ({default: m.StockReportsPanel})),
 );
-import type {ExpiryPreset} from './components/StockReportsPanel.tsx';
+import type {ExpiryPreset, ReportTab} from './components/StockReportsPanel.tsx';
 import {
   clearScanHistoryInRedis,
   ensureCatalogSeeded,
+  fetchExpiryRegisterSummary,
   fetchScanHistoryFromRedis,
   fetchStockReceipts,
   getDatabaseStats,
@@ -179,8 +180,10 @@ export default function App() {
 
   // Scanner & panel state
   const [activePanel, setActivePanel] = useState<ActivePanel>('home');
+  const [reportInitialTab, setReportInitialTab] = useState<ReportTab>('register');
   const [reportPreset, setReportPreset] = useState<ExpiryPreset>('all');
   const [reportPresetNonce, setReportPresetNonce] = useState(0);
+  const [expiryRegisterCount, setExpiryRegisterCount] = useState(0);
   const [receiptSummary, setReceiptSummary] = useState<{
     total: number;
     expiringSoon: number;
@@ -448,10 +451,13 @@ export default function App() {
       return;
     }
     try {
-      const {receipts} = await fetchStockReceipts(isOnline, {
-        userStoreBranch: currentUser.storeBranch,
-        isAdmin: currentUser.role === 'admin',
-      });
+      const [{receipts}, registerSummary] = await Promise.all([
+        fetchStockReceipts(isOnline, {
+          userStoreBranch: currentUser.storeBranch,
+          isAdmin: currentUser.role === 'admin',
+        }),
+        fetchExpiryRegisterSummary(isOnline).catch(() => null),
+      ]);
       const today = getTodayDateString();
       const todayMs = new Date(`${today}T00:00:00`).getTime();
       let expiringSoon = 0;
@@ -466,6 +472,9 @@ export default function App() {
         if (diffDays >= 0 && diffDays <= 14) expiring14Days += 1;
       }
       setReceiptSummary({total: receipts.length, expiringSoon, expiring7Days, expiring14Days});
+      if (registerSummary?.available) {
+        setExpiryRegisterCount(registerSummary.summary.totalRecords);
+      }
     } catch {
       // Ignore transient receipt summary error
     }
@@ -1562,6 +1571,7 @@ export default function App() {
                 isOnline={isOnline}
                 textScale={textScale}
                 receiptsCount={receiptSummary.total}
+                expiryRegisterCount={expiryRegisterCount}
                 expiringSoonCount={receiptSummary.expiringSoon}
                 expiring7DaysCount={receiptSummary.expiring7Days}
                 expiring14DaysCount={receiptSummary.expiring14Days}
@@ -1575,12 +1585,14 @@ export default function App() {
                 }}
                 onOpenReports={() => {
                   setIsScanning(false);
+                  setReportInitialTab('register');
                   setReportPreset('all');
                   setReportPresetNonce((n) => n + 1);
                   setActivePanel('reports');
                 }}
                 onOpenExpiryAlert={(preset) => {
                   setIsScanning(false);
+                  setReportInitialTab('expiry');
                   setReportPreset(preset);
                   setReportPresetNonce((n) => n + 1);
                   setActivePanel('reports');
@@ -1600,6 +1612,7 @@ export default function App() {
                   saveScanFeedbackMode(mode);
                 }}
                 onOpenReports={(preset) => {
+                  setReportInitialTab('expiry');
                   setReportPreset(preset ?? 'all');
                   setReportPresetNonce((n) => n + 1);
                   setActivePanel('reports');
@@ -1619,6 +1632,7 @@ export default function App() {
               <StockReportsPanel
                 user={currentUser}
                 isOnline={isOnline}
+                initialTab={reportInitialTab}
                 initialExpiryPreset={reportPreset}
                 initialPresetNonce={reportPresetNonce}
               />
@@ -1641,6 +1655,12 @@ export default function App() {
                   void clearScanHistoryInRedis();
                 }}
                 onLinkBarcode={handleLinkBarcode}
+                onOpenExpiryRegister={() => {
+                  setReportInitialTab('register');
+                  setReportPreset('all');
+                  setReportPresetNonce((n) => n + 1);
+                  setActivePanel('reports');
+                }}
               />
             </div>
           ) : activePanel === 'profile' ? (

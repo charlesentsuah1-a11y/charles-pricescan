@@ -18,6 +18,7 @@ import {
   getScopedShopReports,
   isAppCollectionName,
   isDistinctBarcode,
+  isUpstashConfigured,
   listCollectionItems,
   listKnownBranches,
   listReceiptDepartmentsFromRedis,
@@ -36,8 +37,26 @@ import {
   type AuthenticatedRequest,
   createAuthRouter,
   isTrustedOriginUrl,
+  requireAdmin,
   requireApprovedUser,
 } from './server/auth.ts';
+import {parseExpiryRegisterCsv} from './server/expiryCsvParser.ts';
+import {
+  type ExpiryPresetFilter,
+  type ExpiryQueryParams,
+  type ExpirySortOption,
+  getExpiryRegisterSnapshotGzip,
+  getFilteredExpiryExportPayload,
+  loadExpiryRegisterDataset,
+  queryExpiryRegister,
+  reimportBundledExpiryCsv,
+  saveExpiryRegisterDataset,
+} from './server/expiryStore.ts';
+import {
+  buildExpiryCsvBuffer,
+  buildExpiryPdfBuffer,
+  buildExpiryXlsxBuffer,
+} from './server/reportExporter.ts';
 import {
   mergeDepartmentOptions,
   normalizeDepartmentLabel,
@@ -48,6 +67,8 @@ import type {
   BarcodeSyncResponse,
   CatalogItem,
   CatalogSeedPayload,
+  ExpiryRegisterQueryResponse,
+  ExpiryUploadResponse,
   LookupResponse,
   ScanHistoryEntry,
   StockReceiptRecord,
@@ -464,6 +485,8 @@ export async function createExpressApp(options?: {
 }): Promise<express.Express> {
   const app = express();
   app.set('trust proxy', 1);
+  app.use('/api/expiry-register/upload', express.json({limit: '30mb'}));
+  app.use('/api/expiry-register/upload', express.text({limit: '30mb', type: ['text/csv', 'text/plain']}));
   app.use(express.json({limit: '2mb'}));
 
   app.use((req, res, next) => {
@@ -486,7 +509,11 @@ export async function createExpressApp(options?: {
   });
 
   app.get(['/health', '/api/health'], (_req, res) => {
-    res.json({ok: true, status: 'ready', database: 'upstash-redis'});
+    res.json({
+      ok: true,
+      status: 'ready',
+      database: isUpstashConfigured() ? 'upstash-redis' : 'local-redis-fallback',
+    });
   });
 
   app.use('/api', createAuthRouter());
@@ -1378,6 +1405,345 @@ export async function createExpressApp(options?: {
     }
     res.send(catalog.rawJson);
   });
+
+  // --- Item Expiry Register Database APIs (83,824+ Melcom register lots) ---
+
+  const parseExpiryQueryParams = (query: express.Request['query']): ExpiryQueryParams => {
+    const str = (val: unknown) => (typeof val === 'string' ? val.trim() : '');
+    const strList = (...vals: unknown[]): string[] => {
+      const out: string[] = [];
+      for (const val of vals) {
+        if (Array.isArray(val)) {
+          for (const item of val) {
+            if (typeof item === 'string' && item.trim()) out.push(item.trim());
+          }
+        } else if (typeof val === 'string' && val.trim()) {
+          out.push(val.trim());
+        }
+      }
+      return out;
+    };
+
+    const presetRaw = str(query.preset);
+    const validPresets: readonly ExpiryPresetFilter[] = [
+      'all',
+      'expired',
+      '1day',
+      '7days',
+      '14days',
+      '30days',
+      'thisMonth',
+    ];
+    const preset = validPresets.includes(presetRaw as ExpiryPresetFilter)
+      ? (presetRaw as ExpiryPresetFilter)
+      : 'all';
+
+    const sortRaw = str(query.sortBy);
+    const validSorts: readonly ExpirySortOption[] = [
+      'expiryAsc',
+      'expiryDesc',
+      'valueDesc',
+      'valueAsc',
+      'qtyDesc',
+      'qtyAsc',
+      'nameAsc',
+      'nameDesc',
+      'zoneAsc',
+      'storeAsc',
+      'deptAsc',
+    ];
+    const sortBy = validSorts.includes(sortRaw as ExpirySortOption)
+      ? (sortRaw as ExpirySortOption)
+      : 'expiryAsc';
+
+    const withinRaw = str(query.withinDays);
+    const withinDays =
+      withinRaw !== '' && Number.isFinite(Number(withinRaw)) ? Number(withinRaw) : null;
+
+    return {
+      stores: strList(query.stores, query.store),
+      zones: strList(query.zones, query.zone),
+      departments: strList(query.departments, query.department),
+      groups: strList(query.groups, query.group),
+      subGroups: strList(query.subGroups, query.subGroup),
+      preset,
+      expiryFrom: str(query.expiryFrom),
+      expiryTo: str(query.expiryTo),
+      expiryExactDate: str(query.expiryExactDate),
+      withinDays,
+      q: str(query.q),
+      sortBy,
+      page: Number(query.page) || 1,
+      pageSize: Number(query.pageSize) || 50,
+    };
+  };
+
+  app.get('/api/expiry-register', requireApprovedUser, async (req, res, next) => {
+    try {
+      const dataset = await loadExpiryRegisterDataset();
+      if (!dataset) {
+        res.json({
+          ok: true,
+          version: 'empty',
+          reportDate: '',
+          sourceFile: '',
+          uploadedAt: '',
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          records: [],
+          summary: {
+            totalRecords: 0,
+            matchingRecords: 0,
+            totalQty: 0,
+            totalValue: 0,
+            expiredCount: 0,
+            expiredValue: 0,
+            expiring7DaysCount: 0,
+            expiring14DaysCount: 0,
+            expiring30DaysCount: 0,
+            expiring30DaysValue: 0,
+          },
+          facets: {stores: [], zones: [], departments: [], groups: [], subGroups: []},
+        } satisfies ExpiryRegisterQueryResponse);
+        return;
+      }
+      const params = parseExpiryQueryParams(req.query);
+      res.json(queryExpiryRegister(dataset, params));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/expiry-register/summary', requireApprovedUser, async (_req, res, next) => {
+    try {
+      const dataset = await loadExpiryRegisterDataset();
+      if (!dataset) {
+        res.json({
+          ok: true,
+          available: false,
+          version: 'empty',
+          reportDate: '',
+          sourceFile: '',
+          uploadedAt: '',
+          zonesCount: 0,
+          departmentsCount: 0,
+          groupsCount: 0,
+          subGroupsCount: 0,
+          summary: {
+            totalRecords: 0,
+            matchingRecords: 0,
+            totalQty: 0,
+            totalValue: 0,
+            expiredCount: 0,
+            expiredValue: 0,
+            expiring7DaysCount: 0,
+            expiring14DaysCount: 0,
+            expiring30DaysCount: 0,
+            expiring30DaysValue: 0,
+          },
+        });
+        return;
+      }
+      const full = queryExpiryRegister(dataset, {page: 1, pageSize: 10});
+      res.json({
+        ok: true,
+        available: true,
+        version: dataset.version,
+        reportDate: dataset.reportDate,
+        sourceFile: dataset.sourceFile,
+        uploadedAt: dataset.uploadedAt,
+        zonesCount: full.facets.zones.length,
+        departmentsCount: full.facets.departments.length,
+        groupsCount: full.facets.groups.length,
+        subGroupsCount: full.facets.subGroups.length,
+        summary: full.summary,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/expiry-register/snapshot', requireApprovedUser, async (req, res, next) => {
+    try {
+      const snap = await getExpiryRegisterSnapshotGzip();
+      if (!snap) {
+        res.status(404).json({ok: false, message: 'Expiry register dataset not found.'});
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('Vary', 'Accept-Encoding');
+      const acceptEncoding = String(req.headers['accept-encoding'] || '');
+      if (acceptEncoding.includes('gzip')) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.send(snap.gzipBuffer);
+        return;
+      }
+      res.send(zlib.gunzipSync(snap.gzipBuffer));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/expiry-register/export', requireApprovedUser, async (req, res, next) => {
+    try {
+      const dataset = await loadExpiryRegisterDataset();
+      if (!dataset) {
+        res.status(404).json({ok: false, message: 'Expiry register dataset not found.'});
+        return;
+      }
+      const params = parseExpiryQueryParams(req.query);
+      const formatRaw =
+        typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : 'csv';
+      const format: 'csv' | 'xlsx' | 'pdf' =
+        formatRaw === 'xlsx' || formatRaw === 'excel'
+          ? 'xlsx'
+          : formatRaw === 'pdf'
+            ? 'pdf'
+            : 'csv';
+
+      const payload = getFilteredExpiryExportPayload(dataset, params);
+      const dateTag = dataset.reportDate || new Date().toISOString().slice(0, 10);
+
+      if (format === 'xlsx') {
+        const buf = buildExpiryXlsxBuffer(payload.records, {
+          title: 'Item Expiry Register Report',
+          reportDate: dataset.reportDate,
+          todayStr: payload.todayStr,
+          filtersSummary: payload.filtersSummary,
+          sortLabel: payload.sortLabel,
+          summary: payload.summary,
+        });
+        res.setHeader(
+          'Content-Type',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        );
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="expiry-register-${dateTag}.xlsx"`,
+        );
+        res.send(buf);
+        return;
+      }
+
+      if (format === 'pdf') {
+        const buf = buildExpiryPdfBuffer(payload.records, {
+          title: 'Item Expiry Register Report',
+          reportDate: dataset.reportDate,
+          todayStr: payload.todayStr,
+          filtersSummary: payload.filtersSummary,
+          sortLabel: payload.sortLabel,
+          summary: payload.summary,
+        });
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="expiry-register-${dateTag}.pdf"`,
+        );
+        res.send(buf);
+        return;
+      }
+
+      const csvBuf = buildExpiryCsvBuffer(payload.records, payload.todayStr);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="expiry-register-${dateTag}.csv"`,
+      );
+      res.send(csvBuf);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post(
+    '/api/expiry-register/upload',
+    requireApprovedUser,
+    requireAdmin,
+    async (req, res, next) => {
+      try {
+        const csvContent =
+          typeof req.body === 'string'
+            ? req.body
+            : req.body && typeof (req.body as {csvContent?: unknown}).csvContent === 'string'
+              ? (req.body as {csvContent: string}).csvContent
+              : '';
+        const fileName =
+          req.body && typeof (req.body as {fileName?: unknown}).fileName === 'string'
+            ? (req.body as {fileName: string}).fileName.trim().slice(0, 120) || 'EXPIRY.csv'
+            : 'EXPIRY.csv';
+
+        if (!csvContent.trim()) {
+          res.status(400).json({
+            ok: false,
+            message: 'Select a valid Item Expiry Register CSV file to upload.',
+          });
+          return;
+        }
+
+        const parsed = parseExpiryRegisterCsv(csvContent, fileName);
+        if (parsed.count === 0) {
+          res.status(400).json({
+            ok: false,
+            message:
+              'No valid expiry items were found in the uploaded CSV. Verify the Melcom Item Expiry Register format.',
+          });
+          return;
+        }
+
+        const saved = await saveExpiryRegisterDataset(parsed);
+        res.status(201).json({
+          ok: true,
+          message: `Uploaded ${saved.count.toLocaleString()} item expiry records into the database.`,
+          version: saved.version,
+          reportDate: saved.reportDate,
+          sourceFile: saved.sourceFile,
+          uploadedAt: saved.uploadedAt,
+          count: saved.count,
+          zonesCount: saved.zones.filter((z) => z !== 'UNSPECIFIED').length,
+          departmentsCount: saved.departments.filter((d) => d !== 'UNSPECIFIED').length,
+          groupsCount: saved.groups.filter((g) => g !== 'UNSPECIFIED').length,
+          subGroupsCount: saved.subGroups.filter((s) => s !== 'UNSPECIFIED').length,
+        } satisfies ExpiryUploadResponse);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/expiry-register/reimport-bundled',
+    requireApprovedUser,
+    requireAdmin,
+    async (_req, res, next) => {
+      try {
+        const saved = await reimportBundledExpiryCsv();
+        if (!saved) {
+          res.status(404).json({
+            ok: false,
+            message: 'Bundled EXPIRY CSV file could not be found on the server.',
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          message: `Re-imported ${saved.count.toLocaleString()} expiry records from ${saved.sourceFile}.`,
+          version: saved.version,
+          reportDate: saved.reportDate,
+          sourceFile: saved.sourceFile,
+          uploadedAt: saved.uploadedAt,
+          count: saved.count,
+          zonesCount: saved.zones.filter((z) => z !== 'UNSPECIFIED').length,
+          departmentsCount: saved.departments.filter((d) => d !== 'UNSPECIFIED').length,
+          groupsCount: saved.groups.filter((g) => g !== 'UNSPECIFIED').length,
+          subGroupsCount: saved.subGroups.filter((s) => s !== 'UNSPECIFIED').length,
+        } satisfies ExpiryUploadResponse);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   // Block direct HTTP access to private server-side data and source files
   app.use(['/data', '/server', '/lib', '/server.ts'], (_req, res) => {
