@@ -1000,12 +1000,7 @@ export function AuthGate({
                         customValue={offlineCustomBranch}
                         extraBranches={authStatus?.availableBranches}
                         onSelectionChange={(val) => setOfflineBranchSelection(val)}
-                        onCustomValueChange={(val) => {
-                          if (offlineBranchSelection !== CUSTOM_SHOP_SENTINEL) {
-                            setOfflineBranchSelection(CUSTOM_SHOP_SENTINEL);
-                          }
-                          setOfflineCustomBranch(val);
-                        }}
+                        onCustomValueChange={(val) => setOfflineCustomBranch(val)}
                         placeholder="Enter your store / branch name"
                       />
                     </div>
@@ -1353,12 +1348,7 @@ export function AuthGate({
                     extraBranches={authStatus?.availableBranches}
                     required={false}
                     onSelectionChange={(val) => setSignupBranchSelection(val)}
-                    onCustomValueChange={(val) => {
-                      if (signupBranchSelection !== CUSTOM_SHOP_SENTINEL) {
-                        setSignupBranchSelection(CUSTOM_SHOP_SENTINEL);
-                      }
-                      setSignupCustomBranch(val);
-                    }}
+                    onCustomValueChange={(val) => setSignupCustomBranch(val)}
                     placeholder="Enter your store / branch name"
                   />
                 </div>

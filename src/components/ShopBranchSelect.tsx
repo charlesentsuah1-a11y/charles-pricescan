@@ -92,7 +92,10 @@ export function ShopBranchSelect({
         <input
           type="text"
           required={required}
-          value={customValue || (canonicalMatch ? '' : selection)}
+          value={
+            customValue ||
+            (selection && selection !== CUSTOM_SHOP_SENTINEL && !canonicalMatch ? selection : '')
+          }
           onChange={(e) => onCustomValueChange(e.target.value)}
           placeholder={placeholder}
           className={`${selectHeightClass} w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none`}
