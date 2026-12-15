@@ -16,6 +16,7 @@ import {
   Save,
   ShieldCheck,
   User as UserIcon,
+  WifiOff,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {getScopedShopReportsData} from '../db/catalogDb.ts';
@@ -50,6 +51,7 @@ export function ProfileView({
   user,
   authToken,
   isOnline,
+  isOfflineSession = false,
   envAdminOverride,
   defaultAdminUsername,
   dbStats,
@@ -227,6 +229,7 @@ export function ProfileView({
               {' · '}
               <span>{user.role === 'admin' ? 'Administrator' : 'Approved Staff'}</span>
               {user.storeBranch ? ` · ${user.storeBranch}` : ''}
+              {isOfflineSession || !isOnline ? ' · Offline Mode' : ''}
             </p>
           </div>
         </div>
@@ -265,6 +268,22 @@ export function ProfileView({
           </button>
         </div>
       </section>
+
+      {(isOfflineSession || !isOnline) && (
+        <section
+          role="status"
+          className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 sm:px-5"
+        >
+          <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" />
+          <div className="min-w-0 flex-1">
+            <p className="font-bold">Offline Mode Active</p>
+            <p className="mt-0.5 leading-snug text-amber-900">
+              You are signed in offline. Item lookups, stock receipts, and expiry reports use your
+              device database and automatically sync when reconnected.
+            </p>
+          </div>
+        </section>
+      )}
 
       {activeTab === 'account' && (
         <section className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5">

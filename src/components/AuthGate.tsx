@@ -22,21 +22,33 @@ import {
   ShopBranchSelect,
   resolveSelectedShopBranch,
 } from './ShopBranchSelect.tsx';
+import {
+  createOrResumeOfflineStaffSession,
+  getRememberedOfflineAccounts,
+  queueOfflineSignupNotice,
+  verifyOfflineLogin,
+} from '../utils/offlineAuth.ts';
 import type {
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
+  RememberedAuthSummary,
 } from '../types/catalog.ts';
 
 type AuthMode = 'login' | 'signup' | 'recover';
 type RecoverStep = 'request' | 'code';
 
+export interface AuthSuccessOptions {
+  isOfflineSession?: boolean;
+  plainPassword?: string;
+}
+
 interface AuthGateProps {
   authStatus: AuthStatusResponse | null;
   isOnline: boolean;
   externalNotice?: string | null;
-  onAuthenticated: (token: string | null, user: AuthUser) => void;
+  onAuthenticated: (token: string | null, user: AuthUser, options?: AuthSuccessOptions) => void;
 }
 
 function getInitialModeFromUrl(): AuthMode {
@@ -124,6 +136,19 @@ export function AuthGate({
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
 
+  // Offline login & remembered accounts state
+  const [rememberedAccounts, setRememberedAccounts] = useState<RememberedAuthSummary[]>(() =>
+    getRememberedOfflineAccounts(),
+  );
+  const [serverUnreachable, setServerUnreachable] = useState(!isOnline);
+  const [offlinePanelOpen, setOfflinePanelOpen] = useState(false);
+  const [offlineName, setOfflineName] = useState('');
+  const [offlineIdentifier, setOfflineIdentifier] = useState('');
+  const [offlineBranchSelection, setOfflineBranchSelection] = useState<string>(() =>
+    getInitialBranchFromUrl(),
+  );
+  const [offlineCustomBranch, setOfflineCustomBranch] = useState('');
+
   // Signup fields
   const [signupName, setSignupName] = useState('');
   const [signupEmail, setSignupEmail] = useState('');
@@ -153,6 +178,18 @@ export function AuthGate({
     }
   }, [externalNotice]);
 
+  useEffect(() => {
+    setRememberedAccounts(getRememberedOfflineAccounts());
+  }, []);
+
+  useEffect(() => {
+    if (!isOnline) {
+      setServerUnreachable(true);
+    } else {
+      setServerUnreachable(false);
+    }
+  }, [isOnline]);
+
   const switchMode = (nextMode: AuthMode) => {
     if (nextMode === 'recover' && loginEmail.trim() && !recoverIdentifier.trim()) {
       setRecoverIdentifier(loginEmail.trim());
@@ -162,6 +199,7 @@ export function AuthGate({
     setInfoMsg(null);
     setLinkShareNotice(null);
     setTrialExpiredPrompt(false);
+    setOfflinePanelOpen(false);
   };
 
   const handleShareSignupUrl = async () => {
@@ -193,6 +231,79 @@ export function AuthGate({
     setLinkShareNotice(`Share link: ${shareUrl}`);
   };
 
+  const attemptOfflineLogin = async (identifier: string, password: string) => {
+    const verified = await verifyOfflineLogin(identifier, password);
+    if (verified.ok) {
+      setTrialExpiredPrompt(false);
+      setOfflinePanelOpen(false);
+      onAuthenticated(null, verified.user, {isOfflineSession: true});
+      return;
+    }
+
+    if (verified.reason === 'wrong_password') {
+      setErrorMsg(verified.message);
+      return;
+    }
+
+    if (verified.reason === 'not_approved' || verified.reason === 'trial_expired') {
+      setErrorMsg(verified.message);
+      return;
+    }
+
+    // Not cached on this device yet or missing offline verifier -> allow immediate Offline Mode access
+    setOfflineIdentifier(identifier);
+    if (verified.matchedAccount?.fullName && !offlineName) {
+      setOfflineName(verified.matchedAccount.fullName);
+    }
+    if (verified.matchedAccount?.storeBranch && !offlineBranchSelection) {
+      setOfflineBranchSelection(verified.matchedAccount.storeBranch);
+    }
+    setOfflinePanelOpen(true);
+    setInfoMsg(
+      verified.reason === 'no_verifier'
+        ? 'Your account does not have an offline password saved on this device yet. Confirm your shop / branch below to sign in offline.'
+        : 'Server unreachable. Enter Offline Mode below by confirming your shop / branch.',
+    );
+  };
+
+  const handleOfflinePanelSubmit = async () => {
+    setErrorMsg(null);
+    setInfoMsg(null);
+    const identifier = (offlineIdentifier || loginEmail).trim();
+    const resolvedBranch = resolveSelectedShopBranch(
+      offlineBranchSelection,
+      offlineCustomBranch,
+    );
+
+    if (!identifier) {
+      setErrorMsg('Enter your name, email, or username to sign in offline.');
+      return;
+    }
+    if (!resolvedBranch) {
+      setErrorMsg('Select your shop / branch to continue in offline mode.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const result = await createOrResumeOfflineStaffSession({
+        identifier,
+        fullName: offlineName.trim() || undefined,
+        storeBranch: resolvedBranch,
+        password: loginPassword || undefined,
+      });
+      if (!result.ok) {
+        setErrorMsg(result.message);
+        return;
+      }
+      setRememberedAccounts(getRememberedOfflineAccounts());
+      setOfflinePanelOpen(false);
+      onAuthenticated(null, result.user, {isOfflineSession: true});
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleLoginSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -206,6 +317,12 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
+      if (!isOnline) {
+        setServerUnreachable(true);
+        await attemptOfflineLogin(identifier, loginPassword);
+        return;
+      }
+
       const res = await fetchAuthWithTimeout('/api/auth/login', {
         method: 'POST',
         credentials: 'include',
@@ -215,6 +332,11 @@ export function AuthGate({
           password: loginPassword,
         }),
       });
+      if (res.status >= 502) {
+        setServerUnreachable(true);
+        await attemptOfflineLogin(identifier, loginPassword);
+        return;
+      }
       const {data, nonJson} = await parseJsonResponse<
         Partial<AuthSessionResponse & AuthMessageResponse>
       >(res);
@@ -242,9 +364,14 @@ export function AuthGate({
         return;
       }
       setTrialExpiredPrompt(false);
-      onAuthenticated(data.token, data.user);
+      setServerUnreachable(false);
+      onAuthenticated(data.token, data.user, {
+        isOfflineSession: false,
+        plainPassword: loginPassword,
+      });
     } catch {
-      setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
+      setServerUnreachable(true);
+      await attemptOfflineLogin(identifier, loginPassword);
     } finally {
       setIsSubmitting(false);
     }
@@ -330,8 +457,34 @@ export function AuthGate({
       return;
     }
 
+    const completeOfflineSignup = async () => {
+      const branch = resolvedSignupBranch || 'Head Office';
+      const offlineRes = await createOrResumeOfflineStaffSession({
+        identifier: signupEmail.trim(),
+        fullName: signupName.trim(),
+        storeBranch: branch,
+        password: signupPassword,
+      });
+      if (!offlineRes.ok) {
+        setErrorMsg(offlineRes.message);
+        return;
+      }
+      queueOfflineSignupNotice({
+        fullName: offlineRes.user.fullName,
+        email: offlineRes.user.email,
+        username: offlineRes.user.username,
+        storeBranch: branch,
+      });
+      onAuthenticated(null, offlineRes.user, {isOfflineSession: true});
+    };
+
     setIsSubmitting(true);
     try {
+      if (!isOnline) {
+        setServerUnreachable(true);
+        await completeOfflineSignup();
+        return;
+      }
       const res = await fetchAuthWithTimeout('/api/auth/signup', {
         method: 'POST',
         credentials: 'include',
@@ -344,6 +497,11 @@ export function AuthGate({
           acceptedTrialTerms: true,
         }),
       });
+      if (res.status >= 502) {
+        setServerUnreachable(true);
+        await completeOfflineSignup();
+        return;
+      }
       const {data, nonJson} = await parseJsonResponse<
         Partial<AuthSessionResponse & AuthMessageResponse>
       >(res);
@@ -374,9 +532,13 @@ export function AuthGate({
         );
         return;
       }
-      onAuthenticated(data.token, data.user);
+      onAuthenticated(data.token, data.user, {
+        isOfflineSession: false,
+        plainPassword: signupPassword,
+      });
     } catch {
-      setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
+      setServerUnreachable(true);
+      await completeOfflineSignup();
     } finally {
       setIsSubmitting(false);
     }
@@ -468,7 +630,10 @@ export function AuthGate({
         setErrorMsg(data.message || 'Invalid or expired recovery code.');
         return;
       }
-      onAuthenticated(data.token, data.user);
+      onAuthenticated(data.token, data.user, {
+        isOfflineSession: false,
+        plainPassword: recoverNewPassword,
+      });
     } catch {
       setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
     } finally {
@@ -476,7 +641,8 @@ export function AuthGate({
     }
   };
 
-  const lockAuthViewport = mode === 'login' && !trialExpiredPrompt;
+  const lockAuthViewport =
+    mode === 'login' && !trialExpiredPrompt && !offlinePanelOpen && isOnline && !serverUnreachable;
 
   return (
     <div
@@ -623,89 +789,238 @@ export function AuthGate({
             )}
 
             {mode === 'login' && (
-              <form onSubmit={handleLoginSubmit} className="space-y-2">
-                <div>
-                  <h2 className="font-display text-lg leading-tight font-bold text-slate-900">
-                    Sign In to Demaadi
-                  </h2>
-                  <p className="mt-0.5 text-xs leading-snug text-slate-500">
-                    Sign in with your registered email or username and password.
-                  </p>
-                </div>
+              <div className="space-y-2.5">
+                <form onSubmit={handleLoginSubmit} className="space-y-2">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="font-display text-lg leading-tight font-bold text-slate-900">
+                        Sign In to Demaadi
+                      </h2>
+                      {(!isOnline || serverUnreachable) && (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900 whitespace-nowrap">
+                          <WifiOff className="h-3 w-3" />
+                          <span>Offline Ready</span>
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs leading-snug text-slate-500">
+                      {!isOnline || serverUnreachable
+                        ? 'Sign in with your saved password or continue in Offline Mode.'
+                        : 'Sign in with your registered email or username and password.'}
+                    </p>
+                  </div>
 
-                <div>
-                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
-                    Email or Username
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    autoComplete="username"
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="name@company.com or username"
-                    className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                  />
-                </div>
+                  {rememberedAccounts.length > 0 && (!isOnline || serverUnreachable) && (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-2">
+                      <p className="text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                        Saved Accounts on This Device
+                      </p>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {rememberedAccounts.slice(0, 4).map((acc) => (
+                          <button
+                            key={`${acc.username}-${acc.email}`}
+                            type="button"
+                            onClick={() => {
+                              setLoginEmail(acc.email && !acc.email.endsWith('@offline.demaadi.local') ? acc.email : acc.username);
+                              setOfflineIdentifier(acc.username || acc.email);
+                              setOfflineName(acc.fullName || '');
+                              if (acc.storeBranch) {
+                                setOfflineBranchSelection(acc.storeBranch);
+                              }
+                              setErrorMsg(null);
+                            }}
+                            className="inline-flex max-w-full items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 hover:border-[#C8161D] hover:text-[#C8161D]"
+                          >
+                            <span className="truncate">{acc.fullName || acc.username}</span>
+                            <span className="font-mono text-[11px] font-normal text-slate-500">
+                              @{acc.username}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
-                <div>
-                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
-                    Password
-                  </label>
-                  <div className="flex items-center gap-1.5">
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Email or Username
+                    </label>
                     <input
-                      type={showPassword ? 'text' : 'password'}
+                      type="text"
                       required
-                      autoComplete="current-password"
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      placeholder="Enter password"
-                      className="min-h-10 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      autoComplete="username"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="name@company.com or username"
+                      className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                     />
+                  </div>
+
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Password
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="current-password"
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        placeholder="Enter password"
+                        className="min-h-10 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        title={showPassword ? 'Hide password' : 'Show password'}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D]"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isSubmitting}
+                    className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#EA3829] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-[#D52C1E] disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    <UserCheck className="h-4 w-4" />
+                    <span>
+                      {isSubmitting
+                        ? 'Signing In...'
+                        : !isOnline || serverUnreachable
+                          ? 'Sign In Offline'
+                          : 'Sign In'}
+                    </span>
+                  </button>
+
+                  {(!isOnline || serverUnreachable) && !offlinePanelOpen && (
                     <button
                       type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      title={showPassword ? 'Hide password' : 'Show password'}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D]"
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setOfflineIdentifier((prev) => prev || loginEmail.trim());
+                        setOfflinePanelOpen(true);
+                      }}
+                      className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#0B63B8]/30 bg-[#EAF5FF] px-4 py-2 text-xs font-extrabold text-[#0B4A8A] transition-colors hover:bg-[#DCEEFF] whitespace-nowrap shrink-0"
                     >
-                      {showPassword ? (
-                        <EyeOff className="h-4 w-4" />
-                      ) : (
-                        <Eye className="h-4 w-4" />
-                      )}
+                      <WifiOff className="h-3.5 w-3.5" />
+                      <span>Continue in Offline Mode (Any User)</span>
+                    </button>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs leading-snug">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecoverStep('request');
+                        switchMode('recover');
+                      }}
+                      className="font-semibold text-slate-600 hover:text-[#C8161D] hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setOfflineIdentifier((prev) => prev || loginEmail.trim());
+                        setOfflinePanelOpen((prev) => !prev);
+                      }}
+                      className="font-semibold text-[#0B63B8] hover:underline"
+                    >
+                      {offlinePanelOpen ? 'Hide Offline Access' : 'Offline Mode Sign-In'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchMode('signup')}
+                      className="font-semibold text-[#C8161D] hover:underline"
+                    >
+                      Sign up
                     </button>
                   </div>
-                </div>
+                </form>
 
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#EA3829] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-[#D52C1E] disabled:opacity-60"
-                >
-                  <UserCheck className="h-4 w-4" />
-                  <span>{isSubmitting ? 'Signing In...' : 'Sign In'}</span>
-                </button>
+                {offlinePanelOpen && (
+                  <div className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF]/70 p-3 text-xs space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="font-display text-sm font-bold text-[#082544]">
+                          Offline Mode Access
+                        </p>
+                        <p className="mt-0.5 text-xs leading-snug text-slate-700">
+                          Available to all users. Enter your name or username and shop / branch to
+                          check prices, receive stock, and view reports offline.
+                        </p>
+                      </div>
+                    </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs leading-snug">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRecoverStep('request');
-                      switchMode('recover');
-                    }}
-                    className="font-semibold text-slate-600 hover:text-[#C8161D] hover:underline"
-                  >
-                    Forgot password / Recover?
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => switchMode('signup')}
-                    className="font-semibold text-[#C8161D] hover:underline"
-                  >
-                    Need an account? Sign up
-                  </button>
-                </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Username or Email
+                        </label>
+                        <input
+                          type="text"
+                          value={offlineIdentifier}
+                          onChange={(e) => setOfflineIdentifier(e.target.value)}
+                          placeholder="e.g. kwame or name@company.com"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-[#0B63B8] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Full Name (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={offlineName}
+                          onChange={(e) => setOfflineName(e.target.value)}
+                          placeholder="Staff full name"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-[#0B63B8] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                        Shop / Branch
+                      </label>
+                      <ShopBranchSelect
+                        compact
+                        required
+                        selection={offlineBranchSelection}
+                        customValue={offlineCustomBranch}
+                        extraBranches={authStatus?.availableBranches}
+                        onSelectionChange={(val) => setOfflineBranchSelection(val)}
+                        onCustomValueChange={(val) => {
+                          if (offlineBranchSelection !== CUSTOM_SHOP_SENTINEL) {
+                            setOfflineBranchSelection(CUSTOM_SHOP_SENTINEL);
+                          }
+                          setOfflineCustomBranch(val);
+                        }}
+                        placeholder="Enter your store / branch name"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => void handleOfflinePanelSubmit()}
+                      className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#0B63B8] px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-[#09539B] disabled:opacity-60 whitespace-nowrap shrink-0"
+                    >
+                      <WifiOff className="h-3.5 w-3.5" />
+                      <span>{isSubmitting ? 'Opening Offline Mode...' : 'Enter Offline Mode'}</span>
+                    </button>
+                  </div>
+                )}
 
                 {trialExpiredPrompt && (
                   <div className="mt-2 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-xs">
@@ -735,7 +1050,7 @@ export function AuthGate({
                     </div>
                   </div>
                 )}
-              </form>
+              </div>
             )}
 
             {mode === 'recover' && (

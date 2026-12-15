@@ -18,9 +18,15 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import {AuthGate} from './components/AuthGate.tsx';
+import {AuthGate, type AuthSuccessOptions} from './components/AuthGate.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {apiUrl} from './utils/apiUrl.ts';
+import {
+  clearCachedActiveSession,
+  restoreCachedOfflineSession,
+  saveOfflineActiveSession,
+  saveOnlineAuthSession,
+} from './utils/offlineAuth.ts';
 import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from './utils/textScale.ts';
 import {
   type ScanFeedbackMode,
@@ -78,6 +84,7 @@ import {
   setCatalogAuthCallbacks,
   syncAppUsageWithServer,
   syncBarcodesSnapshot,
+  syncExpiryRegisterSnapshot,
   syncPendingStockReceipts,
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
@@ -174,6 +181,7 @@ export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authStatusLoaded, setAuthStatusLoaded] = useState(false);
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [isOfflineSession, setIsOfflineSession] = useState(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [pendingAdminCount, setPendingAdminCount] = useState(0);
@@ -228,8 +236,9 @@ export default function App() {
   const isApprovedSession = Boolean(
     currentUser &&
       currentUser.status === 'approved' &&
-      authToken,
+      (Boolean(authToken) || isOfflineSession),
   );
+  const effectiveOnline = isOnline && !isOfflineSession;
   const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
 
   useEffect(() => {
@@ -325,6 +334,8 @@ export default function App() {
       authEpochRef.current += 1;
       activeRequestIdRef.current += 1;
       authTokenRef.current = null;
+      clearCachedActiveSession();
+      setIsOfflineSession(false);
       setAuthToken(null);
       setCurrentUser(null);
       setIsScanning(false);
@@ -343,12 +354,29 @@ export default function App() {
     });
   }, [handleUnauthorized]);
 
-  // On page load: check session token in cookie against Redis (/api/auth/session). If found, keep user logged in.
+  // On page load: check session token in cookie against Redis (/api/auth/session).
+  // When offline or server unreachable, restore cached approved offline session seamlessly.
   useEffect(() => {
     let active = true;
     const bootstrapEpoch = authEpochRef.current;
 
     async function checkSessionOnLoad() {
+      const offlineAtBoot = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineAtBoot) {
+        const cached = restoreCachedOfflineSession();
+        if (cached && active && bootstrapEpoch === authEpochRef.current) {
+          hasRecordedSessionUseRef.current = true;
+          authTokenRef.current = null;
+          setAuthToken(null);
+          setIsOfflineSession(true);
+          setCurrentUser(cached.user);
+          setAuthNotice(null);
+          setAuthStatusLoaded(true);
+          void recordLocalAppUse('session', true);
+          return;
+        }
+      }
+
       const [statusResult, sessionRes] = await Promise.all([
         refreshAuthStatus().catch(() => {}),
         fetchWithTimeout(
@@ -375,21 +403,42 @@ export default function App() {
           hasRecordedSessionUseRef.current = true;
           authTokenRef.current = data.token;
           setAuthToken(data.token);
+          setIsOfflineSession(false);
           setCurrentUser(data.user);
           setAuthNotice(null);
           setAuthStatusLoaded(true);
+          void saveOnlineAuthSession(data.user);
           void recordLocalAppUse('session', false);
           return;
         }
-      } else if (sessionRes && sessionRes.status === 403) {
-        const errData = (await sessionRes.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-        if (errData.message) {
-          setAuthNotice(errData.message);
+      } else if (sessionRes && (sessionRes.status === 401 || sessionRes.status === 403)) {
+        // Explicit server rejection (revoked, suspended, or expired) -> clear cached session
+        clearCachedActiveSession();
+        if (sessionRes.status === 403) {
+          const errData = (await sessionRes.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
+          if (errData.message) {
+            setAuthNotice(errData.message);
+          }
+        }
+      } else {
+        // Network error, timeout, or 502/503 server restart -> restore cached offline session for any user
+        const cached = restoreCachedOfflineSession();
+        if (cached && active && bootstrapEpoch === authEpochRef.current) {
+          hasRecordedSessionUseRef.current = true;
+          authTokenRef.current = null;
+          setAuthToken(null);
+          setIsOfflineSession(true);
+          setCurrentUser(cached.user);
+          setAuthNotice(null);
+          setAuthStatusLoaded(true);
+          void recordLocalAppUse('session', true);
+          return;
         }
       }
 
       if (active && bootstrapEpoch === authEpochRef.current) {
         authTokenRef.current = null;
+        setIsOfflineSession(false);
         setAuthToken(null);
         setCurrentUser(null);
         setAuthStatusLoaded(true);
@@ -487,39 +536,92 @@ export default function App() {
       void refreshAuthStatus();
     }
     if (wentOnline && isApprovedSession) {
-      void triggerDailySyncIfDue(false);
-      void syncBarcodesSnapshot();
-      void syncPendingStockReceipts().then(() => {
-        void refreshReceiptSummary();
-      });
-      void syncAppUsageWithServer(true).then(() => getDatabaseStats().then(setDbStats).catch(() => {}));
+      const runReconnectSync = async () => {
+        if (isOfflineSession && !authTokenRef.current) {
+          try {
+            const sessionRes = await fetchWithTimeout(
+              '/api/auth/session',
+              {method: 'GET', credentials: 'include'},
+              5000,
+            );
+            if (sessionRes.ok) {
+              const data = (await sessionRes.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
+              if (data.token && data.user && data.user.status === 'approved') {
+                authTokenRef.current = data.token;
+                setAuthToken(data.token);
+                setCurrentUser(data.user);
+                setIsOfflineSession(false);
+                void saveOnlineAuthSession(data.user);
+              }
+            }
+          } catch {
+            // Remain safely in offline session if server is still unreachable
+          }
+        }
+        if (authTokenRef.current) {
+          void triggerDailySyncIfDue(false);
+          void syncBarcodesSnapshot();
+          void syncPendingStockReceipts().then(() => {
+            void refreshReceiptSummary();
+          });
+          void syncAppUsageWithServer(true).then(() =>
+            getDatabaseStats().then(setDbStats).catch(() => {}),
+          );
+          void fetchExpiryRegisterSummary(true).then((summary) => {
+            if (summary?.available && !summary.syncedOffline) {
+              void syncExpiryRegisterSnapshot().then(() => refreshReceiptSummary());
+            }
+          });
+        }
+      };
+      void runReconnectSync();
     }
   }, [
     isOnline,
     isApprovedSession,
+    isOfflineSession,
     refreshAuthStatus,
     triggerDailySyncIfDue,
     refreshReceiptSummary,
   ]);
 
-  const handleAuthenticated = useCallback((token: string | null, user: AuthUser) => {
-    authEpochRef.current += 1;
-    hasRecordedSessionUseRef.current = true;
-    authTokenRef.current = token;
-    setAuthToken(token);
-    setCurrentUser(user);
-    setAuthNotice(null);
-    setActivePanel('home');
-    void recordLocalAppUse('session', false);
-  }, []);
+  const handleAuthenticated = useCallback(
+    (token: string | null, user: AuthUser, options?: AuthSuccessOptions) => {
+      authEpochRef.current += 1;
+      hasRecordedSessionUseRef.current = true;
+      const offline = Boolean(options?.isOfflineSession || !token);
+      authTokenRef.current = offline ? null : token;
+      setAuthToken(offline ? null : token);
+      setIsOfflineSession(offline);
+      setCurrentUser(user);
+      setAuthNotice(null);
+      setActivePanel('home');
+      if (offline) {
+        saveOfflineActiveSession(user);
+      } else {
+        void saveOnlineAuthSession(user, options?.plainPassword);
+      }
+      void recordLocalAppUse('session', offline);
+    },
+    [],
+  );
 
-  const handleUserUpdated = useCallback((updatedUser: AuthUser, nextToken?: string) => {
-    setCurrentUser(updatedUser);
-    if (nextToken) {
-      authTokenRef.current = nextToken;
-      setAuthToken(nextToken);
-    }
-  }, []);
+  const handleUserUpdated = useCallback(
+    (updatedUser: AuthUser, nextToken?: string, updatedPassword?: string) => {
+      setCurrentUser(updatedUser);
+      if (nextToken) {
+        authTokenRef.current = nextToken;
+        setAuthToken(nextToken);
+        setIsOfflineSession(false);
+        void saveOnlineAuthSession(updatedUser, updatedPassword);
+      } else if (isOfflineSession) {
+        saveOfflineActiveSession(updatedUser);
+      } else {
+        void saveOnlineAuthSession(updatedUser, updatedPassword);
+      }
+    },
+    [isOfflineSession],
+  );
 
   const handleLogout = useCallback(async () => {
     const tokenToRevoke = authTokenRef.current;
@@ -527,6 +629,8 @@ export default function App() {
     activeRequestIdRef.current += 1;
     hasRecordedSessionUseRef.current = false;
     authTokenRef.current = null;
+    clearCachedActiveSession();
+    setIsOfflineSession(false);
     setAuthToken(null);
     setCurrentUser(null);
     setIsScanning(false);
@@ -696,6 +800,14 @@ export default function App() {
         if (navigator.onLine && authTokenRef.current) {
           await syncAppUsageWithServer(true);
           await syncBarcodesSnapshot();
+          const expirySummary = await fetchExpiryRegisterSummary(true).catch(() => null);
+          if (expirySummary?.available && !expirySummary.syncedOffline) {
+            void syncExpiryRegisterSnapshot().then((res) => {
+              if (res.ok && active) {
+                setExpiryRegisterCount(res.count);
+              }
+            });
+          }
         }
         const initialStats = await getDatabaseStats();
         if (active) {
@@ -1241,73 +1353,73 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-            {/* Offline Mode Indicator + Database Icon (Active ONLY for Admin) */}
+            {/* Offline Mode Indicator (Available to ALL users) + Database Icon (Admin) */}
             {(() => {
               const isAdmin = currentUser.role === 'admin';
-              return (
+              if (!effectiveOnline) {
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsScanning(false);
+                      setActivePanel((prev) =>
+                        isAdmin
+                          ? prev === 'database'
+                            ? 'home'
+                            : 'database'
+                          : prev === 'profile'
+                            ? 'home'
+                            : 'profile',
+                      );
+                    }}
+                    aria-label="Offline mode active — view offline database status"
+                    title="Offline mode active — local database & offline reports ready"
+                    className="flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#040D1E]/45 px-2.5 text-[#FCD223] transition-colors hover:bg-[#040D1E]/65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3"
+                  >
+                    <WifiOff className="h-4 w-4 shrink-0" />
+                    <span className="text-xs font-bold whitespace-nowrap">Offline</span>
+                  </button>
+                );
+              }
+              return isAdmin ? (
                 <button
                   type="button"
-                  disabled={!isAdmin}
-                  aria-disabled={!isAdmin}
                   onClick={() => {
-                    if (!isAdmin) return;
                     setIsScanning(false);
                     setActivePanel((prev) => (prev === 'database' ? 'home' : 'database'));
                   }}
                   aria-label={
-                    !isAdmin
-                      ? !isOnline
-                        ? 'Offline mode active — database icon restricted to admin'
-                        : isSyncing
-                          ? 'Daily sync running — database icon restricted to admin'
-                          : 'Database icon active only for admin'
-                      : !isOnline
-                        ? 'Offline mode active — open internal database'
-                        : isSyncing
-                          ? 'Syncing catalog — view database'
-                          : 'Open internal database and recent scans'
+                    isSyncing
+                      ? 'Syncing catalog — view database'
+                      : 'Open internal database and recent scans'
                   }
                   title={
-                    !isAdmin
-                      ? !isOnline
-                        ? 'Offline mode active (database access for admin only)'
-                        : isSyncing
-                          ? 'Daily sync in progress (database access for admin only)'
-                          : 'Database access active only for admin'
-                      : !isOnline
-                        ? 'Offline mode — using stored database'
-                        : isSyncing
-                          ? 'Updating database from live catalog server'
-                          : 'Database & recent scans'
+                    isSyncing
+                      ? 'Updating database from live catalog server'
+                      : 'Database & recent scans'
                   }
                   className={`flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3 ${
-                    !isAdmin
-                      ? `cursor-not-allowed ${
-                          !isOnline
-                            ? 'bg-[#040D1E]/45 text-[#FCD223]'
-                            : isSyncing
-                              ? 'bg-white/15 text-white/90'
-                              : 'text-white/40 opacity-60'
-                        }`
-                      : !isOnline
-                        ? 'bg-[#040D1E]/35 text-[#FCD223] hover:bg-[#040D1E]/50'
-                        : activePanel === 'database'
-                          ? 'bg-white/25 text-white'
-                          : 'text-white hover:bg-white/15'
+                    isSyncing
+                      ? 'bg-white/15 text-white'
+                      : activePanel === 'database'
+                        ? 'bg-white/25 text-white'
+                        : 'text-white hover:bg-white/15'
                   }`}
                 >
-                  {!isOnline ? (
-                    <>
-                      <WifiOff className="h-4 w-4 shrink-0" />
-                      <span className="hidden text-xs font-bold sm:inline">Offline</span>
-                    </>
-                  ) : isSyncing ? (
+                  {isSyncing ? (
                     <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
                   ) : (
                     <Database className="h-4 w-4 shrink-0" />
                   )}
                 </button>
-              );
+              ) : isSyncing ? (
+                <span
+                  title="Syncing offline catalog in background"
+                  className="flex h-8 shrink-0 items-center justify-center rounded-full bg-white/15 px-2 text-white sm:h-10 sm:px-3"
+                >
+                  <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+                </span>
+              ) : null;
             })()}
 
             {/* Admin User Control Button (Admins only) */}
@@ -1568,7 +1680,7 @@ export default function App() {
             <div className="mx-auto h-full w-full max-w-6xl overflow-hidden">
               <LandingHome
                 user={currentUser}
-                isOnline={isOnline}
+                isOnline={effectiveOnline}
                 textScale={textScale}
                 receiptsCount={receiptSummary.total}
                 expiryRegisterCount={expiryRegisterCount}
@@ -1604,7 +1716,7 @@ export default function App() {
             <div className="mx-auto w-full max-w-6xl overflow-visible">
               <StockReceivingPanel
                 user={currentUser}
-                isOnline={isOnline}
+                isOnline={effectiveOnline}
                 textScale={textScale}
                 feedbackMode={feedbackMode}
                 onFeedbackModeChange={(mode) => {
@@ -1631,7 +1743,7 @@ export default function App() {
             <div className="mx-auto w-full max-w-6xl overflow-visible">
               <StockReportsPanel
                 user={currentUser}
-                isOnline={isOnline}
+                isOnline={effectiveOnline}
                 initialTab={reportInitialTab}
                 initialExpiryPreset={reportPreset}
                 initialPresetNonce={reportPresetNonce}
@@ -1643,7 +1755,7 @@ export default function App() {
                 entries={history}
                 dbStats={dbStats}
                 isSyncing={isSyncing}
-                isOnline={isOnline}
+                isOnline={effectiveOnline}
                 onSyncNow={() => void handleManualSync()}
                 onSelectEntry={(selectedBarcode) => {
                   setActivePanel('scanner');
@@ -1668,8 +1780,8 @@ export default function App() {
               <ProfileView
                 user={currentUser}
                 authToken={authToken}
-                isOnline={isOnline}
-                isOfflineSession={false}
+                isOnline={effectiveOnline}
+                isOfflineSession={isOfflineSession}
                 envAdminOverride={Boolean(authStatus?.envAdminOverride)}
                 defaultAdminUsername={authStatus?.defaultAdminUsername}
                 dbStats={dbStats}
@@ -1689,7 +1801,7 @@ export default function App() {
               <AdminUsersPanel
                 authToken={authToken}
                 currentUser={currentUser}
-                isOnline={isOnline}
+                isOnline={effectiveOnline}
                 onPendingCountChange={setPendingAdminCount}
               />
             </div>
@@ -1747,7 +1859,7 @@ export default function App() {
                 <PriceDisplayCard
                   barcode={barcode}
                   isLoading={isLoading}
-                  isOnline={isOnline}
+                  isOnline={effectiveOnline}
                   result={lookupResult}
                   textScale={textScale}
                   pendingScannedBarcode={pendingScannedBarcode}
