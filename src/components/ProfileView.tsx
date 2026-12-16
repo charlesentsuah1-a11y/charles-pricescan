@@ -21,6 +21,12 @@ import {
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {getScopedShopReportsData} from '../db/catalogDb.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
+import {
+  changeMomoPassword,
+  formatReadableDate,
+  momoUserToAuthUser,
+  updateMomoProfile,
+} from '../utils/momoSubscription.ts';
 import {DEFAULT_TEXT_SCALE_INDEX, TEXT_SCALE_STEPS} from '../utils/textScale.ts';
 import type {
   AuthMessageResponse,
@@ -42,6 +48,7 @@ interface ProfileViewProps {
   onScaleIndexChange: (nextIndex: number) => void;
   onUserUpdated: (user: AuthUser, nextToken?: string, updatedPassword?: string) => void;
   onSelectCode?: (code: string) => void;
+  onOpenSubscription?: () => void;
   onLogout: () => void;
 }
 
@@ -59,6 +66,7 @@ export function ProfileView({
   onScaleIndexChange,
   onUserUpdated,
   onSelectCode,
+  onOpenSubscription,
   onLogout,
 }: ProfileViewProps) {
   const [activeTab, setActiveTab] = useState<ProfileTab>('account');
@@ -100,6 +108,20 @@ export function ProfileView({
     setProfileMsg(null);
     setProfileErr(null);
 
+    if (!authToken && user.phoneNumber) {
+      const localRes = updateMomoProfile({
+        phoneNumber: user.phoneNumber,
+        fullName,
+      });
+      if (!localRes.ok) {
+        setProfileErr(localRes.message);
+        return;
+      }
+      onUserUpdated(momoUserToAuthUser(localRes.user));
+      setProfileMsg('Profile details saved.');
+      return;
+    }
+
     setProfileSaving(true);
 
     try {
@@ -140,6 +162,32 @@ export function ProfileView({
     e.preventDefault();
     setPasswordMsg(null);
     setPasswordErr(null);
+
+    if (!authToken && user.phoneNumber) {
+      if (newPassword.length < 4) {
+        setPasswordErr('New password must be at least 4 characters.');
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        setPasswordErr('New passwords do not match.');
+        return;
+      }
+      const localRes = changeMomoPassword({
+        phoneNumber: user.phoneNumber,
+        currentPassword,
+        newPassword,
+      });
+      if (!localRes.ok) {
+        setPasswordErr(localRes.message);
+        return;
+      }
+      onUserUpdated(momoUserToAuthUser(localRes.user));
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordMsg('Password updated cleanly.');
+      return;
+    }
 
     if (newPassword.length < 8) {
       setPasswordErr('New password must be at least 8 characters.');
@@ -225,9 +273,19 @@ export function ProfileView({
               {user.fullName || user.username}
             </h2>
             <p className="truncate text-xs text-slate-500">
-              <span className="font-mono font-semibold text-slate-700">@{user.username}</span>
+              <span className="font-mono font-semibold text-slate-700">
+                {user.phoneNumber || `@${user.username}`}
+              </span>
               {' · '}
-              <span>{user.role === 'admin' ? 'Administrator' : 'Approved Staff'}</span>
+              <span>
+                {user.phoneNumber
+                  ? user.subscriptionStatus === 'active'
+                    ? `Subscribed${user.momoNetwork ? ` · ${user.momoNetwork}` : ''}`
+                    : 'Mobile Money Account'
+                  : user.role === 'admin'
+                    ? 'Administrator'
+                    : 'Approved Staff'}
+              </span>
               {user.storeBranch ? ` · ${user.storeBranch}` : ''}
               {isOfflineSession || !isOnline ? ' · Offline Mode' : ''}
             </p>
@@ -425,31 +483,42 @@ export function ProfileView({
             </div>
           </div>
 
-          {/* Subscription / 30-Day Free Trial Status */}
+          {/* Subscription / Trial Access Plan */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
             <div>
               <p className="text-xs font-extrabold text-slate-500 uppercase">
-                Access Plan
+                Subscription Plan
               </p>
               <p className="mt-0.5 text-xs font-bold text-slate-900">
-                {user.subscriptionStatus === 'trial'
-                  ? `Trial Version${
-                      typeof user.trialDaysRemaining === 'number'
-                        ? ` · ${user.trialDaysRemaining} day${user.trialDaysRemaining === 1 ? '' : 's'} remaining`
-                        : ''
-                    }`
-                  : user.subscriptionStatus === 'active'
-                    ? 'Paid Subscription · Full Access Active'
+                {user.subscriptionStatus === 'active' && user.subscriptionEndDate
+                  ? `Subscribed until ${formatReadableDate(user.subscriptionEndDate)}`
+                  : user.subscriptionStatus === 'trial'
+                    ? `30-Day Free Trial${
+                        typeof user.trialDaysRemaining === 'number'
+                          ? ` · ${user.trialDaysRemaining} ${user.trialDaysRemaining === 1 ? 'day' : 'days'} left`
+                          : ''
+                      }`
                     : user.subscriptionStatus === 'expired'
-                      ? 'Trial Version Expired · Subscription Payment Required'
-                      : 'Standard Authorized Access'}
+                      ? 'Subscription Payment Required'
+                      : 'Active Account'}
               </p>
             </div>
-            {user.subscriptionStatus === 'trial' && user.trialExpiresAt && (
-              <p className="font-mono text-xs font-semibold text-slate-600">
-                Ends {new Date(user.trialExpiresAt).toLocaleDateString()}
-              </p>
-            )}
+            <div className="flex items-center gap-2">
+              {user.subscriptionStatus === 'trial' && (user.trialEndDate || user.trialExpiresAt) && (
+                <p className="font-mono text-xs font-semibold text-slate-600">
+                  Ends {formatReadableDate(user.trialEndDate || user.trialExpiresAt || '')}
+                </p>
+              )}
+              {onOpenSubscription && (
+                <button
+                  type="button"
+                  onClick={onOpenSubscription}
+                  className="inline-flex min-h-8 items-center rounded-lg bg-[#0F8A4B] px-3 py-1 text-xs font-bold text-white hover:bg-[#0B6938]"
+                >
+                  {user.subscriptionStatus === 'active' ? 'Renew Subscription' : 'Subscribe (10 GHS)'}
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Local App Storage + Mobile Sign Out */}
@@ -635,7 +704,7 @@ export function ProfileView({
 
               <button
                 type="submit"
-                disabled={profileSaving || !isOnline || !authToken}
+                disabled={profileSaving || ((!isOnline || !authToken) && !user.phoneNumber)}
                 className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#040D1E] px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 sm:w-auto"
               >
                 <Save className="h-3.5 w-3.5" />
@@ -704,13 +773,13 @@ export function ProfileView({
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
                     <label className="mb-0.5 block text-xs font-bold text-slate-700">
-                      New (min 8)
+                      New ({!authToken && user.phoneNumber ? 'min 4' : 'min 8'})
                     </label>
                     <div className="flex items-center gap-1.5">
                       <input
                         type={showPasswords ? 'text' : 'password'}
                         required
-                        minLength={8}
+                        minLength={!authToken && user.phoneNumber ? 4 : 8}
                         value={newPassword}
                         onChange={(e) => setNewPassword(e.target.value)}
                         placeholder="New password"
@@ -740,7 +809,7 @@ export function ProfileView({
                       <input
                         type={showPasswords ? 'text' : 'password'}
                         required
-                        minLength={8}
+                        minLength={!authToken && user.phoneNumber ? 4 : 8}
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         placeholder="Confirm"
@@ -765,7 +834,7 @@ export function ProfileView({
 
                 <button
                   type="submit"
-                  disabled={passwordSaving || !isOnline || !authToken}
+                  disabled={passwordSaving || ((!isOnline || !authToken) && !user.phoneNumber)}
                   className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-50 sm:w-auto"
                 >
                   <KeyRound className="h-3.5 w-3.5" />

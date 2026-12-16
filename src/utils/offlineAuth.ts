@@ -4,6 +4,8 @@ import type {AuthUser, RememberedAuthSummary, UserRole, UserStatus} from '../typ
 const OFFLINE_ACCOUNTS_STORAGE_KEY = 'demaadi_offline_accounts_v1';
 const ACTIVE_SESSION_STORAGE_KEY = 'demaadi_active_offline_session_v1';
 const OFFLINE_PENDING_SIGNUPS_KEY = 'demaadi_offline_pending_signups_v1';
+const REMEMBERED_CREDENTIALS_KEY = 'demaadi_remembered_credentials_v1';
+const LAST_AUTH_IDENTIFIER_KEY = 'demaadi_last_auth_identifier_v1';
 
 const PBKDF2_ITERATIONS = 100_000;
 const FALLBACK_SHA256_ITERATIONS = 1_500;
@@ -353,7 +355,8 @@ function matchAccountIndex(accounts: OfflineAccountRecord[], identifier: string)
       normalizeAuthIdentifier(rec.email) === norm ||
       normalizeAuthIdentifier(rec.username) === norm ||
       normalizeAuthIdentifier(rec.userSnapshot.email) === norm ||
-      normalizeAuthIdentifier(rec.userSnapshot.username) === norm,
+      normalizeAuthIdentifier(rec.userSnapshot.username) === norm ||
+      normalizeAuthIdentifier(rec.userSnapshot.phoneNumber) === norm,
   );
 }
 
@@ -739,3 +742,172 @@ export function getPendingOfflineSignups(): PendingOfflineSignup[] {
     return [];
   }
 }
+
+export interface RememberedCredentialRecord {
+  identifier: string;
+  username: string;
+  email: string;
+  fullName: string;
+  storeBranch?: string;
+  role: UserRole;
+  savedCredential?: string;
+  hasSavedPassword: boolean;
+  lastSignedInAt: string;
+}
+
+function encodeCredentialValue(raw: string): string {
+  try {
+    const bytes = new TextEncoder().encode(raw);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+  } catch {
+    return raw;
+  }
+}
+
+function decodeCredentialValue(encoded: string): string {
+  try {
+    const binary = atob(encoded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return encoded;
+  }
+}
+
+function readRememberedCredentialRecords(): RememberedCredentialRecord[] {
+  const raw = safeReadStorage(REMEMBERED_CREDENTIALS_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (rec): rec is RememberedCredentialRecord =>
+        Boolean(
+          rec &&
+            typeof rec === 'object' &&
+            typeof (rec as RememberedCredentialRecord).username === 'string',
+        ),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeRememberedCredentialRecords(records: RememberedCredentialRecord[]): void {
+  const sorted = [...records]
+    .sort((a, b) => Date.parse(b.lastSignedInAt || '') - Date.parse(a.lastSignedInAt || ''))
+    .slice(0, MAX_REMEMBERED_ACCOUNTS);
+  safeWriteStorage(REMEMBERED_CREDENTIALS_KEY, JSON.stringify(sorted));
+}
+
+export function saveLastUsedAuthIdentifier(identifier: string): void {
+  const clean = identifier.trim();
+  if (clean) {
+    safeWriteStorage(LAST_AUTH_IDENTIFIER_KEY, clean);
+  }
+}
+
+export function getLastUsedAuthIdentifier(): string {
+  return safeReadStorage(LAST_AUTH_IDENTIFIER_KEY) || '';
+}
+
+export function saveRememberedCredential(input: {
+  user: Pick<AuthUser, 'username' | 'email' | 'fullName' | 'storeBranch' | 'role'>;
+  identifier?: string;
+  password?: string;
+  rememberPassword: boolean;
+}): void {
+  const preferredId = (input.identifier || input.user.username || input.user.email).trim();
+  saveLastUsedAuthIdentifier(preferredId);
+
+  const records = readRememberedCredentialRecords();
+  const normUsername = normalizeAuthIdentifier(input.user.username);
+  const normEmail = normalizeAuthIdentifier(input.user.email);
+  const idx = records.findIndex(
+    (rec) =>
+      normalizeAuthIdentifier(rec.username) === normUsername ||
+      normalizeAuthIdentifier(rec.email) === normEmail,
+  );
+  const existing = idx >= 0 ? records[idx] : undefined;
+  const now = new Date().toISOString();
+
+  const nextSavedCredential = input.rememberPassword
+    ? input.password
+      ? encodeCredentialValue(input.password)
+      : existing?.savedCredential
+    : undefined;
+
+  const entry: RememberedCredentialRecord = {
+    identifier: preferredId,
+    username: input.user.username,
+    email: input.user.email,
+    fullName: input.user.fullName || input.user.username,
+    storeBranch: input.user.storeBranch,
+    role: input.user.role,
+    savedCredential: nextSavedCredential,
+    hasSavedPassword: Boolean(nextSavedCredential),
+    lastSignedInAt: now,
+  };
+
+  if (idx >= 0) {
+    records[idx] = entry;
+  } else {
+    records.unshift(entry);
+  }
+  writeRememberedCredentialRecords(records);
+}
+
+export function getRememberedCredentials(): RememberedCredentialRecord[] {
+  return readRememberedCredentialRecords().sort(
+    (a, b) => Date.parse(b.lastSignedInAt || '') - Date.parse(a.lastSignedInAt || ''),
+  );
+}
+
+export function getSavedPasswordForIdentifier(identifier: string): string | null {
+  const norm = normalizeAuthIdentifier(identifier);
+  if (!norm) return null;
+  const records = readRememberedCredentialRecords();
+  const found = records.find(
+    (rec) =>
+      normalizeAuthIdentifier(rec.identifier) === norm ||
+      normalizeAuthIdentifier(rec.username) === norm ||
+      normalizeAuthIdentifier(rec.email) === norm,
+  );
+  if (!found?.savedCredential) {
+    return null;
+  }
+  return decodeCredentialValue(found.savedCredential);
+}
+
+export function forgetRememberedAccount(identifier: string): void {
+  const norm = normalizeAuthIdentifier(identifier);
+  if (!norm) return;
+
+  const creds = readRememberedCredentialRecords().filter(
+    (rec) =>
+      normalizeAuthIdentifier(rec.identifier) !== norm &&
+      normalizeAuthIdentifier(rec.username) !== norm &&
+      normalizeAuthIdentifier(rec.email) !== norm,
+  );
+  writeRememberedCredentialRecords(creds);
+
+  const accounts = readOfflineAccounts().filter(
+    (rec) =>
+      normalizeAuthIdentifier(rec.username) !== norm &&
+      normalizeAuthIdentifier(rec.email) !== norm &&
+      normalizeAuthIdentifier(rec.userSnapshot.phoneNumber) !== norm,
+  );
+  writeOfflineAccounts(accounts);
+
+  if (normalizeAuthIdentifier(getLastUsedAuthIdentifier()) === norm) {
+    safeRemoveStorage(LAST_AUTH_IDENTIFIER_KEY);
+  }
+}
+

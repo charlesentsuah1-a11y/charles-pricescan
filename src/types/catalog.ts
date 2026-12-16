@@ -191,6 +191,14 @@ export interface AuthUser {
   subscriptionPaymentRequested?: boolean;
   subscriptionPaymentRef?: string;
   subscriptionPaymentRequestedAt?: string;
+  phoneNumber?: string;
+  signupDate?: string;
+  trialEndDate?: string;
+  subscriptionStartDate?: string | null;
+  subscriptionEndDate?: string | null;
+  momoPaymentNumber?: string;
+  momoNetwork?: 'MTN' | 'Telecel' | 'AT';
+  paystackReference?: string;
 }
 
 export interface AuthStatusResponse {

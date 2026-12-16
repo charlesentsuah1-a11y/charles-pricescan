@@ -489,15 +489,6 @@ export function createAuthRouter(): express.Router {
       const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
       const rawBranch = typeof body.storeBranch === 'string' ? body.storeBranch.trim() : '';
 
-      if (body.acceptedTrialTerms !== true) {
-        res.status(400).json({
-          ok: false,
-          message:
-            'You must accept the Trial Version terms and conditions before completing registration.',
-        } satisfies AuthMessageResponse);
-        return;
-      }
-
       if (!email || !EMAIL_PATTERN.test(email)) {
         res.status(400).json({
           ok: false,
@@ -514,10 +505,10 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (password.length < 8 || password.length > 128) {
+      if (password.length < 4 || password.length > 128) {
         res.status(400).json({
           ok: false,
-          message: 'Password must be between 8 and 128 characters.',
+          message: 'Password must be between 4 and 128 characters.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -537,7 +528,7 @@ export function createAuthRouter(): express.Router {
       );
       const isBootstrapAdmin = allUsers.length === 0 && !hasApprovedAdmin;
       const role: UserRole = isBootstrapAdmin ? 'admin' : 'user';
-      const status: UserStatus = isBootstrapAdmin ? 'approved' : 'pending';
+      const status: UserStatus = 'approved';
       const username = await resolveUniqueUsername(email, rawUsername);
       const storeBranch = rawBranch ? await registerKnownBranch(rawBranch) : undefined;
       const nowMs = Date.now();
@@ -556,10 +547,10 @@ export function createAuthRouter(): express.Router {
         status,
         createdAt: now,
         updatedAt: now,
-        lastLoginAt: status === 'approved' ? now : undefined,
-        lastUsedAt: status === 'approved' ? now : undefined,
-        signInCount: status === 'approved' ? 1 : 0,
-        useCount: status === 'approved' ? 1 : 0,
+        lastLoginAt: now,
+        lastUsedAt: now,
+        signInCount: 1,
+        useCount: 1,
         trialTermsAcceptedAt: now,
         subscriptionStatus: isBootstrapAdmin ? 'exempt' : 'trial',
         trialStartedAt: isBootstrapAdmin ? undefined : now,
@@ -568,17 +559,6 @@ export function createAuthRouter(): express.Router {
 
       const savedUser = await saveNewUser(newUser);
       await recordConnectedDeviceInRedis(extractClientDeviceInfo(req), savedUser);
-
-      if (savedUser.status !== 'approved') {
-        res.status(201).json({
-          ok: true,
-          status: savedUser.status,
-          user: toPublicUser(savedUser),
-          message:
-            'Trial Version registration submitted for system administrator approval. You will receive full access once approved.',
-        } satisfies AuthMessageResponse);
-        return;
-      }
 
       const {token, expiresAt} = await createSession(savedUser.email);
       await recordAppUsageEvent(savedUser.email, 'signin', 1, 0);
