@@ -21,12 +21,7 @@ import {
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {getScopedShopReportsData} from '../db/catalogDb.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
-import {
-  changeMomoPassword,
-  formatReadableDate,
-  momoUserToAuthUser,
-  updateMomoProfile,
-} from '../utils/momoSubscription.ts';
+import {formatReadableDate} from '../utils/momoSubscription.ts';
 import {DEFAULT_TEXT_SCALE_INDEX, TEXT_SCALE_STEPS} from '../utils/textScale.ts';
 import type {
   AuthMessageResponse,
@@ -108,20 +103,6 @@ export function ProfileView({
     setProfileMsg(null);
     setProfileErr(null);
 
-    if (!authToken && user.phoneNumber) {
-      const localRes = updateMomoProfile({
-        phoneNumber: user.phoneNumber,
-        fullName,
-      });
-      if (!localRes.ok) {
-        setProfileErr(localRes.message);
-        return;
-      }
-      onUserUpdated(momoUserToAuthUser(localRes.user));
-      setProfileMsg('Profile details saved.');
-      return;
-    }
-
     setProfileSaving(true);
 
     try {
@@ -162,32 +143,6 @@ export function ProfileView({
     e.preventDefault();
     setPasswordMsg(null);
     setPasswordErr(null);
-
-    if (!authToken && user.phoneNumber) {
-      if (newPassword.length < 4) {
-        setPasswordErr('New password must be at least 4 characters.');
-        return;
-      }
-      if (newPassword !== confirmPassword) {
-        setPasswordErr('New passwords do not match.');
-        return;
-      }
-      const localRes = changeMomoPassword({
-        phoneNumber: user.phoneNumber,
-        currentPassword,
-        newPassword,
-      });
-      if (!localRes.ok) {
-        setPasswordErr(localRes.message);
-        return;
-      }
-      onUserUpdated(momoUserToAuthUser(localRes.user));
-      setCurrentPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-      setPasswordMsg('Password updated cleanly.');
-      return;
-    }
 
     if (newPassword.length < 8) {
       setPasswordErr('New password must be at least 8 characters.');
@@ -278,13 +233,9 @@ export function ProfileView({
               </span>
               {' · '}
               <span>
-                {user.phoneNumber
-                  ? user.subscriptionStatus === 'active'
-                    ? `Subscribed${user.momoNetwork ? ` · ${user.momoNetwork}` : ''}`
-                    : 'Mobile Money Account'
-                  : user.role === 'admin'
-                    ? 'Administrator'
-                    : 'Approved Staff'}
+                {user.subscriptionStatus === 'active'
+                  ? `Subscribed${user.momoNetwork ? ` · ${user.momoNetwork}` : ''}`
+                  : 'Mobile Money Account'}
               </span>
               {user.storeBranch ? ` · ${user.storeBranch}` : ''}
               {isOfflineSession || !isOnline ? ' · Offline Mode' : ''}
@@ -704,7 +655,7 @@ export function ProfileView({
 
               <button
                 type="submit"
-                disabled={profileSaving || ((!isOnline || !authToken) && !user.phoneNumber)}
+                disabled={profileSaving || !isOnline || !authToken}
                 className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#040D1E] px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 sm:w-auto"
               >
                 <Save className="h-3.5 w-3.5" />
@@ -773,13 +724,13 @@ export function ProfileView({
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
                     <label className="mb-0.5 block text-xs font-bold text-slate-700">
-                      New ({!authToken && user.phoneNumber ? 'min 4' : 'min 8'})
+                      New (min 8)
                     </label>
                     <div className="flex items-center gap-1.5">
                       <input
                         type={showPasswords ? 'text' : 'password'}
                         required
-                        minLength={!authToken && user.phoneNumber ? 4 : 8}
+                        minLength={8}
                         value={newPassword}
                         onChange={(e) => setNewPassword(e.target.value)}
                         placeholder="New password"
@@ -809,7 +760,7 @@ export function ProfileView({
                       <input
                         type={showPasswords ? 'text' : 'password'}
                         required
-                        minLength={!authToken && user.phoneNumber ? 4 : 8}
+                        minLength={8}
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         placeholder="Confirm"
@@ -834,7 +785,7 @@ export function ProfileView({
 
                 <button
                   type="submit"
-                  disabled={passwordSaving || ((!isOnline || !authToken) && !user.phoneNumber)}
+                  disabled={passwordSaving || !isOnline || !authToken}
                   className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-50 sm:w-auto"
                 >
                   <KeyRound className="h-3.5 w-3.5" />

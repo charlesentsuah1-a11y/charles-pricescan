@@ -100,8 +100,7 @@ export function StockReceivingPanel({
   onReceiptsChanged,
 }: StockReceivingPanelProps) {
   const isAdmin = user.role === 'admin';
-  const effectiveStoreBranch =
-    (user.storeBranch || '').trim() || (isAdmin ? 'Head Office' : 'Main Store');
+  const effectiveStoreBranch = (user.storeBranch || '').trim() || (isAdmin ? 'Head Office' : '');
   const hasStoreAssigned = Boolean(effectiveStoreBranch);
 
   const [subView, setSubView] = useState<ReceivingSubView>('entry');

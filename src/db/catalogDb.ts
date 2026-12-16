@@ -129,7 +129,6 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
   });
 
   if (
-    tokenUsed &&
     !skipUnauthorizedRedirect &&
     (response.status === 401 || response.status === 403) &&
     unauthorizedHandler
@@ -1331,7 +1330,7 @@ export async function getScopedShopReportsData(
   isOnline: boolean,
   requestedBranch?: string,
 ): Promise<ShopReportsResponse | null> {
-  if (!isOnline || !authTokenGetter()) {
+  if (!isOnline) {
     return null;
   }
   try {
@@ -1595,9 +1594,6 @@ export async function runDailyDatabaseSync(
 // --- Upstash Redis App Data & Scan History API Clients ---
 
 export async function fetchScanHistoryFromRedis(): Promise<ScanHistoryEntry[]> {
-  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-    return [];
-  }
   try {
     const res = await authedFetch('/api/catalog/history', {
       skipUnauthorizedRedirect: true,
@@ -1613,9 +1609,6 @@ export async function fetchScanHistoryFromRedis(): Promise<ScanHistoryEntry[]> {
 export async function saveScanHistoryToRedis(
   entry: ScanHistoryEntry,
 ): Promise<ScanHistoryEntry[] | null> {
-  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-    return null;
-  }
   try {
     const res = await authedFetch('/api/catalog/history', {
       method: 'POST',
@@ -1632,9 +1625,6 @@ export async function saveScanHistoryToRedis(
 }
 
 export async function clearScanHistoryInRedis(): Promise<boolean> {
-  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-    return false;
-  }
   try {
     const res = await authedFetch('/api/catalog/history', {
       method: 'DELETE',
@@ -1657,9 +1647,6 @@ export async function fetchCollectionsSummaryFromRedis(): Promise<
     staff: 0,
     officers: 0,
   };
-  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-    return empty;
-  }
   try {
     const res = await authedFetch('/api/data/summary', {skipUnauthorizedRedirect: true});
     if (!res.ok) return empty;
