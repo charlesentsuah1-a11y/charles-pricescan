@@ -100,7 +100,6 @@ import {
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
 import type {
-  AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
@@ -353,6 +352,11 @@ export default function App() {
       authEpochRef.current += 1;
       activeRequestIdRef.current += 1;
       authTokenRef.current = null;
+      try {
+        window.localStorage.removeItem('demaadi_has_online_session_v1');
+      } catch {
+        // Ignore storage failures
+      }
       clearCachedActiveSession();
       setIsOfflineSession(false);
       setAuthToken(null);
@@ -402,7 +406,7 @@ export default function App() {
     };
   }, []);
 
-  // On page load: check localStorage MTN MoMo user session first so app works 100% without a backend
+  // On page load: restore active local MoMo session, online Redis cookie session, or cached offline session
   useEffect(() => {
     let active = true;
     const bootstrapEpoch = authEpochRef.current;
@@ -426,20 +430,63 @@ export default function App() {
         return;
       }
 
-      const offlineAtBoot = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (offlineAtBoot) {
-        const cached = restoreCachedOfflineSession();
-        if (cached && active && bootstrapEpoch === authEpochRef.current) {
-          hasRecordedSessionUseRef.current = true;
-          authTokenRef.current = null;
-          setAuthToken(null);
-          setIsOfflineSession(true);
-          setCurrentUser(cached.user);
-          setAuthNotice(null);
-          setAuthStatusLoaded(true);
-          void recordLocalAppUse('session', true);
-          return;
+      let hasOnlineHint = false;
+      try {
+        hasOnlineHint = window.localStorage.getItem('demaadi_has_online_session_v1') === '1';
+      } catch {
+        hasOnlineHint = false;
+      }
+
+      if (navigator.onLine && hasOnlineHint) {
+        try {
+          const sessionRes = await fetchWithTimeout(
+            '/api/auth/session',
+            {method: 'GET', credentials: 'include'},
+            4500,
+          );
+          if (sessionRes.ok && active && bootstrapEpoch === authEpochRef.current) {
+            const data = (await sessionRes.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
+            if (data.token && data.user && data.user.status === 'approved') {
+              hasRecordedSessionUseRef.current = true;
+              authTokenRef.current = data.token;
+              setAuthToken(data.token);
+              setIsOfflineSession(false);
+              setMomoUser(null);
+              setCurrentUser(data.user);
+              setAuthNotice(null);
+              setAuthStatusLoaded(true);
+              void saveOnlineAuthSession(data.user);
+              void recordLocalAppUse('session', false);
+              void refreshAuthStatus();
+              return;
+            }
+          } else if (sessionRes.status === 401 || sessionRes.status === 403) {
+            try {
+              window.localStorage.removeItem('demaadi_has_online_session_v1');
+            } catch {
+              // Ignore storage failures
+            }
+          }
+        } catch {
+          // Network unreachable — fall through to cached offline session
         }
+      }
+
+      const cached = restoreCachedOfflineSession();
+      if (cached && active && bootstrapEpoch === authEpochRef.current) {
+        hasRecordedSessionUseRef.current = true;
+        authTokenRef.current = null;
+        setAuthToken(null);
+        setIsOfflineSession(true);
+        setMomoUser(null);
+        setCurrentUser(cached.user);
+        setAuthNotice(null);
+        setAuthStatusLoaded(true);
+        void recordLocalAppUse('session', !navigator.onLine);
+        if (navigator.onLine) {
+          void refreshAuthStatus();
+        }
+        return;
       }
 
       if (active && bootstrapEpoch === authEpochRef.current) {
@@ -604,6 +651,11 @@ export default function App() {
       if (options?.momoUser) {
         const synced = syncEvaluatedStatusInStorage(options.momoUser, today);
         authTokenRef.current = null;
+        try {
+          window.localStorage.removeItem('demaadi_has_online_session_v1');
+        } catch {
+          // Ignore storage failures
+        }
         setAuthToken(null);
         setIsOfflineSession(false);
         setMomoUser(synced.user);
@@ -618,6 +670,15 @@ export default function App() {
 
       const offline = Boolean(options?.isOfflineSession || !token);
       authTokenRef.current = offline ? null : token;
+      try {
+        if (!offline && token) {
+          window.localStorage.setItem('demaadi_has_online_session_v1', '1');
+        } else {
+          window.localStorage.removeItem('demaadi_has_online_session_v1');
+        }
+      } catch {
+        // Ignore storage failures
+      }
       setAuthToken(offline ? null : token);
       setIsOfflineSession(offline);
       setMomoUser(null);
@@ -659,6 +720,11 @@ export default function App() {
     activeRequestIdRef.current += 1;
     hasRecordedSessionUseRef.current = false;
     authTokenRef.current = null;
+    try {
+      window.localStorage.removeItem('demaadi_has_online_session_v1');
+    } catch {
+      // Ignore storage failures
+    }
     clearActiveMomoSession();
     clearCachedActiveSession();
     setIsOfflineSession(false);

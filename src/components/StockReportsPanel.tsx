@@ -126,8 +126,8 @@ export function StockReportsPanel({
   initialTab = 'register',
 }: StockReportsPanelProps) {
   const isAdmin = user.role === 'admin';
-  const assignedStore = (user.storeBranch || '').trim();
-  const hasStoreAccess = isAdmin || Boolean(assignedStore);
+  const assignedStore = (user.storeBranch || '').trim() || 'Main Store';
+  const hasStoreAccess = true;
 
   const today = useMemo(() => getTodayDateString(), []);
   const [activeTab, setActiveTab] = useState<ReportTab>(initialTab);

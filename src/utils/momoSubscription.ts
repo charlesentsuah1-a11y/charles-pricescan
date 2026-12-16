@@ -408,7 +408,7 @@ export function signupMomoAccount(input: {
     fullName: cleanName,
     phoneNumber: phoneCheck.normalized,
     password: input.password,
-    storeBranch: cleanBranch || undefined,
+    storeBranch: cleanBranch || 'Main Store',
     signupDate: today,
     trialEndDate,
     status: 'trial',
@@ -423,6 +423,50 @@ export function signupMomoAccount(input: {
   persistUserRecord(newUser, true);
   const evaluation = evaluateMomoAccess(newUser, today);
   return {ok: true, user: newUser, evaluation};
+}
+
+export function listMomoStoredUsers(): MomoStoredUser[] {
+  const map = readAllUsersMap();
+  return Object.values(map).sort(
+    (a, b) => Date.parse(b.lastLoginAt || b.updatedAt || '') - Date.parse(a.lastLoginAt || a.updatedAt || ''),
+  );
+}
+
+export function signInMomoAccountByIdentifier(input: {
+  identifier: string;
+  password: string;
+  todayStr?: string;
+}):
+  | {ok: true; user: MomoStoredUser; evaluation: MomoAccessEvaluation}
+  | {ok: false; reason: 'not_found' | 'wrong_password' | 'invalid_input'; message: string} {
+  const clean = input.identifier.trim().toLowerCase();
+  if (!clean) {
+    return {
+      ok: false,
+      reason: 'invalid_input',
+      message: 'Please enter your username, email, or phone number.',
+    };
+  }
+  const normPhone = normalizeGhanaPhone(input.identifier);
+  const allUsers = Object.values(readAllUsersMap());
+  const matched = allUsers.find(
+    (u) =>
+      u.phoneNumber.toLowerCase() === clean ||
+      (normPhone && u.phoneNumber === normPhone) ||
+      `${u.phoneNumber}@gh.demaadi.local`.toLowerCase() === clean,
+  );
+  if (!matched) {
+    return {
+      ok: false,
+      reason: 'not_found',
+      message: 'No local account found.',
+    };
+  }
+  return signInMomoAccount({
+    phoneNumber: matched.phoneNumber,
+    password: input.password,
+    todayStr: input.todayStr,
+  });
 }
 
 export function signInMomoAccount(input: {
@@ -568,6 +612,55 @@ export function activateMomoSubscription(input: {
     evaluation,
     message: `Payment received. Your subscription is active until ${readableEnd}`,
   };
+}
+
+export function updateMomoProfile(input: {
+  phoneNumber: string;
+  fullName: string;
+}): {ok: true; user: MomoStoredUser} | {ok: false; message: string} {
+  const cleanName = input.fullName.trim();
+  if (cleanName.length < 2) {
+    return {ok: false, message: 'Please enter your Full Name.'};
+  }
+  const norm = normalizeGhanaPhone(input.phoneNumber);
+  const allUsers = readAllUsersMap();
+  const target = allUsers[norm];
+  if (!target) {
+    return {ok: false, message: 'Account not found in local storage.'};
+  }
+  const updated: MomoStoredUser = {
+    ...target,
+    fullName: cleanName,
+    updatedAt: new Date().toISOString(),
+  };
+  persistUserRecord(updated, true);
+  return {ok: true, user: updated};
+}
+
+export function changeMomoPassword(input: {
+  phoneNumber: string;
+  currentPassword: string;
+  newPassword: string;
+}): {ok: true; user: MomoStoredUser} | {ok: false; message: string} {
+  if (!input.newPassword || input.newPassword.length < 4) {
+    return {ok: false, message: 'New password must be at least 4 characters.'};
+  }
+  const norm = normalizeGhanaPhone(input.phoneNumber);
+  const allUsers = readAllUsersMap();
+  const target = allUsers[norm];
+  if (!target) {
+    return {ok: false, message: 'Account not found in local storage.'};
+  }
+  if (target.password !== input.currentPassword) {
+    return {ok: false, message: 'Current password is incorrect.'};
+  }
+  const updated: MomoStoredUser = {
+    ...target,
+    password: input.newPassword,
+    updatedAt: new Date().toISOString(),
+  };
+  persistUserRecord(updated, true);
+  return {ok: true, user: updated};
 }
 
 export function clearActiveMomoSession(): void {
