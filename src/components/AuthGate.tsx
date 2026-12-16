@@ -1,58 +1,47 @@
-import {type CSSProperties, type FormEvent, useEffect, useMemo, useState} from 'react';
+import {type CSSProperties, type FormEvent, useEffect, useState} from 'react';
 import {
-  CheckCircle2,
+  ArrowLeft,
   Eye,
   EyeOff,
-  HelpCircle,
   KeyRound,
   Lock,
   Minus,
   Plus,
+  Share2,
   ShieldCheck,
-  User as UserIcon,
   UserCheck,
   UserPlus,
   WifiOff,
-  X,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
-import {ShopBranchSelect, resolveSelectedShopBranch} from './ShopBranchSelect.tsx';
 import {apiUrl} from '../utils/apiUrl.ts';
+import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from '../utils/textScale.ts';
+import {getOrCreateClientDeviceId} from '../db/catalogDb.ts';
 import {
-  type MomoAccessEvaluation,
-  type MomoStoredUser,
-  listMomoStoredUsers,
-  momoUserToAuthUser,
-  signInMomoAccountByIdentifier,
-} from '../utils/momoSubscription.ts';
+  CUSTOM_SHOP_SENTINEL,
+  ShopBranchSelect,
+  resolveSelectedShopBranch,
+} from './ShopBranchSelect.tsx';
 import {
   createOrResumeOfflineStaffSession,
-  forgetRememberedAccount,
-  getLastUsedAuthIdentifier,
-  getRememberedCredentials,
   getRememberedOfflineAccounts,
-  getSavedPasswordForIdentifier,
-  normalizeAuthIdentifier,
-  saveOnlineAuthSession,
-  saveRememberedCredential,
+  queueOfflineSignupNotice,
   verifyOfflineLogin,
 } from '../utils/offlineAuth.ts';
-import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from '../utils/textScale.ts';
 import type {
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
-  UserRole,
+  RememberedAuthSummary,
 } from '../types/catalog.ts';
 
 type AuthMode = 'login' | 'signup' | 'recover';
+type RecoverStep = 'request' | 'code';
 
 export interface AuthSuccessOptions {
   isOfflineSession?: boolean;
   plainPassword?: string;
-  momoUser?: MomoStoredUser;
-  momoEvaluation?: MomoAccessEvaluation;
 }
 
 interface AuthGateProps {
@@ -60,20 +49,6 @@ interface AuthGateProps {
   isOnline: boolean;
   externalNotice?: string | null;
   onAuthenticated: (token: string | null, user: AuthUser, options?: AuthSuccessOptions) => void;
-}
-
-interface RememberedDisplayUser {
-  key: string;
-  identifier: string;
-  username: string;
-  email: string;
-  fullName: string;
-  storeBranch?: string;
-  role: UserRole;
-  hasSavedPassword: boolean;
-  hasOfflineVerifier: boolean;
-  lastSignedInAt: string;
-  savedPassword?: string;
 }
 
 function getInitialModeFromUrl(): AuthMode {
@@ -85,7 +60,7 @@ function getInitialModeFromUrl(): AuthMode {
   if (mode === 'signup' || params.get('signup') === '1' || params.get('invite') === '1') {
     return 'signup';
   }
-  if (mode === 'recover') {
+  if (mode === 'recover' || params.get('recover') === '1') {
     return 'recover';
   }
   return 'login';
@@ -99,6 +74,40 @@ function getInitialBranchFromUrl(): string {
   return (params.get('branch') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
 }
 
+async function parseJsonResponse<T>(
+  res: Response,
+): Promise<{data: T | null; nonJson: boolean}> {
+  const raw = await res.text().catch(() => '');
+  if (!raw.trim()) {
+    return {data: null, nonJson: false};
+  }
+  try {
+    return {data: JSON.parse(raw) as T, nonJson: false};
+  } catch {
+    return {data: null, nonJson: true};
+  }
+}
+
+async function fetchAuthWithTimeout(
+  path: string,
+  init: RequestInit,
+  timeoutMs = 8000,
+): Promise<Response> {
+  const target = apiUrl(path);
+  const headers = new Headers(init.headers);
+  headers.set('X-Device-Id', getOrCreateClientDeviceId());
+  if (typeof AbortController === 'undefined') {
+    return fetch(target, {credentials: 'include', ...init, headers});
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(target, {credentials: 'include', ...init, headers, signal: controller.signal});
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function AuthGate({
   authStatus,
   isOnline,
@@ -110,122 +119,9 @@ export function AuthGate({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(externalNotice ?? null);
+  const [linkShareNotice, setLinkShareNotice] = useState<string | null>(null);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
   const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
-
-  // Trigger re-read of remembered accounts after forgetting one
-  const [rememberedNonce, setRememberedNonce] = useState(0);
-
-  // Sign In fields (pre-filled with last used username/email & remembered password if saved)
-  const [loginIdentifier, setLoginIdentifier] = useState<string>(() => getLastUsedAuthIdentifier());
-  const [loginPassword, setLoginPassword] = useState<string>(() => {
-    const lastId = getLastUsedAuthIdentifier();
-    return lastId ? getSavedPasswordForIdentifier(lastId) || '' : '';
-  });
-  const [rememberCredentials, setRememberCredentials] = useState(true);
-
-  // Offline Staff quick-entry drawer (expanded automatically when offline)
-  const [showOfflineStaffForm, setShowOfflineStaffForm] = useState(false);
-  const [offlineIdentifier, setOfflineIdentifier] = useState('');
-  const [offlineFullName, setOfflineFullName] = useState('');
-  const [offlineBranchSelection, setOfflineBranchSelection] = useState<string>(() =>
-    getInitialBranchFromUrl(),
-  );
-  const [offlineCustomBranch, setOfflineCustomBranch] = useState('');
-  const [offlinePassword, setOfflinePassword] = useState('');
-
-  // Sign Up fields
-  const [signupFullName, setSignupFullName] = useState('');
-  const [signupUsername, setSignupUsername] = useState('');
-  const [signupEmail, setSignupEmail] = useState('');
-  const [signupBranchSelection, setSignupBranchSelection] = useState<string>(() =>
-    getInitialBranchFromUrl(),
-  );
-  const [signupCustomBranch, setSignupCustomBranch] = useState('');
-  const [signupPassword, setSignupPassword] = useState('');
-
-  // Account recovery fields
-  const [recoverIdentifier, setRecoverIdentifier] = useState('');
-  const [recoverNote, setRecoverNote] = useState('');
-  const [recoverCode, setRecoverCode] = useState('');
-  const [recoverNewPassword, setRecoverNewPassword] = useState('');
-  const [recoverStep, setRecoverStep] = useState<'request' | 'complete'>('request');
-
-  useEffect(() => {
-    if (externalNotice) {
-      setInfoMsg(externalNotice);
-    }
-  }, [externalNotice]);
-
-  const rememberedUsers = useMemo<RememberedDisplayUser[]>(() => {
-    // Depend on rememberedNonce so UI refreshes cleanly after forgetting a user
-    void rememberedNonce;
-    const byKey = new Map<string, RememberedDisplayUser>();
-
-    const offlineAccounts = getRememberedOfflineAccounts();
-    for (const acc of offlineAccounts) {
-      const key = normalizeAuthIdentifier(acc.username || acc.email);
-      if (!key) continue;
-      const savedPw = getSavedPasswordForIdentifier(acc.username) || getSavedPasswordForIdentifier(acc.email);
-      byKey.set(key, {
-        key,
-        identifier: acc.username || acc.email,
-        username: acc.username,
-        email: acc.email,
-        fullName: acc.fullName || acc.username,
-        storeBranch: acc.storeBranch,
-        role: acc.role,
-        hasSavedPassword: Boolean(savedPw),
-        hasOfflineVerifier: acc.hasOfflineVerifier,
-        lastSignedInAt: acc.lastSignedInAt,
-        savedPassword: savedPw || undefined,
-      });
-    }
-
-    const savedCreds = getRememberedCredentials();
-    for (const cred of savedCreds) {
-      const key = normalizeAuthIdentifier(cred.username || cred.email || cred.identifier);
-      if (!key) continue;
-      const existing = byKey.get(key);
-      const savedPw = getSavedPasswordForIdentifier(cred.identifier || cred.username);
-      byKey.set(key, {
-        key,
-        identifier: cred.identifier || cred.username || cred.email,
-        username: cred.username || existing?.username || cred.identifier,
-        email: cred.email || existing?.email || '',
-        fullName: cred.fullName || existing?.fullName || cred.username,
-        storeBranch: cred.storeBranch || existing?.storeBranch,
-        role: cred.role || existing?.role || 'user',
-        hasSavedPassword: Boolean(savedPw || existing?.hasSavedPassword),
-        hasOfflineVerifier: Boolean(existing?.hasOfflineVerifier),
-        lastSignedInAt: cred.lastSignedInAt || existing?.lastSignedInAt || '',
-        savedPassword: savedPw || existing?.savedPassword,
-      });
-    }
-
-    const momoAccounts = listMomoStoredUsers();
-    for (const mu of momoAccounts) {
-      const key = normalizeAuthIdentifier(mu.phoneNumber);
-      if (!key || byKey.has(key)) continue;
-      byKey.set(key, {
-        key,
-        identifier: mu.phoneNumber,
-        username: mu.phoneNumber,
-        email: `${mu.phoneNumber}@gh.demaadi.local`,
-        fullName: mu.fullName,
-        storeBranch: mu.storeBranch,
-        role: 'user',
-        hasSavedPassword: Boolean(mu.password),
-        hasOfflineVerifier: Boolean(mu.password),
-        lastSignedInAt: mu.lastLoginAt || mu.updatedAt,
-        savedPassword: mu.password,
-      });
-    }
-
-    return Array.from(byKey.values()).sort(
-      (a, b) => Date.parse(b.lastSignedInAt || '') - Date.parse(a.lastSignedInAt || ''),
-    );
-  }, [rememberedNonce]);
 
   const updateScaleIndex = (next: number) => {
     const safe = Math.max(0, Math.min(TEXT_SCALE_STEPS.length - 1, next));
@@ -236,189 +132,296 @@ export function AuthGate({
     }
   };
 
+  // Login fields
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+
+  // Offline login & remembered accounts state
+  const [rememberedAccounts, setRememberedAccounts] = useState<RememberedAuthSummary[]>(() =>
+    getRememberedOfflineAccounts(),
+  );
+  const [serverUnreachable, setServerUnreachable] = useState(!isOnline);
+  const [offlinePanelOpen, setOfflinePanelOpen] = useState(false);
+  const [offlineName, setOfflineName] = useState('');
+  const [offlineIdentifier, setOfflineIdentifier] = useState('');
+  const [offlineBranchSelection, setOfflineBranchSelection] = useState<string>(() =>
+    getInitialBranchFromUrl(),
+  );
+  const [offlineCustomBranch, setOfflineCustomBranch] = useState('');
+
+  // Signup fields
+  const [signupName, setSignupName] = useState('');
+  const [signupEmail, setSignupEmail] = useState('');
+  const [signupBranchSelection, setSignupBranchSelection] = useState<string>(() =>
+    getInitialBranchFromUrl(),
+  );
+  const [signupCustomBranch, setSignupCustomBranch] = useState('');
+  const [signupPassword, setSignupPassword] = useState('');
+  const [signupConfirmPassword, setSignupConfirmPassword] = useState('');
+  const [acceptedTrialTerms, setAcceptedTrialTerms] = useState(false);
+
+  // Expired trial payment submission state
+  const [trialExpiredPrompt, setTrialExpiredPrompt] = useState(false);
+  const [paymentRefInput, setPaymentRefInput] = useState('');
+
+  // Account recovery fields
+  const [recoverStep, setRecoverStep] = useState<RecoverStep>('request');
+  const [recoverIdentifier, setRecoverIdentifier] = useState('');
+  const [recoverNote, setRecoverNote] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [recoverNewPassword, setRecoverNewPassword] = useState('');
+  const [recoverConfirmPassword, setRecoverConfirmPassword] = useState('');
+
+  useEffect(() => {
+    if (externalNotice) {
+      setInfoMsg(externalNotice);
+    }
+  }, [externalNotice]);
+
+  useEffect(() => {
+    setRememberedAccounts(getRememberedOfflineAccounts());
+  }, []);
+
+  useEffect(() => {
+    if (!isOnline) {
+      setServerUnreachable(true);
+    } else {
+      setServerUnreachable(false);
+    }
+  }, [isOnline]);
+
   const switchMode = (nextMode: AuthMode) => {
+    if (nextMode === 'recover' && loginEmail.trim() && !recoverIdentifier.trim()) {
+      setRecoverIdentifier(loginEmail.trim());
+    }
     setMode(nextMode);
     setErrorMsg(null);
     setInfoMsg(null);
+    setLinkShareNotice(null);
+    setTrialExpiredPrompt(false);
+    setOfflinePanelOpen(false);
   };
 
-  const authenticateWithCredentials = async (identifierInput: string, passwordInput: string) => {
-    const identifier = identifierInput.trim();
-    const password = passwordInput;
-    if (!identifier || !password) {
-      setErrorMsg('Enter your username or email and password.');
+  const handleShareSignupUrl = async () => {
+    if (typeof window === 'undefined') return;
+    const shareUrl = `${window.location.origin}/?mode=signup`;
+    setLinkShareNotice(null);
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Demaadi — Staff Signup',
+          text: 'Create an account on Demaadi:',
+          url: shareUrl,
+        });
+        setLinkShareNotice('Signup link shared.');
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        setLinkShareNotice('Signup link copied to clipboard.');
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    setLinkShareNotice(`Share link: ${shareUrl}`);
+  };
+
+  const attemptOfflineLogin = async (identifier: string, password: string) => {
+    const verified = await verifyOfflineLogin(identifier, password);
+    if (verified.ok) {
+      setTrialExpiredPrompt(false);
+      setOfflinePanelOpen(false);
+      onAuthenticated(null, verified.user, {isOfflineSession: true});
       return;
     }
 
+    if (verified.reason === 'wrong_password') {
+      setErrorMsg(verified.message);
+      return;
+    }
+
+    if (verified.reason === 'not_approved' || verified.reason === 'trial_expired') {
+      setErrorMsg(verified.message);
+      return;
+    }
+
+    // Not cached on this device yet or missing offline verifier -> allow immediate Offline Mode access
+    setOfflineIdentifier(identifier);
+    if (verified.matchedAccount?.fullName && !offlineName) {
+      setOfflineName(verified.matchedAccount.fullName);
+    }
+    if (verified.matchedAccount?.storeBranch && !offlineBranchSelection) {
+      setOfflineBranchSelection(verified.matchedAccount.storeBranch);
+    }
+    setOfflinePanelOpen(true);
+    setInfoMsg(
+      verified.reason === 'no_verifier'
+        ? 'Your account does not have an offline password saved on this device yet. Confirm your shop / branch below to sign in offline.'
+        : 'Server unreachable. Enter Offline Mode below by confirming your shop / branch.',
+    );
+  };
+
+  const handleOfflinePanelSubmit = async () => {
     setErrorMsg(null);
     setInfoMsg(null);
+    const identifier = (offlineIdentifier || loginEmail).trim();
+    const resolvedBranch = resolveSelectedShopBranch(
+      offlineBranchSelection,
+      offlineCustomBranch,
+    );
+
+    if (!identifier) {
+      setErrorMsg('Enter your name, email, or username to sign in offline.');
+      return;
+    }
+    if (!resolvedBranch) {
+      setErrorMsg('Select your shop / branch to continue in offline mode.');
+      return;
+    }
+
     setIsSubmitting(true);
-
     try {
-      let serverErrorMessage: string | null = null;
-
-      if (isOnline) {
-        try {
-          const res = await fetch(apiUrl('/api/auth/login'), {
-            method: 'POST',
-            credentials: 'include',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              identifier,
-              email: identifier,
-              username: identifier,
-              password,
-            }),
-          });
-          const raw = await res.text().catch(() => '');
-          let data: Partial<AuthSessionResponse & AuthMessageResponse> = {};
-          try {
-            if (raw.trim()) {
-              data = JSON.parse(raw) as Partial<AuthSessionResponse & AuthMessageResponse>;
-            }
-          } catch {
-            // Non-JSON response, fall back cleanly
-          }
-
-          if (res.ok && data.token && data.user) {
-            await saveOnlineAuthSession(data.user, rememberCredentials ? password : undefined);
-            saveRememberedCredential({
-              user: data.user,
-              identifier,
-              password,
-              rememberPassword: rememberCredentials,
-            });
-            onAuthenticated(data.token, data.user, {
-              plainPassword: rememberCredentials ? password : password,
-            });
-            return;
-          }
-
-          if (res.status === 403 && data.status) {
-            setErrorMsg(data.message || 'Your account does not currently have access.');
-            return;
-          }
-
-          if (res.status === 403 && data.trialExpired) {
-            // Also check if user unlocked locally via MoMo subscription
-            const momoMatch = signInMomoAccountByIdentifier({identifier, password});
-            if (momoMatch.ok && !momoMatch.evaluation.locked) {
-              saveRememberedCredential({
-                user: momoUserToAuthUser(momoMatch.user),
-                identifier,
-                password,
-                rememberPassword: rememberCredentials,
-              });
-              onAuthenticated(null, momoUserToAuthUser(momoMatch.user), {
-                momoUser: momoMatch.user,
-                momoEvaluation: momoMatch.evaluation,
-              });
-              return;
-            }
-            setErrorMsg(
-              data.message ||
-                'Your Trial Version has expired. Please renew your subscription to continue.',
-            );
-            return;
-          }
-
-          serverErrorMessage = data.message || null;
-        } catch {
-          // Network unreachable — fall back seamlessly to remembered offline / local accounts
-        }
-      }
-
-      // Check remembered offline accounts first
-      const offlineResult = await verifyOfflineLogin(identifier, password);
-      if (offlineResult.ok) {
-        saveRememberedCredential({
-          user: offlineResult.user,
-          identifier,
-          password,
-          rememberPassword: rememberCredentials,
-        });
-        onAuthenticated(null, offlineResult.user, {
-          isOfflineSession: !isOnline || Boolean(serverErrorMessage),
-        });
+      const result = await createOrResumeOfflineStaffSession({
+        identifier,
+        fullName: offlineName.trim() || undefined,
+        storeBranch: resolvedBranch,
+        password: loginPassword || undefined,
+      });
+      if (!result.ok) {
+        setErrorMsg(result.message);
         return;
       }
-
-      // Check local MoMo accounts (for users registered with a Ghana phone number)
-      const momoResult = signInMomoAccountByIdentifier({identifier, password});
-      if (momoResult.ok) {
-        const authUser = momoUserToAuthUser(momoResult.user);
-        saveRememberedCredential({
-          user: authUser,
-          identifier,
-          password,
-          rememberPassword: rememberCredentials,
-        });
-        onAuthenticated(null, authUser, {
-          momoUser: momoResult.user,
-          momoEvaluation: momoResult.evaluation,
-        });
-        return;
-      }
-
-      if (!isOnline && offlineResult.reason === 'no_verifier') {
-        setErrorMsg(offlineResult.message);
-        setShowOfflineStaffForm(true);
-        setOfflineIdentifier(identifier);
-        return;
-      }
-
-      setErrorMsg(
-        serverErrorMessage ||
-          (!isOnline ? offlineResult.message : null) ||
-          'Invalid username/email or password.',
-      );
+      setRememberedAccounts(getRememberedOfflineAccounts());
+      setOfflinePanelOpen(false);
+      onAuthenticated(null, result.user, {isOfflineSession: true});
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleLoginSubmit = (e: FormEvent) => {
+  const handleLoginSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    void authenticateWithCredentials(loginIdentifier, loginPassword);
-  };
-
-  const handleSelectRememberedUser = (acc: RememberedDisplayUser, autoSubmit = false) => {
     setErrorMsg(null);
     setInfoMsg(null);
-    const chosenId = acc.username || acc.identifier || acc.email;
-    setLoginIdentifier(chosenId);
-    const savedPw =
-      acc.savedPassword ||
-      getSavedPasswordForIdentifier(acc.identifier) ||
-      getSavedPasswordForIdentifier(acc.username) ||
-      getSavedPasswordForIdentifier(acc.email);
 
-    if (savedPw) {
-      setLoginPassword(savedPw);
-      if (autoSubmit) {
-        void authenticateWithCredentials(chosenId, savedPw);
-      } else {
-        setInfoMsg(`Credentials loaded for ${acc.fullName} (@${acc.username}).`);
+    const identifier = loginEmail.trim();
+    if (!identifier || !loginPassword) {
+      setErrorMsg('Enter your email or username and password.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      if (!isOnline) {
+        setServerUnreachable(true);
+        await attemptOfflineLogin(identifier, loginPassword);
+        return;
       }
-    } else {
-      setLoginPassword('');
-      setInfoMsg(`Selected ${acc.fullName} (@${acc.username}). Enter password to sign in.`);
-      const pwInput = document.getElementById('signin-password') as HTMLInputElement | null;
-      pwInput?.focus();
+
+      const res = await fetchAuthWithTimeout('/api/auth/login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          email: identifier,
+          password: loginPassword,
+        }),
+      });
+      if (res.status >= 502) {
+        setServerUnreachable(true);
+        await attemptOfflineLogin(identifier, loginPassword);
+        return;
+      }
+      const {data, nonJson} = await parseJsonResponse<
+        Partial<AuthSessionResponse & AuthMessageResponse>
+      >(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server authentication endpoint returned HTTP ${res.status}.`);
+        return;
+      }
+      if (!res.ok || !data.token || !data.user) {
+        if (data.code === 'TRIAL_EXPIRED' || data.trialExpired) {
+          setTrialExpiredPrompt(true);
+          setErrorMsg(
+            data.message ||
+              'Your Trial Version has expired. A subscription payment is required to restore full access.',
+          );
+        } else if (data.status === 'pending') {
+          setTrialExpiredPrompt(false);
+          setInfoMsg(
+            data.message ||
+              'Your account is pending system administrator approval. You will be able to sign in once approved.',
+          );
+        } else {
+          setTrialExpiredPrompt(false);
+          setErrorMsg(data.message || 'Invalid email or password');
+        }
+        return;
+      }
+      setTrialExpiredPrompt(false);
+      setServerUnreachable(false);
+      onAuthenticated(data.token, data.user, {
+        isOfflineSession: false,
+        plainPassword: loginPassword,
+      });
+    } catch {
+      setServerUnreachable(true);
+      await attemptOfflineLogin(identifier, loginPassword);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  const handleForgetUser = (acc: RememberedDisplayUser) => {
-    forgetRememberedAccount(acc.username || acc.identifier);
-    if (
-      normalizeAuthIdentifier(loginIdentifier) === normalizeAuthIdentifier(acc.username) ||
-      normalizeAuthIdentifier(loginIdentifier) === normalizeAuthIdentifier(acc.email)
-    ) {
-      setLoginIdentifier('');
-      setLoginPassword('');
+  const handleSubmitPaymentRef = async () => {
+    setErrorMsg(null);
+    setInfoMsg(null);
+    const cleanRef = paymentRefInput.trim();
+    if (!loginEmail.trim() || !loginPassword) {
+      setErrorMsg('Keep your email/username and password entered above to confirm payment.');
+      return;
     }
-    setRememberedNonce((n) => n + 1);
-    setInfoMsg(`Removed remembered credentials for ${acc.fullName}.`);
+    if (cleanRef.length < 2) {
+      setErrorMsg('Enter your subscription payment reference or receipt number.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await fetchAuthWithTimeout('/api/auth/subscription-request', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          identifier: loginEmail.trim(),
+          password: loginPassword,
+          paymentRef: cleanRef,
+        }),
+      });
+      const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server returned HTTP ${res.status} submitting payment confirmation.`);
+        return;
+      }
+      if (!res.ok) {
+        setErrorMsg(data.message || 'Could not submit payment confirmation.');
+        return;
+      }
+      setPaymentRefInput('');
+      setTrialExpiredPrompt(false);
+      setInfoMsg(
+        data.message ||
+          'Payment confirmation submitted. Full access will be restored once verified.',
+      );
+    } catch {
+      setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const resolvedSignupBranch = resolveSelectedShopBranch(
@@ -431,200 +434,226 @@ export function AuthGate({
     setErrorMsg(null);
     setInfoMsg(null);
 
-    const cleanName = signupFullName.trim();
-    const cleanEmail = signupEmail.trim().toLowerCase();
-    const cleanUsername = signupUsername.trim();
-    if (cleanName.length < 2) {
+    if (!acceptedTrialTerms) {
+      setErrorMsg(
+        'Please check "I understand and agree to the Trial Version terms and conditions." before completing registration.',
+      );
+      return;
+    }
+    if (signupName.trim().length < 2) {
       setErrorMsg('Please enter your full name.');
       return;
     }
-    if (!signupPassword || signupPassword.length < 4) {
-      setErrorMsg('Password must be at least 4 characters.');
+    if (!signupEmail.trim()) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (signupPassword.length < 8) {
+      setErrorMsg('Password must be at least 8 characters.');
+      return;
+    }
+    if (signupPassword !== signupConfirmPassword) {
+      setErrorMsg('Passwords do not match.');
       return;
     }
 
-    setIsSubmitting(true);
-    try {
-      if (isOnline && cleanEmail.includes('@')) {
-        try {
-          const res = await fetch(apiUrl('/api/auth/signup'), {
-            method: 'POST',
-            credentials: 'include',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              fullName: cleanName,
-              username: cleanUsername || undefined,
-              email: cleanEmail,
-              storeBranch: resolvedSignupBranch || undefined,
-              password: signupPassword,
-              acceptedTrialTerms: true,
-            }),
-          });
-          const raw = await res.text().catch(() => '');
-          let data: Partial<AuthSessionResponse & AuthMessageResponse> = {};
-          try {
-            if (raw.trim()) {
-              data = JSON.parse(raw) as Partial<AuthSessionResponse & AuthMessageResponse>;
-            }
-          } catch {
-            // Non-JSON response
-          }
-
-          if (res.ok && data.token && data.user) {
-            await saveOnlineAuthSession(
-              data.user,
-              rememberCredentials ? signupPassword : undefined,
-            );
-            saveRememberedCredential({
-              user: data.user,
-              identifier: data.user.username || cleanEmail,
-              password: signupPassword,
-              rememberPassword: rememberCredentials,
-            });
-            onAuthenticated(data.token, data.user, {
-              plainPassword: signupPassword,
-            });
-            return;
-          }
-
-          if (res.status < 500) {
-            setErrorMsg(data.message || 'Could not complete sign up.');
-            return;
-          }
-        } catch {
-          // Server unreachable — fall back to offline/local account creation
-        }
-      }
-
-      // Offline / local immediate account creation (no admin approval needed)
-      const localIdentifier = cleanUsername || cleanEmail || cleanName;
-      const offlineCreate = await createOrResumeOfflineStaffSession({
-        identifier: localIdentifier,
-        fullName: cleanName,
-        storeBranch: resolvedSignupBranch || 'Main Store',
+    const completeOfflineSignup = async () => {
+      const branch = resolvedSignupBranch || 'Head Office';
+      const offlineRes = await createOrResumeOfflineStaffSession({
+        identifier: signupEmail.trim(),
+        fullName: signupName.trim(),
+        storeBranch: branch,
         password: signupPassword,
       });
-      if (!offlineCreate.ok) {
-        setErrorMsg(offlineCreate.message);
+      if (!offlineRes.ok) {
+        setErrorMsg(offlineRes.message);
         return;
       }
-
-      saveRememberedCredential({
-        user: offlineCreate.user,
-        identifier: offlineCreate.user.username || localIdentifier,
-        password: signupPassword,
-        rememberPassword: rememberCredentials,
+      queueOfflineSignupNotice({
+        fullName: offlineRes.user.fullName,
+        email: offlineRes.user.email,
+        username: offlineRes.user.username,
+        storeBranch: branch,
       });
-      onAuthenticated(null, offlineCreate.user, {
-        isOfflineSession: true,
-      });
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
+      onAuthenticated(null, offlineRes.user, {isOfflineSession: true});
+    };
 
-  const resolvedOfflineBranch = resolveSelectedShopBranch(
-    offlineBranchSelection,
-    offlineCustomBranch,
-  );
-
-  const handleOfflineStaffSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    setInfoMsg(null);
     setIsSubmitting(true);
     try {
-      const res = await createOrResumeOfflineStaffSession({
-        identifier: offlineIdentifier || loginIdentifier,
-        fullName: offlineFullName || undefined,
-        storeBranch: resolvedOfflineBranch || 'Main Store',
-        password: offlinePassword || undefined,
-      });
-      if (!res.ok) {
-        setErrorMsg(res.message);
+      if (!isOnline) {
+        setServerUnreachable(true);
+        await completeOfflineSignup();
         return;
       }
-      if (offlinePassword) {
-        saveRememberedCredential({
-          user: res.user,
-          identifier: res.user.username || offlineIdentifier,
-          password: offlinePassword,
-          rememberPassword: rememberCredentials,
-        });
-      }
-      onAuthenticated(null, res.user, {isOfflineSession: true});
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleRecoverSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    setInfoMsg(null);
-    setIsSubmitting(true);
-
-    try {
-      if (recoverStep === 'request') {
-        const res = await fetch(apiUrl('/api/auth/recover-request'), {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            identifier: recoverIdentifier.trim(),
-            note: recoverNote.trim(),
-          }),
-        });
-        const data = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-        if (!res.ok) {
-          setErrorMsg(data.message || 'Could not submit recovery request.');
-          return;
-        }
-        setInfoMsg(
-          data.message ||
-            'Recovery request recorded. Once the administrator gives you a one-time code, enter it below.',
-        );
-        setRecoverStep('complete');
-        return;
-      }
-
-      const res = await fetch(apiUrl('/api/auth/recover-complete'), {
+      const res = await fetchAuthWithTimeout('/api/auth/signup', {
         method: 'POST',
         credentials: 'include',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-          identifier: recoverIdentifier.trim(),
-          recoveryCode: recoverCode.trim(),
-          newPassword: recoverNewPassword,
+          name: signupName.trim(),
+          email: signupEmail.trim(),
+          storeBranch: resolvedSignupBranch || undefined,
+          password: signupPassword,
+          acceptedTrialTerms: true,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as Partial<
-        AuthSessionResponse & AuthMessageResponse
-      >;
-      if (!res.ok || !data.token || !data.user) {
-        setErrorMsg(data.message || 'Could not verify recovery code.');
+      if (res.status >= 502) {
+        setServerUnreachable(true);
+        await completeOfflineSignup();
         return;
       }
-      await saveOnlineAuthSession(data.user, recoverNewPassword);
-      saveRememberedCredential({
-        user: data.user,
-        identifier: data.user.username,
-        password: recoverNewPassword,
-        rememberPassword: rememberCredentials,
+      const {data, nonJson} = await parseJsonResponse<
+        Partial<AuthSessionResponse & AuthMessageResponse>
+      >(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server signup endpoint returned HTTP ${res.status}.`);
+        return;
+      }
+      if (!res.ok) {
+        setErrorMsg(data.message || 'Could not complete registration.');
+        return;
+      }
+      if (data.status === 'pending' || !data.token || !data.user) {
+        const submittedEmail = signupEmail.trim();
+        setSignupName('');
+        setSignupEmail('');
+        setSignupBranchSelection('');
+        setSignupCustomBranch('');
+        setSignupPassword('');
+        setSignupConfirmPassword('');
+        setAcceptedTrialTerms(false);
+        if (submittedEmail) {
+          setLoginEmail(submittedEmail);
+        }
+        switchMode('login');
+        setInfoMsg(
+          data.message ||
+            'Trial Version registration submitted for system administrator approval. You will receive full access once approved.',
+        );
+        return;
+      }
+      onAuthenticated(data.token, data.user, {
+        isOfflineSession: false,
+        plainPassword: signupPassword,
       });
-      onAuthenticated(data.token, data.user, {plainPassword: recoverNewPassword});
     } catch {
-      setErrorMsg('Cannot reach the server right now. Check your connection.');
+      setServerUnreachable(true);
+      await completeOfflineSignup();
     } finally {
       setIsSubmitting(false);
     }
   };
 
+  const handleRecoverRequestSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    const identifier = recoverIdentifier.trim();
+    if (!identifier) {
+      setErrorMsg('Enter your registered email address or username.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await fetchAuthWithTimeout('/api/auth/recover-request', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          identifier,
+          note: recoverNote.trim() || undefined,
+        }),
+      });
+      const {data, nonJson} = await parseJsonResponse<AuthMessageResponse>(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server recovery endpoint returned HTTP ${res.status}.`);
+        return;
+      }
+      if (!res.ok) {
+        setErrorMsg(data.message || 'Could not submit recovery request.');
+        return;
+      }
+      setInfoMsg(
+        data.message ||
+          'Recovery request logged. Contact your administrator for a temporary password or one-time recovery code.',
+      );
+      setRecoverNote('');
+    } catch {
+      setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRecoverCompleteSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    const identifier = recoverIdentifier.trim();
+    const cleanCode = recoveryCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!identifier || cleanCode.length < 6) {
+      setErrorMsg('Enter your email or username and the one-time recovery code.');
+      return;
+    }
+    if (recoverNewPassword.length < 8) {
+      setErrorMsg('New password must be at least 8 characters.');
+      return;
+    }
+    if (recoverNewPassword !== recoverConfirmPassword) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await fetchAuthWithTimeout('/api/auth/recover-complete', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          identifier,
+          recoveryCode: cleanCode,
+          newPassword: recoverNewPassword,
+        }),
+      });
+      const {data, nonJson} = await parseJsonResponse<
+        Partial<AuthSessionResponse & AuthMessageResponse>
+      >(res);
+      if (nonJson || !data) {
+        setErrorMsg(`Server recovery endpoint returned HTTP ${res.status}.`);
+        return;
+      }
+      if (!res.ok || !data.token || !data.user) {
+        setErrorMsg(data.message || 'Invalid or expired recovery code.');
+        return;
+      }
+      onAuthenticated(data.token, data.user, {
+        isOfflineSession: false,
+        plainPassword: recoverNewPassword,
+      });
+    } catch {
+      setErrorMsg('Unable to reach the server. Check your internet connection and try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const lockAuthViewport =
+    mode === 'login' && !trialExpiredPrompt && !offlinePanelOpen && isOnline && !serverUnreachable;
+
   return (
     <div
       style={{'--app-text-scale': String(textScale)} as CSSProperties}
-      className="min-h-screen-safe flex w-full flex-col overflow-x-clip bg-[#F6F7F9] text-[#0B1220]"
+      className={
+        lockAuthViewport
+          ? 'h-screen-safe flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220]'
+          : 'min-h-screen-safe flex w-full flex-col overflow-x-clip bg-[#F6F7F9] text-[#0B1220]'
+      }
     >
-      {/* Demaadi Brand Header */}
+      {/* Brand Header */}
       <header className="sticky top-0 z-20 shrink-0 bg-[#C8161D] px-3 py-2 text-white shadow-sm sm:px-6 sm:py-3">
         <div className="mx-auto flex max-w-md items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
@@ -638,7 +667,7 @@ export function AuthGate({
                 Demaadi
               </h1>
               <p className="truncate text-[10px] leading-tight text-white/85 sm:text-[11px]">
-                Retail &amp; Inventory App
+                Authorized Access Gate
               </p>
             </div>
           </div>
@@ -702,393 +731,619 @@ export function AuthGate({
         </div>
       </header>
 
-      <main className="app-scaled-surface flex flex-1 items-start justify-center overflow-y-auto px-3 py-4 sm:items-center sm:px-4 sm:py-6">
+      <main
+        className={`app-scaled-surface flex flex-1 justify-center px-3 sm:px-4 ${
+          lockAuthViewport
+            ? 'min-h-0 items-center overflow-hidden py-1.5 sm:py-4'
+            : 'items-start overflow-y-auto py-3 sm:items-center sm:py-5'
+        }`}
+      >
         <div className="mx-auto flex w-full max-w-md flex-col">
-          <div className="w-full rounded-3xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
-            <div className="mb-3 flex flex-col items-center text-center">
+          <div className="w-full rounded-3xl border border-slate-200 bg-white p-3.5 shadow-sm sm:p-6">
+            <div className="mb-2 flex flex-col items-center text-center sm:mb-3">
               <img
                 src="/demaadi-logo.png"
                 alt="Demaadi logo"
-                className="h-18 w-18 rounded-2xl object-cover shadow-sm ring-1 ring-slate-200/80 sm:h-20 sm:w-20"
+                className="h-20 w-20 rounded-2xl object-cover shadow-sm ring-1 ring-slate-200/80 sm:h-28 sm:w-28"
               />
             </div>
 
-            {/* Sign In / Sign Up Switcher Tabs */}
-            <div className="mb-4 grid grid-cols-2 gap-1 rounded-2xl bg-slate-100 p-1">
+            {/* Mode Switcher Tabs */}
+            <div className="mb-2.5 grid grid-cols-2 gap-1 rounded-2xl bg-slate-100 p-1 sm:mb-3.5">
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className={`flex min-h-10 items-center justify-center gap-1.5 rounded-xl py-1.5 text-sm font-bold transition-colors whitespace-nowrap ${
+                className={`flex min-h-9 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
                   mode === 'login'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <Lock className="h-4 w-4" />
+                <Lock className="h-3.5 w-3.5" />
                 <span>Sign In</span>
               </button>
               <button
                 type="button"
                 onClick={() => switchMode('signup')}
-                className={`flex min-h-10 items-center justify-center gap-1.5 rounded-xl py-1.5 text-sm font-bold transition-colors whitespace-nowrap ${
+                className={`flex min-h-9 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
                   mode === 'signup'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <UserPlus className="h-4 w-4" />
+                <UserPlus className="h-3.5 w-3.5" />
                 <span>Sign Up</span>
               </button>
             </div>
 
             {errorMsg && (
-              <div
-                role="alert"
-                className="mb-3.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm font-semibold text-[#C8161D]"
-              >
+              <div className="mb-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
                 {errorMsg}
               </div>
             )}
 
             {infoMsg && (
-              <div className="mb-3.5 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm font-semibold text-emerald-900">
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-                <span>{infoMsg}</span>
+              <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
+                {infoMsg}
               </div>
             )}
 
             {mode === 'login' && (
-              <div className="space-y-4">
-                {/* Remembered Previous Users on This Device */}
-                {rememberedUsers.length > 0 && (
-                  <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <p className="text-xs font-extrabold tracking-wide text-slate-600 uppercase">
-                        Remembered Users ({rememberedUsers.length})
-                      </p>
-                      <span className="text-[11px] font-medium text-slate-500">
-                        Tap to fill or sign in
-                      </span>
-                    </div>
-                    <div className="flex max-h-40 flex-col gap-1.5 overflow-y-auto">
-                      {rememberedUsers.map((acc) => {
-                        const isSelected =
-                          normalizeAuthIdentifier(loginIdentifier) ===
-                            normalizeAuthIdentifier(acc.username) ||
-                          normalizeAuthIdentifier(loginIdentifier) ===
-                            normalizeAuthIdentifier(acc.email);
-                        return (
-                          <div
-                            key={acc.key}
-                            className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 transition-colors ${
-                              isSelected
-                                ? 'border-[#C8161D] bg-red-50/50'
-                                : 'border-slate-200 bg-white hover:border-slate-300'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => handleSelectRememberedUser(acc, false)}
-                              className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                            >
-                              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
-                                {acc.role === 'admin' ? (
-                                  <ShieldCheck className="h-4 w-4 text-[#C8161D]" />
-                                ) : (
-                                  <UserIcon className="h-4 w-4" />
-                                )}
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p className="truncate text-xs font-bold text-slate-900">
-                                  {acc.fullName}
-                                </p>
-                                <p className="truncate text-[11px] text-slate-500">
-                                  <span className="font-mono font-semibold text-slate-700">
-                                    @{acc.username}
-                                  </span>
-                                  {acc.storeBranch ? ` · ${acc.storeBranch}` : ''}
-                                </p>
-                              </div>
-                            </button>
-
-                            <div className="flex shrink-0 items-center gap-1">
-                              {acc.hasSavedPassword && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleSelectRememberedUser(acc, true)}
-                                  disabled={isSubmitting}
-                                  className="rounded-lg bg-[#0B63B8] px-2 py-1 text-[11px] font-bold text-white hover:bg-[#094e92] disabled:opacity-50"
-                                >
-                                  Sign In
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => handleForgetUser(acc)}
-                                aria-label={`Forget ${acc.fullName}`}
-                                title="Forget remembered credentials"
-                                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                              >
-                                <X className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                <form onSubmit={handleLoginSubmit} autoComplete="on" className="space-y-3.5">
+              <div className="space-y-2.5">
+                <form onSubmit={handleLoginSubmit} className="space-y-2">
                   <div>
-                    <h2 className="font-display text-xl leading-tight font-extrabold text-slate-900">
-                      Sign In
-                    </h2>
-                    <p className="mt-0.5 text-xs text-slate-600">
-                      Sign in with your username or email and password. Works online &amp; offline.
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="font-display text-lg leading-tight font-bold text-slate-900">
+                        Sign In to Demaadi
+                      </h2>
+                      {(!isOnline || serverUnreachable) && (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900 whitespace-nowrap">
+                          <WifiOff className="h-3 w-3" />
+                          <span>Offline Ready</span>
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs leading-snug text-slate-500">
+                      {!isOnline || serverUnreachable
+                        ? 'Sign in with your saved password or continue in Offline Mode.'
+                        : 'Sign in with your registered email or username and password.'}
                     </p>
                   </div>
 
-                  <div>
-                    <label
-                      htmlFor="signin-identifier"
-                      className="mb-1 block text-xs font-bold text-slate-700"
-                    >
-                      Username or Email
-                    </label>
-                    <div className="relative">
-                      <UserIcon className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                      <input
-                        id="signin-identifier"
-                        name="username"
-                        type="text"
-                        required
-                        autoComplete="username"
-                        value={loginIdentifier}
-                        onChange={(e) => setLoginIdentifier(e.target.value)}
-                        placeholder="Enter username or email"
-                        className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 py-2 pr-3.5 pl-10 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                      />
+                  {rememberedAccounts.length > 0 && (!isOnline || serverUnreachable) && (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-2">
+                      <p className="text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                        Saved Accounts on This Device
+                      </p>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {rememberedAccounts.slice(0, 4).map((acc) => (
+                          <button
+                            key={`${acc.username}-${acc.email}`}
+                            type="button"
+                            onClick={() => {
+                              setLoginEmail(acc.email && !acc.email.endsWith('@offline.demaadi.local') ? acc.email : acc.username);
+                              setOfflineIdentifier(acc.username || acc.email);
+                              setOfflineName(acc.fullName || '');
+                              if (acc.storeBranch) {
+                                setOfflineBranchSelection(acc.storeBranch);
+                              }
+                              setErrorMsg(null);
+                            }}
+                            className="inline-flex max-w-full items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 hover:border-[#C8161D] hover:text-[#C8161D]"
+                          >
+                            <span className="truncate">{acc.fullName || acc.username}</span>
+                            <span className="font-mono text-[11px] font-normal text-slate-500">
+                              @{acc.username}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
                     </div>
+                  )}
+
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Email or Username
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      autoComplete="username"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="name@company.com or username"
+                      className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    />
                   </div>
 
                   <div>
-                    <div className="mb-1 flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="signin-password"
-                        className="block text-xs font-bold text-slate-700"
-                      >
-                        Password
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRecoverIdentifier(loginIdentifier);
-                          switchMode('recover');
-                        }}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#0B63B8] hover:underline"
-                      >
-                        <HelpCircle className="h-3.5 w-3.5" />
-                        <span>Forgot password?</span>
-                      </button>
-                    </div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Password
+                    </label>
                     <div className="flex items-center gap-1.5">
                       <input
-                        id="signin-password"
-                        name="password"
                         type={showPassword ? 'text' : 'password'}
                         required
                         autoComplete="current-password"
                         value={loginPassword}
                         onChange={(e) => setLoginPassword(e.target.value)}
-                        placeholder="Enter your password"
-                        className="min-h-11 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                        placeholder="Enter password"
+                        className="min-h-10 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((prev) => !prev)}
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
                         title={showPassword ? 'Hide password' : 'Show password'}
-                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D]"
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D]"
                       >
-                        {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
                       </button>
                     </div>
                   </div>
 
-                  <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 select-none">
-                    <input
-                      type="checkbox"
-                      checked={rememberCredentials}
-                      onChange={(e) => setRememberCredentials(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 accent-[#C8161D]"
-                    />
-                    <span>Remember my credentials on this device</span>
-                  </label>
-
                   <button
                     type="submit"
                     disabled={isSubmitting}
-                    className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#EA3829] px-4 py-2.5 text-base font-extrabold text-white shadow-xs transition-colors hover:bg-[#D52C1E] active:scale-[0.99] disabled:opacity-60"
+                    className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#EA3829] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-[#D52C1E] disabled:opacity-60 whitespace-nowrap shrink-0"
                   >
-                    <UserCheck className="h-5 w-5" />
-                    <span>{isSubmitting ? 'Signing In...' : 'Sign In'}</span>
+                    <UserCheck className="h-4 w-4" />
+                    <span>
+                      {isSubmitting
+                        ? 'Signing In...'
+                        : !isOnline || serverUnreachable
+                          ? 'Sign In Offline'
+                          : 'Sign In'}
+                    </span>
                   </button>
+
+                  {(!isOnline || serverUnreachable) && !offlinePanelOpen && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setOfflineIdentifier((prev) => prev || loginEmail.trim());
+                        setOfflinePanelOpen(true);
+                      }}
+                      className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#0B63B8]/30 bg-[#EAF5FF] px-4 py-2 text-xs font-extrabold text-[#0B4A8A] transition-colors hover:bg-[#DCEEFF] whitespace-nowrap shrink-0"
+                    >
+                      <WifiOff className="h-3.5 w-3.5" />
+                      <span>Continue in Offline Mode (Any User)</span>
+                    </button>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs leading-snug">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecoverStep('request');
+                        switchMode('recover');
+                      }}
+                      className="font-semibold text-slate-600 hover:text-[#C8161D] hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setOfflineIdentifier((prev) => prev || loginEmail.trim());
+                        setOfflinePanelOpen((prev) => !prev);
+                      }}
+                      className="font-semibold text-[#0B63B8] hover:underline"
+                    >
+                      {offlinePanelOpen ? 'Hide Offline Access' : 'Offline Mode Sign-In'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchMode('signup')}
+                      className="font-semibold text-[#C8161D] hover:underline"
+                    >
+                      Sign up
+                    </button>
+                  </div>
                 </form>
 
-                {/* Offline Staff Access Section (Available to all users) */}
-                <div className="border-t border-slate-200 pt-3">
-                  <button
-                    type="button"
-                    onClick={() => setShowOfflineStaffForm((prev) => !prev)}
-                    className="flex w-full items-center justify-between rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-left text-xs font-bold text-amber-950 hover:bg-amber-50"
-                  >
-                    <span className="flex items-center gap-2">
-                      <WifiOff className="h-4 w-4 text-amber-700" />
-                      <span>Offline Mode Access</span>
-                    </span>
-                    <span className="text-[11px] font-semibold text-amber-800">
-                      {showOfflineStaffForm || !isOnline ? 'Hide' : 'Open'}
-                    </span>
-                  </button>
+                {offlinePanelOpen && (
+                  <div className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF]/70 p-3 text-xs space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="font-display text-sm font-bold text-[#082544]">
+                          Offline Mode Access
+                        </p>
+                        <p className="mt-0.5 text-xs leading-snug text-slate-700">
+                          Available to all users. Enter your name or username and shop / branch to
+                          check prices, receive stock, and view reports offline.
+                        </p>
+                      </div>
+                    </div>
 
-                  {(showOfflineStaffForm || !isOnline) && (
-                    <form
-                      onSubmit={handleOfflineStaffSubmit}
-                      className="mt-2.5 space-y-2.5 rounded-2xl border border-amber-200 bg-amber-50/40 p-3"
-                    >
-                      <p className="text-xs text-amber-950">
-                        Enter Offline Mode using your username and shop branch when working without
-                        internet.
-                      </p>
-                      <input
-                        type="text"
-                        required
-                        value={offlineIdentifier}
-                        onChange={(e) => setOfflineIdentifier(e.target.value)}
-                        placeholder="Username or Staff Name"
-                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={offlineFullName}
-                        onChange={(e) => setOfflineFullName(e.target.value)}
-                        placeholder="Full Name (optional)"
-                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:outline-none"
-                      />
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Username or Email
+                        </label>
+                        <input
+                          type="text"
+                          value={offlineIdentifier}
+                          onChange={(e) => setOfflineIdentifier(e.target.value)}
+                          placeholder="e.g. kwame or name@company.com"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-[#0B63B8] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Full Name (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={offlineName}
+                          onChange={(e) => setOfflineName(e.target.value)}
+                          placeholder="Staff full name"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-[#0B63B8] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                        Shop / Branch
+                      </label>
                       <ShopBranchSelect
                         compact
+                        required
                         selection={offlineBranchSelection}
                         customValue={offlineCustomBranch}
                         extraBranches={authStatus?.availableBranches}
-                        required={false}
                         onSelectionChange={(val) => setOfflineBranchSelection(val)}
-                        onCustomValueChange={(val) => setOfflineCustomBranch(val)}
-                        placeholder="Shop / Branch"
+                        onCustomValueChange={(val) => {
+                          if (offlineBranchSelection !== CUSTOM_SHOP_SENTINEL) {
+                            setOfflineBranchSelection(CUSTOM_SHOP_SENTINEL);
+                          }
+                          setOfflineCustomBranch(val);
+                        }}
+                        placeholder="Enter your store / branch name"
                       />
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => void handleOfflinePanelSubmit()}
+                      className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#0B63B8] px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-[#09539B] disabled:opacity-60 whitespace-nowrap shrink-0"
+                    >
+                      <WifiOff className="h-3.5 w-3.5" />
+                      <span>{isSubmitting ? 'Opening Offline Mode...' : 'Enter Offline Mode'}</span>
+                    </button>
+                  </div>
+                )}
+
+                {trialExpiredPrompt && (
+                  <div className="mt-2 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-xs">
+                    <p className="font-bold text-amber-950">
+                      Subscription Payment Required
+                    </p>
+                    <p className="mt-0.5 text-xs leading-snug text-amber-900">
+                      Submit your payment reference below so an administrator can confirm payment
+                      and restore your full access.
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <input
-                        type={showPassword ? 'text' : 'password'}
-                        value={offlinePassword}
-                        onChange={(e) => setOfflinePassword(e.target.value)}
-                        placeholder="Password (required if already saved)"
-                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                        type="text"
+                        value={paymentRefInput}
+                        onChange={(e) => setPaymentRefInput(e.target.value)}
+                        placeholder="Payment ref / receipt no."
+                        className="min-h-9 min-w-[140px] flex-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
                       />
                       <button
-                        type="submit"
+                        type="button"
                         disabled={isSubmitting}
-                        className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#040D1E] px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-60"
+                        onClick={() => void handleSubmitPaymentRef()}
+                        className="min-h-9 shrink-0 rounded-lg bg-[#C8161D] px-3 py-1 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-60"
                       >
-                        <WifiOff className="h-3.5 w-3.5 text-[#FCD223]" />
-                        <span>Enter Offline Mode</span>
+                        Submit Ref
                       </button>
-                    </form>
-                  )}
-                </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
-                <p className="text-center text-xs text-slate-600">
-                  New to Demaadi?{' '}
+            {mode === 'recover' && (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900 sm:text-lg">
+                      Recover Account
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Request an admin reset or enter a recovery code.
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => switchMode('signup')}
-                    className="font-bold text-[#C8161D] hover:underline"
+                    onClick={() => switchMode('login')}
+                    className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
                   >
-                    Create an account
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Sign In</span>
                   </button>
-                </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-1 rounded-xl bg-slate-100 p-1 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoverStep('request');
+                      setErrorMsg(null);
+                    }}
+                    className={`min-h-8 rounded-lg px-2 py-1 text-xs font-bold transition-colors ${
+                      recoverStep === 'request'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Request Admin Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoverStep('code');
+                      setErrorMsg(null);
+                    }}
+                    className={`min-h-8 rounded-lg px-2 py-1 text-xs font-bold transition-colors ${
+                      recoverStep === 'code'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Have Recovery Code
+                  </button>
+                </div>
+
+                {recoverStep === 'request' ? (
+                  <form onSubmit={handleRecoverRequestSubmit} className="space-y-2.5">
+                    <div>
+                      <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                        Email or Username
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={recoverIdentifier}
+                        onChange={(e) => setRecoverIdentifier(e.target.value)}
+                        placeholder="name@company.com or username"
+                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                        Branch or Contact Note (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={recoverNote}
+                        onChange={(e) => setRecoverNote(e.target.value)}
+                        placeholder="e.g. Accra Central branch · phone or shift"
+                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#040D1E] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
+                    >
+                      <ShieldCheck className="h-4 w-4" />
+                      <span>{isSubmitting ? 'Sending Request...' : 'Request Account Recovery'}</span>
+                    </button>
+
+                    <div className="text-center text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoverStep('code');
+                          setErrorMsg(null);
+                        }}
+                        className="font-semibold text-[#C8161D] hover:underline"
+                      >
+                        Already got a recovery code? Reset password now
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleRecoverCompleteSubmit} className="space-y-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Email or Username
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          autoComplete="username"
+                          value={recoverIdentifier}
+                          onChange={(e) => setRecoverIdentifier(e.target.value)}
+                          placeholder="username"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Recovery Code
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          autoComplete="one-time-code"
+                          value={recoveryCode}
+                          onChange={(e) => setRecoveryCode(e.target.value.toUpperCase())}
+                          placeholder="K9P4M7QX"
+                          className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold tracking-wider text-slate-900 uppercase focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          New Password (8+)
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            minLength={8}
+                            autoComplete="new-password"
+                            value={recoverNewPassword}
+                            onChange={(e) => setRecoverNewPassword(e.target.value)}
+                            placeholder="New password"
+                            className="min-h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                            title={showPassword ? 'Hide password' : 'Show password'}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
+                          >
+                            {showPassword ? (
+                              <EyeOff className="h-4 w-4" />
+                            ) : (
+                              <Eye className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                          Confirm Password
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            required
+                            minLength={8}
+                            autoComplete="new-password"
+                            value={recoverConfirmPassword}
+                            onChange={(e) => setRecoverConfirmPassword(e.target.value)}
+                            placeholder="Confirm"
+                            className="min-h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            aria-label={showPassword ? 'Hide confirm password' : 'Show confirm password'}
+                            title={showPassword ? 'Hide password' : 'Show password'}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
+                          >
+                            {showPassword ? (
+                              <EyeOff className="h-4 w-4" />
+                            ) : (
+                              <Eye className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#C8161D] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-[#a91218] disabled:opacity-60"
+                    >
+                      <KeyRound className="h-4 w-4" />
+                      <span>{isSubmitting ? 'Resetting...' : 'Reset Password & Sign In'}</span>
+                    </button>
+                  </form>
+                )}
               </div>
             )}
 
             {mode === 'signup' && (
-              <form onSubmit={handleSignupSubmit} autoComplete="on" className="space-y-3">
-                <div>
-                  <h2 className="font-display text-xl leading-tight font-extrabold text-slate-900">
-                    Sign Up
-                  </h2>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    Create your account and start using Demaadi immediately — no approval wait.
+              <form onSubmit={handleSignupSubmit} className="space-y-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900 sm:text-lg">
+                      Create Account
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Requires system administrator approval.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleShareSignupUrl()}
+                    title="Share signup link"
+                    className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  >
+                    <Share2 className="h-3.5 w-3.5" />
+                    <span>Share</span>
+                  </button>
+                </div>
+
+                {linkShareNotice && (
+                  <p className="text-xs font-semibold text-emerald-700">{linkShareNotice}</p>
+                )}
+
+                {/* Prominent Trial Version Notification & Terms */}
+                <section
+                  aria-label="Trial Version details"
+                  className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] p-3 text-[#0B1220]"
+                >
+                  <p className="font-display text-xs font-extrabold tracking-wide text-[#0B4A8A] uppercase sm:text-sm">
+                    WELCOME! YOU ARE ABOUT TO ENTER THE TRIAL VERSION.
                   </p>
+                  <ol className="mt-1.5 space-y-1 text-xs leading-snug font-medium text-slate-800">
+                    <li>1. Every eligible new user receives Trial Version access.</li>
+                    <li>2. All application features will be available during the trial.</li>
+                    <li>3. A subscription payment will be required after the trial expires.</li>
+                    <li>4. Full access will be restored after successful payment.</li>
+                  </ol>
+                </section>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Full Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={signupName}
+                      onChange={(e) => setSignupName(e.target.value)}
+                      placeholder="Kwame Mensah"
+                      className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Email
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={signupEmail}
+                      onChange={(e) => setSignupEmail(e.target.value)}
+                      placeholder="name@company.com"
+                      className="min-h-9 w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                    />
+                  </div>
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="signup-fullname"
-                    className="mb-1 block text-xs font-bold text-slate-700"
-                  >
-                    Full Name
-                  </label>
-                  <input
-                    id="signup-fullname"
-                    type="text"
-                    required
-                    autoComplete="name"
-                    value={signupFullName}
-                    onChange={(e) => setSignupFullName(e.target.value)}
-                    placeholder="Kwame Mensah"
-                    className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="signup-username"
-                    className="mb-1 block text-xs font-bold text-slate-700"
-                  >
-                    Username
-                  </label>
-                  <input
-                    id="signup-username"
-                    name="username"
-                    type="text"
-                    autoComplete="username"
-                    value={signupUsername}
-                    onChange={(e) => setSignupUsername(e.target.value)}
-                    placeholder="kwame.mensah"
-                    className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="signup-email"
-                    className="mb-1 block text-xs font-bold text-slate-700"
-                  >
-                    Email Address
-                  </label>
-                  <input
-                    id="signup-email"
-                    name="email"
-                    type="email"
-                    required={isOnline}
-                    autoComplete="email"
-                    value={signupEmail}
-                    onChange={(e) => setSignupEmail(e.target.value)}
-                    placeholder="name@company.com"
-                    className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                  <label className="mb-0.5 block text-xs font-bold text-slate-700">
                     Shop / Branch (Optional)
                   </label>
                   <ShopBranchSelect
@@ -1098,203 +1353,106 @@ export function AuthGate({
                     extraBranches={authStatus?.availableBranches}
                     required={false}
                     onSelectionChange={(val) => setSignupBranchSelection(val)}
-                    onCustomValueChange={(val) => setSignupCustomBranch(val)}
-                    placeholder="Enter your shop name"
+                    onCustomValueChange={(val) => {
+                      if (signupBranchSelection !== CUSTOM_SHOP_SENTINEL) {
+                        setSignupBranchSelection(CUSTOM_SHOP_SENTINEL);
+                      }
+                      setSignupCustomBranch(val);
+                    }}
+                    placeholder="Enter your store / branch name"
                   />
                 </div>
 
-                <div>
-                  <label
-                    htmlFor="signup-password"
-                    className="mb-1 block text-xs font-bold text-slate-700"
-                  >
-                    Password
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      id="signup-password"
-                      name="password"
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      minLength={4}
-                      autoComplete="new-password"
-                      value={signupPassword}
-                      onChange={(e) => setSignupPassword(e.target.value)}
-                      placeholder="Create a password (min 4 characters)"
-                      className="min-h-11 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      title={showPassword ? 'Hide password' : 'Show password'}
-                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D]"
-                    >
-                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    </button>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Password (8+)
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        autoComplete="new-password"
+                        value={signupPassword}
+                        onChange={(e) => setSignupPassword(e.target.value)}
+                        placeholder="Password"
+                        className="min-h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        title={showPassword ? 'Hide password' : 'Show password'}
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-0.5 block text-xs font-bold text-slate-700">
+                      Confirm
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        autoComplete="new-password"
+                        value={signupConfirmPassword}
+                        onChange={(e) => setSignupConfirmPassword(e.target.value)}
+                        placeholder="Re-enter"
+                        className="min-h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none sm:text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide confirm password' : 'Show confirm password'}
+                        title={showPassword ? 'Hide password' : 'Show password'}
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700 transition-colors hover:bg-slate-200/70"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 select-none">
+                {/* Mandatory Trial Version Acceptance Checkbox */}
+                <label
+                  htmlFor="trial-terms-checkbox"
+                  className="flex cursor-pointer items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs leading-snug font-semibold text-slate-800 hover:bg-slate-100"
+                >
                   <input
+                    id="trial-terms-checkbox"
                     type="checkbox"
-                    checked={rememberCredentials}
-                    onChange={(e) => setRememberCredentials(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 accent-[#C8161D]"
+                    required
+                    checked={acceptedTrialTerms}
+                    onChange={(e) => setAcceptedTrialTerms(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 text-[#C8161D] accent-[#C8161D] focus:ring-[#C8161D]"
                   />
-                  <span>Remember my credentials on this device</span>
+                  <span>
+                    I understand and agree to the Trial Version terms and conditions.
+                  </span>
                 </label>
 
                 <button
                   type="submit"
-                  disabled={isSubmitting}
-                  className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#C8161D] px-4 py-2.5 text-base font-extrabold text-white shadow-xs transition-colors hover:bg-[#a91218] active:scale-[0.99] disabled:opacity-60"
+                  disabled={isSubmitting || !acceptedTrialTerms}
+                  className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#C8161D] px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-[#a91218] disabled:cursor-not-allowed disabled:opacity-55"
                 >
-                  <UserPlus className="h-5 w-5" />
-                  <span>{isSubmitting ? 'Creating Account...' : 'Create Account & Sign In'}</span>
+                  <UserPlus className="h-4 w-4" />
+                  <span>{isSubmitting ? 'Creating Account...' : 'Sign Up'}</span>
                 </button>
-
-                <p className="pt-1 text-center text-xs text-slate-600">
-                  Already have an account?{' '}
-                  <button
-                    type="button"
-                    onClick={() => switchMode('login')}
-                    className="font-bold text-[#C8161D] hover:underline"
-                  >
-                    Sign In
-                  </button>
-                </p>
-              </form>
-            )}
-
-            {mode === 'recover' && (
-              <form onSubmit={handleRecoverSubmit} className="space-y-3.5">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <KeyRound className="h-5 w-5 text-[#C8161D]" />
-                    <h2 className="font-display text-xl leading-tight font-extrabold text-slate-900">
-                      Recover Account
-                    </h2>
-                  </div>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    Request a one-time recovery code from the administrator or enter the code you
-                    received.
-                  </p>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="recover-identifier"
-                    className="mb-1 block text-xs font-bold text-slate-700"
-                  >
-                    Username or Email
-                  </label>
-                  <input
-                    id="recover-identifier"
-                    type="text"
-                    required
-                    value={recoverIdentifier}
-                    onChange={(e) => setRecoverIdentifier(e.target.value)}
-                    placeholder="Enter username or email"
-                    className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                {recoverStep === 'request' ? (
-                  <div>
-                    <label
-                      htmlFor="recover-note"
-                      className="mb-1 block text-xs font-bold text-slate-700"
-                    >
-                      Note for Administrator (Optional)
-                    </label>
-                    <input
-                      id="recover-note"
-                      type="text"
-                      value={recoverNote}
-                      onChange={(e) => setRecoverNote(e.target.value)}
-                      placeholder="e.g. Forgot password at store"
-                      className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                    />
-                  </div>
-                ) : (
-                  <>
-                    <div>
-                      <label
-                        htmlFor="recover-code"
-                        className="mb-1 block text-xs font-bold text-slate-700"
-                      >
-                        One-Time Recovery Code
-                      </label>
-                      <input
-                        id="recover-code"
-                        type="text"
-                        required
-                        value={recoverCode}
-                        onChange={(e) => setRecoverCode(e.target.value)}
-                        placeholder="Enter 8-character code"
-                        className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 font-mono text-base text-slate-900 uppercase focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="recover-new-password"
-                        className="mb-1 block text-xs font-bold text-slate-700"
-                      >
-                        New Password (min 8 characters)
-                      </label>
-                      <input
-                        id="recover-new-password"
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        minLength={8}
-                        value={recoverNewPassword}
-                        onChange={(e) => setRecoverNewPassword(e.target.value)}
-                        placeholder="Enter new password"
-                        className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                      />
-                    </div>
-                  </>
-                )}
-
-                <div className="flex flex-col gap-2">
-                  <button
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#040D1E] px-4 py-2 text-sm font-bold text-white hover:bg-slate-800 disabled:opacity-60"
-                  >
-                    <KeyRound className="h-4 w-4" />
-                    <span>
-                      {isSubmitting
-                        ? 'Submitting...'
-                        : recoverStep === 'request'
-                          ? 'Request Recovery Code'
-                          : 'Reset Password & Sign In'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRecoverStep((s) => (s === 'request' ? 'complete' : 'request'))
-                    }
-                    className="text-xs font-semibold text-[#0B63B8] hover:underline"
-                  >
-                    {recoverStep === 'request'
-                      ? 'Already have a recovery code?'
-                      : 'Need to request a recovery code first?'}
-                  </button>
-                </div>
-
-                <p className="pt-1 text-center text-xs text-slate-600">
-                  Remembered your password?{' '}
-                  <button
-                    type="button"
-                    onClick={() => switchMode('login')}
-                    className="font-bold text-[#C8161D] hover:underline"
-                  >
-                    Back to Sign In
-                  </button>
-                </p>
               </form>
             )}
           </div>

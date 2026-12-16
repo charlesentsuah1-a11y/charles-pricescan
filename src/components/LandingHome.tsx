@@ -50,6 +50,14 @@ export function LandingHome({
           )}
           <span aria-hidden="true">·</span>
           <span>{isOnline ? 'Connected' : 'Offline mode'}</span>
+          {user.subscriptionStatus === 'trial' && typeof user.trialDaysRemaining === 'number' && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-semibold text-[#8C4A0B]">
+                Trial Version ({user.trialDaysRemaining}d left)
+              </span>
+            </>
+          )}
         </div>
 
         <div className="mt-0.5 flex items-center justify-between gap-2">
