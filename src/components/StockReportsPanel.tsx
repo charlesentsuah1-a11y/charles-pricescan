@@ -1354,24 +1354,24 @@ export function StockReportsPanel({
             </div>
 
             {/* Summary KPIs */}
-            <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 sm:grid-cols-5">
-              <div>
+            <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 border-t border-slate-100 pt-4 sm:grid-cols-3">
+              <div className="min-w-0">
                 <p className="text-xs font-medium text-slate-500">Matching Lots</p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#0B1220] tabular-nums">
+                <p className="mt-0.5 font-mono text-base font-extrabold text-[#0B1220] tabular-nums sm:text-lg">
                   {(regData?.summary.matchingRecords ?? 0).toLocaleString()}
                 </p>
               </div>
-              <div>
+              <div className="min-w-0">
                 <p className="text-xs font-medium text-slate-500">Balance Qty</p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#0B1220] tabular-nums">
+                <p className="mt-0.5 font-mono text-base font-extrabold text-[#0B1220] tabular-nums sm:text-lg">
                   {(regData?.summary.totalQty ?? 0).toLocaleString(undefined, {
                     maximumFractionDigits: 2,
                   })}
                 </p>
               </div>
-              <div>
+              <div className="min-w-0">
                 <p className="text-xs font-medium text-slate-500">Value of Goods</p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#0B1220] tabular-nums">
+                <p className="mt-0.5 font-mono text-base font-extrabold text-[#0B1220] tabular-nums sm:text-lg">
                   GH₵{' '}
                   {(regData?.summary.totalValue ?? 0).toLocaleString(undefined, {
                     minimumFractionDigits: 2,
@@ -1379,11 +1379,11 @@ export function StockReportsPanel({
                   })}
                 </p>
               </div>
-              <div>
+              <div className="min-w-0">
                 <p className="text-xs font-medium text-[#C8161D]">
                   Expired ({(regData?.summary.expiredCount ?? 0).toLocaleString()})
                 </p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#C8161D] tabular-nums">
+                <p className="mt-0.5 font-mono text-base font-extrabold text-[#C8161D] tabular-nums sm:text-lg">
                   GH₵{' '}
                   {(regData?.summary.expiredValue ?? 0).toLocaleString(undefined, {
                     minimumFractionDigits: 2,
@@ -1391,11 +1391,11 @@ export function StockReportsPanel({
                   })}
                 </p>
               </div>
-              <div>
+              <div className="min-w-0">
                 <p className="text-xs font-medium text-[#D97706]">
                   Close ≤30d ({(regData?.summary.expiring30DaysCount ?? 0).toLocaleString()})
                 </p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#D97706] tabular-nums">
+                <p className="mt-0.5 font-mono text-base font-extrabold text-[#D97706] tabular-nums sm:text-lg">
                   GH₵{' '}
                   {(regData?.summary.expiring30DaysValue ?? 0).toLocaleString(undefined, {
                     minimumFractionDigits: 2,

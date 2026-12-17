@@ -20,7 +20,18 @@ import {
 } from 'lucide-react';
 import {AuthGate, type AuthSuccessOptions} from './components/AuthGate.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
+import {SubscriptionLockScreen} from './components/SubscriptionLockScreen.tsx';
 import {apiUrl} from './utils/apiUrl.ts';
+import {
+  type MomoAccessEvaluation,
+  type MomoStoredUser,
+  clearActiveMomoSession,
+  evaluateMomoAccess,
+  getLocalDateString,
+  momoUserToAuthUser,
+  restoreActiveMomoSession,
+  syncEvaluatedStatusInStorage,
+} from './utils/momoSubscription.ts';
 import {
   clearCachedActiveSession,
   restoreCachedOfflineSession,
@@ -183,6 +194,10 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [isOfflineSession, setIsOfflineSession] = useState(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [momoUser, setMomoUser] = useState<MomoStoredUser | null>(null);
+  const [showSubscriptionPage, setShowSubscriptionPage] = useState(false);
+  const [subscriptionNotice, setSubscriptionNotice] = useState<string | null>(null);
+  const [todayDateStr, setTodayDateStr] = useState<string>(() => getLocalDateString());
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [pendingAdminCount, setPendingAdminCount] = useState(0);
 
@@ -233,10 +248,14 @@ export default function App() {
   const feedbackModeRef = useRef<ScanFeedbackMode>(feedbackMode);
   feedbackModeRef.current = feedbackMode;
 
+  const momoEvaluation: MomoAccessEvaluation | null = momoUser
+    ? evaluateMomoAccess(momoUser, todayDateStr)
+    : null;
+
   const isApprovedSession = Boolean(
     currentUser &&
       currentUser.status === 'approved' &&
-      (Boolean(authToken) || isOfflineSession),
+      (Boolean(authToken) || isOfflineSession || Boolean(momoUser)),
   );
   const effectiveOnline = isOnline && !isOfflineSession;
   const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
@@ -354,74 +373,61 @@ export default function App() {
     });
   }, [handleUnauthorized]);
 
-  // On page load: check session token in cookie against Redis (/api/auth/session).
-  // When offline or server unreachable, restore cached approved offline session seamlessly.
+  // Re-check local calendar date every minute and whenever window regains focus or localStorage updates
+  useEffect(() => {
+    const checkCalendarAndStorage = () => {
+      const nextToday = getLocalDateString();
+      setTodayDateStr(nextToday);
+      const restored = restoreActiveMomoSession(nextToday);
+      if (restored) {
+        setMomoUser(restored.user);
+        setCurrentUser(momoUserToAuthUser(restored.user, nextToday));
+      }
+    };
+
+    const intervalId = window.setInterval(checkCalendarAndStorage, 60_000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        checkCalendarAndStorage();
+      }
+    };
+    window.addEventListener('focus', checkCalendarAndStorage);
+    window.addEventListener('storage', checkCalendarAndStorage);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', checkCalendarAndStorage);
+      window.removeEventListener('storage', checkCalendarAndStorage);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, []);
+
+  // On page load: check localStorage MTN MoMo user session first so app works 100% without a backend
   useEffect(() => {
     let active = true;
     const bootstrapEpoch = authEpochRef.current;
 
     async function checkSessionOnLoad() {
-      const offlineAtBoot = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (offlineAtBoot) {
-        const cached = restoreCachedOfflineSession();
-        if (cached && active && bootstrapEpoch === authEpochRef.current) {
-          hasRecordedSessionUseRef.current = true;
-          authTokenRef.current = null;
-          setAuthToken(null);
-          setIsOfflineSession(true);
-          setCurrentUser(cached.user);
-          setAuthNotice(null);
-          setAuthStatusLoaded(true);
-          void recordLocalAppUse('session', true);
-          return;
-        }
+      const today = getLocalDateString();
+      setTodayDateStr(today);
+
+      const localMomo = restoreActiveMomoSession(today);
+      if (localMomo && active && bootstrapEpoch === authEpochRef.current) {
+        hasRecordedSessionUseRef.current = true;
+        authTokenRef.current = null;
+        setAuthToken(null);
+        setIsOfflineSession(false);
+        setMomoUser(localMomo.user);
+        setCurrentUser(momoUserToAuthUser(localMomo.user, today));
+        setAuthNotice(null);
+        setAuthStatusLoaded(true);
+        void recordLocalAppUse('session', !navigator.onLine);
+        void refreshAuthStatus();
+        return;
       }
 
-      const [statusResult, sessionRes] = await Promise.all([
-        refreshAuthStatus().catch(() => {}),
-        fetchWithTimeout(
-          '/api/auth/session',
-          {
-            method: 'GET',
-            credentials: 'include',
-          },
-          5000,
-        ).catch(() => null),
-      ]);
-      void statusResult;
-      if (!active || bootstrapEpoch !== authEpochRef.current) return;
-
-      if (sessionRes?.ok) {
-        const data = (await sessionRes.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
-        if (
-          active &&
-          bootstrapEpoch === authEpochRef.current &&
-          data.token &&
-          data.user &&
-          data.user.status === 'approved'
-        ) {
-          hasRecordedSessionUseRef.current = true;
-          authTokenRef.current = data.token;
-          setAuthToken(data.token);
-          setIsOfflineSession(false);
-          setCurrentUser(data.user);
-          setAuthNotice(null);
-          setAuthStatusLoaded(true);
-          void saveOnlineAuthSession(data.user);
-          void recordLocalAppUse('session', false);
-          return;
-        }
-      } else if (sessionRes && (sessionRes.status === 401 || sessionRes.status === 403)) {
-        // Explicit server rejection (revoked, suspended, or expired) -> clear cached session
-        clearCachedActiveSession();
-        if (sessionRes.status === 403) {
-          const errData = (await sessionRes.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-          if (errData.message) {
-            setAuthNotice(errData.message);
-          }
-        }
-      } else {
-        // Network error, timeout, or 502/503 server restart -> restore cached offline session for any user
+      const offlineAtBoot = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineAtBoot) {
         const cached = restoreCachedOfflineSession();
         if (cached && active && bootstrapEpoch === authEpochRef.current) {
           hasRecordedSessionUseRef.current = true;
@@ -440,9 +446,12 @@ export default function App() {
         authTokenRef.current = null;
         setIsOfflineSession(false);
         setAuthToken(null);
+        setMomoUser(null);
         setCurrentUser(null);
         setAuthStatusLoaded(true);
       }
+
+      void refreshAuthStatus();
     }
 
     void checkSessionOnLoad();
@@ -589,11 +598,32 @@ export default function App() {
     (token: string | null, user: AuthUser, options?: AuthSuccessOptions) => {
       authEpochRef.current += 1;
       hasRecordedSessionUseRef.current = true;
+      const today = getLocalDateString();
+      setTodayDateStr(today);
+
+      if (options?.momoUser) {
+        const synced = syncEvaluatedStatusInStorage(options.momoUser, today);
+        authTokenRef.current = null;
+        setAuthToken(null);
+        setIsOfflineSession(false);
+        setMomoUser(synced.user);
+        setCurrentUser(momoUserToAuthUser(synced.user, today));
+        setShowSubscriptionPage(false);
+        setSubscriptionNotice(null);
+        setAuthNotice(null);
+        setActivePanel('home');
+        void recordLocalAppUse('session', !navigator.onLine);
+        return;
+      }
+
       const offline = Boolean(options?.isOfflineSession || !token);
       authTokenRef.current = offline ? null : token;
       setAuthToken(offline ? null : token);
       setIsOfflineSession(offline);
+      setMomoUser(null);
       setCurrentUser(user);
+      setShowSubscriptionPage(false);
+      setSubscriptionNotice(null);
       setAuthNotice(null);
       setActivePanel('home');
       if (offline) {
@@ -616,11 +646,11 @@ export default function App() {
         void saveOnlineAuthSession(updatedUser, updatedPassword);
       } else if (isOfflineSession) {
         saveOfflineActiveSession(updatedUser);
-      } else {
+      } else if (!momoUser) {
         void saveOnlineAuthSession(updatedUser, updatedPassword);
       }
     },
-    [isOfflineSession],
+    [isOfflineSession, momoUser],
   );
 
   const handleLogout = useCallback(async () => {
@@ -629,9 +659,13 @@ export default function App() {
     activeRequestIdRef.current += 1;
     hasRecordedSessionUseRef.current = false;
     authTokenRef.current = null;
+    clearActiveMomoSession();
     clearCachedActiveSession();
     setIsOfflineSession(false);
     setAuthToken(null);
+    setMomoUser(null);
+    setShowSubscriptionPage(false);
+    setSubscriptionNotice(null);
     setCurrentUser(null);
     setIsScanning(false);
     setBarcode('');
@@ -1285,7 +1319,7 @@ export default function App() {
     );
   }
 
-  // Enforce full-screen access gate until signed in with an active Redis session
+  // Enforce full-screen access gate until signed in
   if (!isApprovedSession || !currentUser) {
     return (
       <AuthGate
@@ -1293,6 +1327,35 @@ export default function App() {
         isOnline={isOnline}
         externalNotice={authNotice}
         onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  // Enforce strict Dashboard lock when 30-day trial or 1-month subscription has ended,
+  // or show the voluntary Subscription Renewal screen when requested from Dashboard
+  if (momoUser && momoEvaluation && (momoEvaluation.locked || showSubscriptionPage)) {
+    return (
+      <SubscriptionLockScreen
+        user={momoUser}
+        evaluation={momoEvaluation}
+        isVoluntaryRenew={!momoEvaluation.locked && showSubscriptionPage}
+        onBackToDashboard={
+          !momoEvaluation.locked
+            ? () => {
+                setShowSubscriptionPage(false);
+              }
+            : undefined
+        }
+        onSubscriptionActivated={(updatedUser, successMessage) => {
+          const today = getLocalDateString();
+          setTodayDateStr(today);
+          setMomoUser(updatedUser);
+          setCurrentUser(momoUserToAuthUser(updatedUser, today));
+          setShowSubscriptionPage(false);
+          setSubscriptionNotice(successMessage);
+          setActivePanel('home');
+        }}
+        onSignOut={() => void handleLogout()}
       />
     );
   }
@@ -1661,6 +1724,73 @@ export default function App() {
         </div>
       )}
 
+      {/* Trial or Active Paid Subscription Top Banner */}
+      {momoUser && momoEvaluation && !momoEvaluation.locked && (
+        momoEvaluation.mode === 'trial' ? (
+          <div
+            role="status"
+            data-testid="trial-top-banner"
+            className="shrink-0 border-b border-amber-300 bg-[#FFF9E6] px-3 py-2 text-[#78350F] sm:px-6"
+          >
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
+              <span>{momoEvaluation.bannerText}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsScanning(false);
+                  setShowSubscriptionPage(true);
+                }}
+                className="rounded-lg bg-[#0F8A4B] px-3 py-1 text-xs font-extrabold text-white shadow-2xs transition-colors hover:bg-[#0B6938] whitespace-nowrap"
+              >
+                Subscribe Now (10 GHS)
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div
+            role="status"
+            data-testid="subscription-top-banner"
+            className="shrink-0 border-b border-emerald-200 bg-[#EEFAF2] px-3 py-1.5 text-[#065F46] sm:px-6"
+          >
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs font-bold">
+              <span>{momoEvaluation.bannerText}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsScanning(false);
+                  setShowSubscriptionPage(true);
+                }}
+                className="rounded-lg bg-[#0F8A4B] px-3 py-1 text-xs font-extrabold text-white shadow-2xs transition-colors hover:bg-[#0B6938] whitespace-nowrap"
+              >
+                Renew Subscription
+              </button>
+            </div>
+          </div>
+        )
+      )}
+
+      {subscriptionNotice && (
+        <div
+          role="status"
+          className="shrink-0 border-b border-emerald-300 bg-emerald-100 px-3 py-2 text-emerald-950 sm:px-6"
+        >
+          <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-xs font-bold sm:text-sm">
+            <div className="flex min-w-0 items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#0F8A4B]" />
+              <span>{subscriptionNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSubscriptionNotice(null)}
+              aria-label="Dismiss payment confirmation"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-emerald-900 hover:bg-emerald-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
       <main
         className={`app-scaled-surface mx-auto flex w-full max-w-6xl flex-1 flex-col px-2.5 pt-1.5 sm:px-6 sm:py-4 ${
@@ -1793,6 +1923,14 @@ export default function App() {
                   setIsScanning(false);
                   void executeLookup(selectedCode);
                 }}
+                onOpenSubscription={
+                  momoUser
+                    ? () => {
+                        setIsScanning(false);
+                        setShowSubscriptionPage(true);
+                      }
+                    : undefined
+                }
                 onLogout={() => void handleLogout()}
               />
             </div>

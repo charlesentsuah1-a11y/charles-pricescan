@@ -18,100 +18,156 @@ interface GuideStep {
 const GUIDE_STEPS: GuideStep[] = [
   {
     step: '1',
-    title: 'Sign In to Your Store Account',
-    badge: 'Access & Offline Ready',
+    title: 'Sign In to the App',
+    badge: 'Getting Started',
     badgeColor: 'bg-[#FFF5F5] text-[#C8161D] border-[#C8161D]/20',
     image: '/guide/01-signin.png',
     summary:
-      'Open Demaadi and sign in using your staff email or username and password. Once signed in online, you can keep scanning even without internet.',
+      'Open Demaadi and log in with your company email or username and password when you have internet.',
     bullets: [
-      'Enter your email or username and password, then tap Sign In.',
-      'Use the top - T + buttons anytime to adjust text size from 0.5x to 20x.',
-      'Tap Forgot Password / Recover Account if you need admin help resetting access.',
+      'Type your email or username and password, then tap the red Sign In button.',
+      'Tap Forgot password? if you need an administrator to reset your password.',
+      'Use the - T 1x + control in the top bar anytime to make text bigger (up to 20x).',
     ],
   },
   {
     step: '2',
-    title: 'New Staff: Trial Version Sign Up',
-    badge: 'Registration',
-    badgeColor: 'bg-[#FFF7DA] text-[#8C4A0B] border-amber-300',
-    image: '/guide/02-signup-trial.png',
+    title: 'Sign In Without Internet (Offline Mode)',
+    badge: 'Offline Access',
+    badgeColor: 'bg-[#EAF5FF] text-[#0B63B8] border-[#0B63B8]/25',
+    image: '/guide/02-offline-signin.png',
     summary:
-      'New staff members can request an account under the Trial Version from the Sign Up tab.',
+      'Every staff member can sign in and keep working even when mobile data or Wi-Fi is off.',
     bullets: [
-      'Read the Trial Version notice and select your assigned store branch.',
-      'Tick the mandatory trial terms checkbox before tapping Create Account.',
-      'Your administrator approves your account so you can sign in and access all features.',
+      'Tap Offline Mode Sign-In (or the blue Continue in Offline Mode banner).',
+      'Enter your Username or Email, Full Name, and select your Shop / Branch.',
+      'Tap Enter Offline Mode to check prices, record stock receipts, and inspect saved reports offline.',
     ],
   },
   {
     step: '3',
-    title: 'Home Dashboard & Expiry Alerts',
-    badge: 'Main Menu',
-    badgeColor: 'bg-[#EAF5FF] text-[#0B63B8] border-[#0B63B8]/25',
-    image: '/guide/03-landing.png',
+    title: 'Create a New Account (Trial Version)',
+    badge: 'New Users',
+    badgeColor: 'bg-[#FFF7DA] text-[#8C4A0B] border-amber-300',
+    image: '/guide/03-signup-trial.png',
     summary:
-      'Choose one of three main operations from the home screen or tap a quick expiry alert badge.',
+      'New staff members can request an account right from their phone and start with full Trial Version access.',
     bullets: [
-      'Stock Details: Scan barcodes (online) or type item codes (online/offline) to check prices and stock.',
-      'Stock Receipt & Expiry date: Record deliveries and monitor live Next 7d and Next 14d expiry alerts.',
-      'Generate Report: Filter expired/expiring items or review received deliveries.',
+      'Open the Sign Up tab and read the blue Trial Version notice.',
+      'Fill in your Full Name, Email, Shop / Branch, and a password (8+ characters).',
+      'Tick the Trial Version checkbox and tap Sign Up so an administrator can approve your account.',
     ],
   },
   {
     step: '4',
-    title: 'Stock Details (Price & Live Stock Check)',
-    badge: 'Scanner & Lookup',
-    badgeColor: 'bg-[#EAF5FF] text-[#0B63B8] border-[#0B63B8]/25',
-    image: '/guide/04-stock-details.png',
+    title: 'Home Screen & Colour-Coded Tiles',
+    badge: 'Main Menu',
+    badgeColor: 'bg-[#EEFAF2] text-[#0F8A4B] border-emerald-300',
+    image: '/guide/04-landing.png',
     summary:
-      'Point your camera at a barcode or type an item code to view selling price, promo price, and live warehouse/shop stock.',
+      'The home menu uses three clear colour shades so you can jump straight to the task you need.',
     bullets: [
-      'Tap Scan (red button) to open the camera scanner, or type a code and tap Lookup.',
-      'Green Selling Price, Blue Promo Price, and Warehouse/Shop stock cards update instantly.',
-      'Tap Clear (yellow button) before starting your next lookup.',
+      'Blue Tile — Stock Details: Check selling prices, promo prices, and shop/warehouse stock.',
+      'Amber Tile — Stock Receipt & Expiry date: Record deliveries and monitor Next 7d / Next 14d alerts.',
+      'Green Tile — Generate Report: Filter all 83,000+ expiry register lots and export PDF, Excel, or CSV.',
     ],
   },
   {
     step: '5',
-    title: 'Stock Receipt & Expiry Date Entry',
-    badge: 'Receiving Stock',
-    badgeColor: 'bg-[#FFF7DA] text-[#8C4A0B] border-amber-300',
-    image: '/guide/05-stock-receiving.png',
+    title: 'Check Prices & Stock (Stock Details)',
+    badge: 'Price & Stock Check',
+    badgeColor: 'bg-[#EAF5FF] text-[#0B63B8] border-[#0B63B8]/25',
+    image: '/guide/05-stock-details.png',
     summary:
-      'Select your department once for the batch, scan or search items by name, and log cartons, quantities, and expiry dates.',
+      'Scan a barcode with your phone camera or enter an item code to view prices and quantities immediately.',
     bullets: [
-      'Pick your Dept once at the top (tap Lock/Unlock if you want to keep it fixed).',
-      'Scan a barcode, enter a code, or tap By Name to search the catalog.',
-      'Enter Cartons, Qty, and Expiry Date, then save directly or queue in Drafts and tap Save All.',
+      'Tap Enable Viewfinder (or the red Scan button) to scan barcodes when online.',
+      'Or type an Item Code or Barcode (for example 134464) and tap Lookup (works online and offline).',
+      'Check Selling Price (GH₵), Promo Price, Shop Stock Qty, Warehouse Stock Qty, and Pack Size.',
     ],
   },
   {
     step: '6',
-    title: 'Expiry & Stock Receipt Reports',
-    badge: 'Reports & Export',
-    badgeColor: 'bg-[#EEFAF2] text-[#0F8A4B] border-emerald-300',
-    image: '/guide/06-reports.png',
+    title: 'Record Deliveries & Expiry Dates',
+    badge: 'Stock Receiving',
+    badgeColor: 'bg-[#FFF7DA] text-[#8C4A0B] border-amber-300',
+    image: '/guide/06-stock-receiving.png',
     summary:
-      'Track expired or close-to-expiry items and review delivery history across dates and departments.',
+      'Log arriving deliveries quickly so short-dated or expired stock is flagged early.',
     bullets: [
-      'Use one-tap presets: Expired, 1 Day, 7 Days, Close to Expiry (14d), 30 Days, or This Month.',
-      'Switch to the Stock Receipt Report tab to check items received within any date range.',
-      'Tap Export CSV to download a spreadsheet copy for store records.',
+      'Pick your Department (for example CONSUMABLE) once at the top of the card.',
+      'Scan or enter an Item Code (or tap By Name to search by product name).',
+      'Confirm Date Received, Expiry Date, and No. of Cartons, then tap Save as Draft or Save Permanently.',
     ],
   },
   {
     step: '7',
-    title: 'Profile, Display Size & Offline Catalog',
-    badge: 'Settings',
-    badgeColor: 'bg-slate-100 text-slate-700 border-slate-300',
-    image: '/guide/07-profile-settings.png',
+    title: 'Expiry Register Filters & Exports',
+    badge: '83,000+ Lots',
+    badgeColor: 'bg-[#FFF5F5] text-[#C8161D] border-[#C8161D]/20',
+    image: '/guide/07-reports-register.png',
     summary:
-      'Manage your account details, default display text size, password, and offline database status in Profile.',
+      'Filter the company expiry register using any single filter or a combination of filters, then export to PDF, Excel, or CSV.',
     bullets: [
-      'Check your store branch and remaining Trial Version status at the top.',
-      'Adjust Display Settings (Text Size) between 0.5x and 20x anytime.',
-      'View offline stored items and barcodes synced for offline shop lookups.',
+      'Combine Stores, Zones, Departments, Groups, Sub Groups, and Sort Order in any combination.',
+      'Use quick buttons (Expired, 1 Day, 7d, 14d, 30d, This Month) or exact date filters.',
+      'Tap PDF, Excel, or CSV at the top to save or print the filtered report.',
+    ],
+  },
+  {
+    step: '8',
+    title: 'Store Expiry & Stock Receipt Reports',
+    badge: 'Branch Reports',
+    badgeColor: 'bg-[#EEFAF2] text-[#0F8A4B] border-emerald-300',
+    image: '/guide/08-reports-store.png',
+    summary:
+      'Review branch deliveries and store-level expiry alerts recorded directly by your team.',
+    bullets: [
+      'Switch to Store Expiry or Stock Receipts tabs at the top of Generate Report.',
+      'Filter and combine Stores, Zones, Departments, Groups, Sub Groups, and Sort Order.',
+      'Review Total Cartons, Total Qty, Expired Qty, and Close <=30d totals, or export PDF / Excel / CSV.',
+    ],
+  },
+  {
+    step: '9',
+    title: 'Profile, Text Size & Offline Status',
+    badge: 'Settings',
+    badgeColor: 'bg-[#EAF5FF] text-[#0B63B8] border-[#0B63B8]/25',
+    image: '/guide/09-profile-settings.png',
+    summary:
+      'Check your personal branch statistics, adjust display text size, or update your password.',
+    bullets: [
+      'Tap the person icon in the top red bar to open Summary, Lookups, and Edit / Pass tabs.',
+      'Change Display Settings (Text Size 0.5x to 20x) to make all screens easier to read.',
+      'Verify how many items are cached offline at the bottom before tapping Sign Out.',
+    ],
+  },
+  {
+    step: '10',
+    title: 'Price Database & Offline Sync',
+    badge: 'Database & Sync',
+    badgeColor: 'bg-[#FFF7DA] text-[#8C4A0B] border-amber-300',
+    image: '/guide/10-database-sync.png',
+    summary:
+      'Keep both the internal price catalog and the company expiry register updated for fast offline use.',
+    bullets: [
+      'Tap the database cylinder icon in the top bar and hit Sync to refresh prices and barcodes.',
+      'Tap Install App to add Demaadi to your phone home screen for one-tap offline opening.',
+      'Admins can upload fresh Expiry CSV files and staff can tap Sync Offline Copy anytime.',
+    ],
+  },
+  {
+    step: '11',
+    title: 'Admin User & Store Control',
+    badge: 'Administrators',
+    badgeColor: 'bg-[#FFF5F5] text-[#C8161D] border-[#C8161D]/20',
+    image: '/guide/11-admin-users.png',
+    summary:
+      'Administrators can approve new staff accounts, unlock accounts after payment, and check store devices.',
+    bullets: [
+      'Tap the shield icon in the top bar (yellow badge shows pending approvals or resets).',
+      'Filter users by shop or status (Pending, Approved, Suspended) to approve or edit access.',
+      'Use Reset to help staff recover passwords or Share / Copy to invite new branch staff.',
     ],
   },
 ];
@@ -146,11 +202,11 @@ export function AppUserGuideModal({onClose}: AppUserGuideModalProps) {
               <BookOpen className="h-5 w-5" />
             </div>
             <div className="min-w-0">
-              <h2 id="demaadi-guide-title" className="truncate font-display text-base font-extrabold sm:text-lg">
-                Demaadi Pictorial User Guide
+              <h2 id="demaadi-guide-title" className="truncate font-display text-lg font-extrabold sm:text-xl">
+                Demaadi Simple User Guide
               </h2>
-              <p className="truncate text-xs text-white/85">
-                Visual step-by-step guide using real app screens
+              <p className="truncate text-sm text-white/90">
+                Plain step-by-step instructions using real app screens
               </p>
             </div>
           </div>
@@ -159,7 +215,7 @@ export function AppUserGuideModal({onClose}: AppUserGuideModalProps) {
             <a
               href="/demaadi-user-guide.pdf"
               download="Demaadi-User-Guide.pdf"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#FCD223] px-3 py-1.5 text-xs font-extrabold text-[#0B1220] shadow-xs transition-colors hover:bg-[#f2c60d] sm:px-3.5 sm:py-2 sm:text-sm"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#FCD223] px-3.5 py-2 text-sm font-extrabold text-[#0B1220] shadow-xs transition-colors hover:bg-[#f2c60d]"
             >
               <Download className="h-4 w-4 shrink-0" />
               <span>Download PDF</span>
@@ -169,9 +225,9 @@ export function AppUserGuideModal({onClose}: AppUserGuideModalProps) {
               href="/demaadi-user-guide.pdf"
               target="_blank"
               rel="noopener noreferrer"
-              className="hidden items-center gap-1.5 rounded-xl bg-white/15 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-white/25 sm:inline-flex"
+              className="hidden items-center gap-1.5 rounded-xl bg-white/15 px-3 py-2 text-sm font-bold text-white transition-colors hover:bg-white/25 sm:inline-flex"
             >
-              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+              <ExternalLink className="h-4 w-4 shrink-0" />
               <span>Open PDF</span>
             </a>
 
@@ -179,32 +235,32 @@ export function AppUserGuideModal({onClose}: AppUserGuideModalProps) {
               type="button"
               onClick={onClose}
               aria-label="Close user guide"
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 sm:h-9 sm:w-9"
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25"
             >
-              <X className="h-4 w-4 sm:h-5 sm:w-5" />
+              <X className="h-5 w-5" />
             </button>
           </div>
         </div>
 
         {/* Scrollable Pictorial Steps */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto bg-[#F6F7F9] p-3 sm:space-y-5 sm:p-5">
+        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto bg-[#F6F7F9] p-3.5 sm:p-5">
           {/* Quick Summary Strip */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-2xs sm:p-4">
-            <p className="text-xs font-extrabold tracking-wide text-[#C8161D] uppercase">
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+            <p className="text-sm font-extrabold tracking-wide text-[#C8161D] uppercase">
               Quick Start Workflow
             </p>
-            <div className="mt-2 grid grid-cols-2 gap-2 text-xs font-semibold text-slate-700 sm:grid-cols-4">
-              <div className="rounded-xl bg-slate-50 px-3 py-2">
-                1. Sign in or start Trial Version
+            <div className="mt-2.5 grid grid-cols-1 gap-2.5 text-sm font-semibold text-slate-800 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-xl bg-slate-50 px-3.5 py-2.5">
+                1. Sign in online or tap Offline Mode Sign-In
               </div>
-              <div className="rounded-xl bg-slate-50 px-3 py-2">
-                2. Pick Stock Details or Receiving
+              <div className="rounded-xl bg-slate-50 px-3.5 py-2.5">
+                2. Open Stock Details or Stock Receipt
               </div>
-              <div className="rounded-xl bg-slate-50 px-3 py-2">
-                3. Scan barcode or enter item code
+              <div className="rounded-xl bg-slate-50 px-3.5 py-2.5">
+                3. Scan barcode or type item code
               </div>
-              <div className="rounded-xl bg-slate-50 px-3 py-2">
-                4. Track 7d/14d expiry &amp; export CSV
+              <div className="rounded-xl bg-slate-50 px-3.5 py-2.5">
+                4. Filter expiry &amp; export PDF, Excel, or CSV
               </div>
             </div>
           </div>
@@ -214,42 +270,42 @@ export function AppUserGuideModal({onClose}: AppUserGuideModalProps) {
               key={item.step}
               className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs"
             >
-              <div className="grid gap-4 p-3.5 sm:grid-cols-12 sm:items-center sm:p-5">
+              <div className="grid gap-4 p-4 sm:grid-cols-12 sm:items-center sm:p-5">
                 {/* Screenshot */}
                 <div className="sm:col-span-5">
-                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-100 p-1.5 shadow-inner">
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-100 p-2 shadow-inner">
                     <img
                       src={item.image}
                       alt={`${item.title} interface screenshot`}
                       loading="lazy"
-                      className="mx-auto max-h-[340px] w-auto rounded-lg object-contain"
+                      className="mx-auto max-h-[360px] w-auto rounded-lg object-contain"
                     />
                   </div>
                 </div>
 
                 {/* Plain-language Instructions */}
-                <div className="space-y-2.5 sm:col-span-7">
+                <div className="space-y-3 sm:col-span-7">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[#C8161D] text-xs font-extrabold text-white">
+                    <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[#C8161D] text-sm font-extrabold text-white">
                       {item.step}
                     </span>
                     <span
-                      className={`inline-flex items-center rounded-lg border px-2 py-0.5 text-[11px] font-bold ${item.badgeColor}`}
+                      className={`inline-flex items-center rounded-lg border px-2.5 py-1 text-xs font-bold ${item.badgeColor}`}
                     >
                       {item.badge}
                     </span>
                   </div>
 
-                  <h3 className="font-display text-lg font-extrabold tracking-tight text-[#0B1220]">
+                  <h3 className="font-display text-xl font-extrabold tracking-tight text-[#0B1220]">
                     {item.title}
                   </h3>
 
-                  <p className="text-sm leading-relaxed text-slate-600">{item.summary}</p>
+                  <p className="text-base leading-relaxed text-slate-700">{item.summary}</p>
 
-                  <ul className="space-y-1.5 pt-1 text-xs leading-relaxed text-slate-700 sm:text-sm">
+                  <ul className="space-y-2 pt-1 text-[15px] leading-relaxed text-slate-800">
                     {item.bullets.map((bullet, idx) => (
-                      <li key={idx} className="flex items-start gap-2">
-                        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#0B63B8]" />
+                      <li key={idx} className="flex items-start gap-2.5">
+                        <span className="mt-2 h-2 w-2 shrink-0 rounded-full bg-[#0B63B8]" />
                         <span>{bullet}</span>
                       </li>
                     ))}
