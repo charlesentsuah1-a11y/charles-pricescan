@@ -114,6 +114,28 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
       username TEXT,
       created_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS price_comparisons (
+      id TEXT PRIMARY KEY,
+      report_date TEXT NOT NULL,
+      item_code TEXT NOT NULL,
+      barcode TEXT DEFAULT '',
+      item_name TEXT NOT NULL,
+      department TEXT DEFAULT '',
+      db_selling_price REAL NOT NULL DEFAULT 0,
+      db_promo_price REAL NOT NULL DEFAULT 0,
+      live_selling_price REAL NOT NULL DEFAULT 0,
+      live_promo_price REAL NOT NULL DEFAULT 0,
+      price_diff REAL NOT NULL DEFAULT 0,
+      price_diff_pct REAL,
+      promo_diff REAL NOT NULL DEFAULT 0,
+      promo_diff_pct REAL,
+      has_price_change INTEGER NOT NULL DEFAULT 0,
+      has_promo_change INTEGER NOT NULL DEFAULT 0,
+      is_new_promo INTEGER NOT NULL DEFAULT 0,
+      is_ended_promo INTEGER NOT NULL DEFAULT 0,
+      categories_json TEXT NOT NULL DEFAULT '[]',
+      checked_at TEXT NOT NULL
+    )`,
   ];
 
   await db.batch(statements.map((sql) => db.prepare(sql)));

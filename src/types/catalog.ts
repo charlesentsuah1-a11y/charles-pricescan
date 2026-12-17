@@ -427,3 +427,45 @@ export interface ExpiryUploadResponse {
   subGroupsCount: number;
 }
 
+export type PriceComparisonCategory =
+  | 'price_change'
+  | 'promo_change'
+  | 'new_promo'
+  | 'ended_promo';
+
+export interface PriceComparisonRecord {
+  id: string;
+  reportDate: string;
+  itemCode: string;
+  barcode?: string;
+  itemName: string;
+  department: string;
+  dbSellingPrice: number;
+  dbPromoPrice: number;
+  liveSellingPrice: number;
+  livePromoPrice: number;
+  priceDiff: number;
+  priceDiffPct: number | null;
+  promoDiff: number;
+  promoDiffPct: number | null;
+  hasPriceChange: boolean;
+  hasPromoChange: boolean;
+  isNewPromo: boolean;
+  isEndedPromo: boolean;
+  categories: PriceComparisonCategory[];
+  checkedAt: string;
+}
+
+export interface PriceComparisonRunSummary {
+  reportDate: string;
+  comparedCount: number;
+  totalTargetCount: number;
+  notFoundCount: number;
+  errorCount: number;
+  priceChangeCount: number;
+  promoChangeCount: number;
+  newPromoCount: number;
+  endedPromoCount: number;
+  lastRunAt: string | null;
+  status: 'idle' | 'running' | 'completed' | 'paused';
+}

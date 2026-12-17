@@ -101,3 +101,29 @@ CREATE INDEX IF NOT EXISTS idx_scans_barcode ON scans(barcode);
 CREATE INDEX IF NOT EXISTS idx_scans_store ON scans(store);
 CREATE INDEX IF NOT EXISTS idx_scans_entry_date ON scans(entry_date);
 CREATE INDEX IF NOT EXISTS idx_scans_expiry_date ON scans(expiry_date);
+
+CREATE TABLE IF NOT EXISTS price_comparisons (
+  id TEXT PRIMARY KEY,
+  report_date TEXT NOT NULL,
+  item_code TEXT NOT NULL,
+  barcode TEXT DEFAULT '',
+  item_name TEXT NOT NULL,
+  department TEXT DEFAULT '',
+  db_selling_price REAL NOT NULL DEFAULT 0,
+  db_promo_price REAL NOT NULL DEFAULT 0,
+  live_selling_price REAL NOT NULL DEFAULT 0,
+  live_promo_price REAL NOT NULL DEFAULT 0,
+  price_diff REAL NOT NULL DEFAULT 0,
+  price_diff_pct REAL,
+  promo_diff REAL NOT NULL DEFAULT 0,
+  promo_diff_pct REAL,
+  has_price_change INTEGER NOT NULL DEFAULT 0,
+  has_promo_change INTEGER NOT NULL DEFAULT 0,
+  is_new_promo INTEGER NOT NULL DEFAULT 0,
+  is_ended_promo INTEGER NOT NULL DEFAULT 0,
+  categories_json TEXT NOT NULL DEFAULT '[]',
+  checked_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_price_cmp_date ON price_comparisons(report_date);
+CREATE INDEX IF NOT EXISTS idx_price_cmp_code ON price_comparisons(item_code);

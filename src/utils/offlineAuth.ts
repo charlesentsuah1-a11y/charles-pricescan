@@ -342,9 +342,13 @@ export function isCachedTrialExpired(user: AuthUser): boolean {
 
 export function getRememberedOfflineAccounts(): RememberedAuthSummary[] {
   return readOfflineAccounts()
-    .filter((rec) => rec.status === 'approved')
+    .filter((rec) => rec.status === 'approved' || rec.status === 'pending')
     .sort((a, b) => Date.parse(b.lastSignedInAt || '') - Date.parse(a.lastSignedInAt || ''))
-    .map(toSummary);
+    .map((rec) =>
+      rec.status === 'pending'
+        ? toSummary({...rec, status: 'approved'})
+        : toSummary(rec),
+    );
 }
 
 function matchAccountIndex(accounts: OfflineAccountRecord[], identifier: string): number {
@@ -456,14 +460,16 @@ export function restoreCachedOfflineSession(options?: {
     if (!parsed.user || typeof parsed.user !== 'object') {
       return null;
     }
-    if (parsed.user.status !== 'approved') {
+    if (parsed.user.status === 'suspended' || parsed.user.status === 'rejected') {
       return null;
     }
-    if (!options?.allowExpired && isCachedTrialExpired(parsed.user)) {
+    const normalizedUser: AuthUser =
+      parsed.user.status === 'pending' ? {...parsed.user, status: 'approved'} : parsed.user;
+    if (!options?.allowExpired && isCachedTrialExpired(normalizedUser)) {
       return null;
     }
     return {
-      user: parsed.user,
+      user: normalizedUser,
       cachedAt: parsed.cachedAt || new Date().toISOString(),
       mode: parsed.mode === 'online' ? 'online' : 'offline',
     };
@@ -500,28 +506,19 @@ export async function verifyOfflineLogin(
   }
 
   const record = accounts[idx];
-  const matchedSummary = toSummary(record);
+  const matchedSummary = toSummary(
+    record.status === 'pending' ? {...record, status: 'approved'} : record,
+  );
 
-  if (record.status !== 'approved' || record.userSnapshot.status !== 'approved') {
+  if (record.status === 'suspended' || record.status === 'rejected' ||
+      record.userSnapshot.status === 'suspended' || record.userSnapshot.status === 'rejected') {
     return {
       ok: false,
       reason: 'not_approved',
       message:
-        record.status === 'pending'
-          ? 'Your account is pending system administrator approval.'
-          : record.status === 'suspended'
-            ? 'This account was suspended by the administrator.'
-            : 'This account is not approved for access.',
-      matchedAccount: matchedSummary,
-    };
-  }
-
-  if (isCachedTrialExpired(record.userSnapshot)) {
-    return {
-      ok: false,
-      reason: 'trial_expired',
-      message:
-        'Your cached Trial Version has expired. Connect to the internet to renew or verify subscription payment.',
+        record.status === 'suspended' || record.userSnapshot.status === 'suspended'
+          ? 'This account was suspended by the administrator.'
+          : 'This account is not approved for access.',
       matchedAccount: matchedSummary,
     };
   }
@@ -549,6 +546,7 @@ export async function verifyOfflineLogin(
   const now = new Date().toISOString();
   const updatedUser: AuthUser = {
     ...record.userSnapshot,
+    status: 'approved',
     lastLoginAt: now,
     lastUsedAt: now,
     signInCount: (record.userSnapshot.signInCount ?? 0) + 1,
@@ -559,6 +557,7 @@ export async function verifyOfflineLogin(
 
   accounts[idx] = {
     ...record,
+    status: 'approved',
     userSnapshot: updatedUser,
     lastSignedInAt: now,
     hasSignedInBefore: true,

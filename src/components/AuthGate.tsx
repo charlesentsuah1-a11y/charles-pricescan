@@ -8,7 +8,6 @@ import {
   Lock,
   Mail,
   Minus,
-  Phone,
   Plus,
   Smartphone,
   Trash2,
@@ -27,8 +26,6 @@ import {
   listMomoStoredUsers,
   momoUserToAuthUser,
   signInMomoAccountByIdentifier,
-  signupMomoAccount,
-  validateGhanaPhone,
 } from '../utils/momoSubscription.ts';
 import {
   type RememberedCredentialRecord,
@@ -192,11 +189,10 @@ export function AuthGate({
   );
   const [rememberCredentials, setRememberCredentials] = useState(true);
 
-  // Sign Up fields
+  // Sign Up fields (Username & Password)
   const [signupFullName, setSignupFullName] = useState('');
   const [signupUsername, setSignupUsername] = useState('');
   const [signupEmail, setSignupEmail] = useState('');
-  const [signupPhone, setSignupPhone] = useState('');
   const [signupBranchSelection, setSignupBranchSelection] = useState<string>(() =>
     getInitialBranchFromUrl(),
   );
@@ -428,21 +424,19 @@ export function AuthGate({
     setNotFoundPrompt(false);
 
     const cleanName = signupFullName.trim();
-    const cleanUsername = signupUsername.trim().toLowerCase().replace(/\s+/g, '.');
+    const cleanUsername = signupUsername
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, '.')
+      .replace(/[^a-z0-9._-]/g, '');
     const cleanEmail = signupEmail.trim().toLowerCase();
-    const phoneDigits = signupPhone.replace(/\D/g, '');
-    const phoneCheck = phoneDigits ? validateGhanaPhone(signupPhone) : null;
 
     if (cleanName.length < 2) {
       setErrorMsg('Please enter your Full Name.');
       return;
     }
-    if (!cleanUsername || cleanUsername.length < 2) {
-      setErrorMsg('Please enter a Username.');
-      return;
-    }
-    if (phoneCheck && !phoneCheck.valid) {
-      setErrorMsg(phoneCheck.message || 'Please enter a valid 10-digit Ghana phone number.');
+    if (!cleanUsername || cleanUsername.length < 3) {
+      setErrorMsg('Please enter a Username (at least 3 characters).');
       return;
     }
     if (!signupPassword || signupPassword.length < 4) {
@@ -450,11 +444,7 @@ export function AuthGate({
       return;
     }
 
-    const derivedEmail =
-      cleanEmail ||
-      (phoneCheck?.valid
-        ? `${phoneCheck.normalized}@gh.demaadi.local`
-        : `${cleanUsername.replace(/[^a-z0-9._-]/g, '')}@demaadi.local`);
+    const derivedEmail = cleanEmail || `${cleanUsername}@demaadi.local`;
 
     setIsSubmitting(true);
     try {
@@ -468,7 +458,6 @@ export function AuthGate({
               fullName: cleanName,
               username: cleanUsername,
               email: derivedEmail,
-              phoneNumber: phoneCheck?.valid ? phoneCheck.normalized : undefined,
               storeBranch: resolvedSignupBranch,
               password: signupPassword,
               acceptedTrialTerms: true,
@@ -479,12 +468,8 @@ export function AuthGate({
           >;
 
           if (res.ok && data.token && data.user) {
-            const enrichedUser: AuthUser = {
-              ...data.user,
-              phoneNumber: phoneCheck?.valid ? phoneCheck.normalized : data.user.phoneNumber,
-            };
-            persistRememberIfEnabled(enrichedUser, cleanUsername, signupPassword);
-            onAuthenticated(data.token, enrichedUser, {
+            persistRememberIfEnabled(data.user, cleanUsername, signupPassword);
+            onAuthenticated(data.token, data.user, {
               plainPassword: signupPassword,
             });
             return;
@@ -503,31 +488,14 @@ export function AuthGate({
         }
       }
 
-      // Offline / local fallback: create immediate 30-day free trial user locally
-      if (phoneCheck?.valid) {
-        const momoResult = signupMomoAccount({
-          fullName: cleanName,
-          phoneNumber: phoneCheck.normalized,
-          password: signupPassword,
-          storeBranch: resolvedSignupBranch,
-        });
-        if (!momoResult.ok) {
-          setErrorMsg(momoResult.message);
-          return;
-        }
-        const authUser: AuthUser = {
-          ...momoUserToAuthUser(momoResult.user),
-          username: cleanUsername,
-          email: derivedEmail,
-        };
-        await saveOnlineAuthSession(authUser, signupPassword);
-        persistRememberIfEnabled(authUser, cleanUsername, signupPassword);
-        onAuthenticated(null, authUser, {
-          isOfflineSession: true,
-          plainPassword: signupPassword,
-          momoUser: momoResult.user,
-          momoEvaluation: momoResult.evaluation,
-        });
+      // Offline / local fallback: avoid duplicate username/email on same device
+      const alreadyExists = rememberedAccounts.some(
+        (acc) =>
+          normalizeAuthIdentifier(acc.username) === cleanUsername ||
+          normalizeAuthIdentifier(acc.email) === derivedEmail,
+      );
+      if (alreadyExists) {
+        setErrorMsg('An account with this username already exists on this device. Please Sign In.');
         return;
       }
 
@@ -683,10 +651,6 @@ export function AuthGate({
     });
   };
 
-  const signupPhoneDigits = signupPhone.replace(/\D/g, '');
-  const signupPhoneCheck = validateGhanaPhone(signupPhone);
-  const showPhoneHintError = signupPhoneDigits.length >= 10 && !signupPhoneCheck.valid;
-
   return (
     <div
       style={{'--app-text-scale': String(textScale)} as CSSProperties}
@@ -825,10 +789,8 @@ export function AuthGate({
                       if (trimmed) {
                         if (trimmed.includes('@')) {
                           setSignupEmail(trimmed);
-                        } else if (/^\d{9,12}$/.test(trimmed.replace(/\D/g, ''))) {
-                          setSignupPhone(trimmed);
                         } else {
-                          setSignupUsername(trimmed);
+                          setSignupUsername(trimmed.toLowerCase().replace(/\s+/g, '.'));
                         }
                       }
                       switchMode('signup');
@@ -918,7 +880,7 @@ export function AuthGate({
                       Sign In
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-600">
-                      Enter your username or email and password. Works online and offline.
+                      Enter your username (or previous email/phone) and password. Works online and offline.
                     </p>
                   </div>
 
@@ -927,7 +889,7 @@ export function AuthGate({
                       htmlFor="signin-identifier"
                       className="mb-1 block text-xs font-bold text-slate-700"
                     >
-                      Username or Email
+                      Username (or Email / Previous Phone)
                     </label>
                     <div className="relative">
                       <UserIcon className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -945,7 +907,7 @@ export function AuthGate({
                             setLoginPassword(savedPwd);
                           }
                         }}
-                        placeholder="username or name@company.com"
+                        placeholder="username, email, or phone"
                         className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 py-2 pr-3.5 pl-10 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                       />
                     </div>
@@ -1157,7 +1119,7 @@ export function AuthGate({
                     htmlFor="signup-email"
                     className="mb-1 block text-xs font-bold text-slate-700"
                   >
-                    Email Address (Used for Recovery)
+                    Recovery Email Address (Optional)
                   </label>
                   <div className="relative">
                     <Mail className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -1171,39 +1133,6 @@ export function AuthGate({
                       className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 py-2 pr-3.5 pl-10 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                     />
                   </div>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="signup-phone"
-                    className="mb-1 block text-xs font-bold text-slate-700"
-                  >
-                    Mobile Money / Phone Number (Optional)
-                  </label>
-                  <div className="relative">
-                    <Phone className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                    <input
-                      id="signup-phone"
-                      type="tel"
-                      inputMode="tel"
-                      autoComplete="tel"
-                      value={signupPhone}
-                      onChange={(e) => setSignupPhone(e.target.value)}
-                      placeholder="054 123 4567 or 020 123 4567"
-                      className={`min-h-11 w-full rounded-xl border bg-slate-50 py-2 pr-3.5 pl-10 text-base text-slate-900 focus:bg-white focus:outline-none ${
-                        showPhoneHintError
-                          ? 'border-red-400 focus:border-[#C8161D]'
-                          : 'border-slate-300 focus:border-[#C8161D]'
-                      }`}
-                    />
-                  </div>
-                  <p
-                    className={`mt-1 text-[11px] font-medium ${
-                      showPhoneHintError ? 'text-[#C8161D]' : 'text-slate-500'
-                    }`}
-                  >
-                    Any 10-digit Ghana number (MTN, Telecel, or AT).
-                  </p>
                 </div>
 
                 <div>

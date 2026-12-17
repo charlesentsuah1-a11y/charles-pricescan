@@ -1,6 +1,8 @@
 import {type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
   Building2,
   Calendar,
   ChevronLeft,
@@ -8,24 +10,37 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Square,
+  Tag,
+  TrendingUp,
   Upload,
 } from 'lucide-react';
 import {mergeDepartmentOptions, normalizeDepartmentLabel} from '../constants/departments.ts';
 import {
   EXPIRY_SORT_OPTION_LABELS,
   type ExpiryRegisterSortBy,
+  type PriceComparisonScope,
   downloadExpiryRegisterFile,
   fetchExpiryRegisterQuery,
   fetchStockReceipts,
+  getKnownCatalogDepartments,
+  getPriceComparisonDates,
+  getPriceComparisonRunSummary,
   getTodayDateString,
+  listPriceComparisonRecords,
+  runDailyPriceComparison,
   uploadExpiryRegisterCsv,
 } from '../db/catalogDb.ts';
 import type {
   AuthUser,
   ExpiryRegisterQueryResponse,
+  PriceComparisonCategory,
+  PriceComparisonRecord,
+  PriceComparisonRunSummary,
   StockReceiptRecord,
   StoreDepartmentActivity,
 } from '../types/catalog.ts';
@@ -40,8 +55,65 @@ interface StockReportsPanelProps {
   initialTab?: ReportTab;
 }
 
-export type ReportTab = 'expiry' | 'register' | 'receipts';
+export type ReportTab = 'price_promo' | 'expiry' | 'register' | 'receipts';
 export type ExpiryPreset = 'all' | 'expired' | '1day' | '7days' | '14days' | '30days' | 'thisMonth';
+type PriceCompareSortBy =
+  | 'diffDesc'
+  | 'increaseDesc'
+  | 'dropDesc'
+  | 'codeAsc'
+  | 'nameAsc'
+  | 'deptAsc'
+  | 'checkedDesc';
+
+const PRICE_REPORT_META: Record<
+  PriceComparisonCategory,
+  {title: string; shortLabel: string; description: string; filenamePrefix: string}
+> = {
+  price_change: {
+    title: 'Daily Price Change Report',
+    shortLabel: 'Daily Price Change',
+    description: 'DB selling price vs live item.melcom.com price',
+    filenamePrefix: 'daily-price-change-report',
+  },
+  promo_change: {
+    title: 'Daily Promo Price Change Report',
+    shortLabel: 'Daily Promo Price Change',
+    description: 'DB promo price vs live item.melcom.com promo price',
+    filenamePrefix: 'daily-promo-price-change-report',
+  },
+  new_promo: {
+    title: 'New Promo Report',
+    shortLabel: 'New Promo Report',
+    description: 'Items newly added to promotion on item.melcom.com',
+    filenamePrefix: 'new-promo-report',
+  },
+  ended_promo: {
+    title: 'Ended Promo Reports',
+    shortLabel: 'Ended Promo Reports',
+    description: 'Items whose previous DB promo has ended online',
+    filenamePrefix: 'ended-promo-report',
+  },
+};
+
+const PRICE_COMPARE_SORT_LABELS: Record<PriceCompareSortBy, string> = {
+  diffDesc: 'Largest Price / Promo Diff',
+  increaseDesc: 'Biggest Price Increase',
+  dropDesc: 'Biggest Price Drop',
+  codeAsc: 'Item Code (A–Z)',
+  nameAsc: 'Item Description (A–Z)',
+  deptAsc: 'Department (A–Z)',
+  checkedDesc: 'Latest Checked',
+};
+
+function formatGhs(val: number): string {
+  return val > 0 ? val.toFixed(2) : '—';
+}
+
+function formatDiff(val: number): string {
+  if (Math.abs(val) < 0.005) return '0.00';
+  return `${val > 0 ? '+' : ''}${val.toFixed(2)}`;
+}
 
 function diffDaysFromToday(dateStr: string, todayStr: string): number | null {
   const target = new Date(`${dateStr}T00:00:00`).getTime();
@@ -182,6 +254,22 @@ export function StockReportsPanel({
   const [regNotice, setRegNotice] = useState<{ok: boolean; text: string} | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Daily DB vs item.melcom.com Price & Promo comparison state
+  const [priceReportKind, setPriceReportKind] = useState<PriceComparisonCategory>('price_change');
+  const [compareDate, setCompareDate] = useState<string>(() => getTodayDateString());
+  const [availableCompareDates, setAvailableCompareDates] = useState<string[]>([]);
+  const [compareRecords, setCompareRecords] = useState<PriceComparisonRecord[]>([]);
+  const [compareSummary, setCompareSummary] = useState<PriceComparisonRunSummary | null>(null);
+  const [compareScope, setCompareScope] = useState<PriceComparisonScope>('priority');
+  const [compareDepts, setCompareDepts] = useState<string[]>([]);
+  const [compareSearch, setCompareSearch] = useState('');
+  const [compareSortBy, setCompareSortBy] = useState<PriceCompareSortBy>('diffDesc');
+  const [catalogDepts, setCatalogDepts] = useState<string[]>([]);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareRunning, setCompareRunning] = useState(false);
+  const compareAbortRef = useRef<AbortController | null>(null);
+  const hasPickedCompareDateRef = useRef(false);
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setRegDebouncedSearch(expirySearch);
@@ -210,6 +298,51 @@ export function StockReportsPanel({
       setIsLoading(false);
     }
   }, [isOnline, isAdmin, assignedStore]);
+
+  const loadComparisonData = useCallback(
+    async (explicitDate?: string) => {
+      setCompareLoading(true);
+      try {
+        const targetDate = explicitDate ?? compareDate;
+        const [dates, depts, records, summary] = await Promise.all([
+          getPriceComparisonDates(),
+          getKnownCatalogDepartments(),
+          listPriceComparisonRecords(targetDate, {syncFromServer: isOnline}),
+          getPriceComparisonRunSummary(targetDate),
+        ]);
+        const updatedDates = await getPriceComparisonDates();
+        const mergedDates = Array.from(new Set([today, ...dates, ...updatedDates])).sort((a, b) =>
+          b.localeCompare(a),
+        );
+        setAvailableCompareDates(mergedDates);
+        setCatalogDepts(depts);
+
+        if (
+          !hasPickedCompareDateRef.current &&
+          !explicitDate &&
+          records.length === 0 &&
+          updatedDates.length > 0 &&
+          updatedDates[0] !== targetDate
+        ) {
+          const latestDate = updatedDates[0]!;
+          setCompareDate(latestDate);
+          const [latestRecs, latestSummary] = await Promise.all([
+            listPriceComparisonRecords(latestDate),
+            getPriceComparisonRunSummary(latestDate),
+          ]);
+          setCompareRecords(latestRecs);
+          setCompareSummary(latestSummary);
+          return;
+        }
+
+        setCompareRecords(records);
+        setCompareSummary(summary);
+      } finally {
+        setCompareLoading(false);
+      }
+    },
+    [compareDate, isOnline, today],
+  );
 
   const loadRegisterData = useCallback(async () => {
     setRegLoading(true);
@@ -265,6 +398,16 @@ export function StockReportsPanel({
   useEffect(() => {
     void loadRegisterData();
   }, [loadRegisterData]);
+
+  useEffect(() => {
+    void loadComparisonData();
+  }, [loadComparisonData]);
+
+  useEffect(() => {
+    return () => {
+      compareAbortRef.current?.abort();
+    };
+  }, []);
 
   const applyExpiryPreset = useCallback(
     (preset: ExpiryPreset) => {
@@ -616,10 +759,270 @@ export function StockReportsPanel({
     }
   };
 
+  const priceCategoryCounts = useMemo(() => {
+    let priceChange = 0;
+    let promoChange = 0;
+    let newPromo = 0;
+    let endedPromo = 0;
+    for (const r of compareRecords) {
+      if (r.hasPriceChange) priceChange += 1;
+      if (r.hasPromoChange) promoChange += 1;
+      if (r.isNewPromo) newPromo += 1;
+      if (r.isEndedPromo) endedPromo += 1;
+    }
+    return {
+      price_change: priceChange,
+      promo_change: promoChange,
+      new_promo: newPromo,
+      ended_promo: endedPromo,
+    };
+  }, [compareRecords]);
+
+  const compareDepartmentOptions = useMemo(() => {
+    const depts = compareRecords.map((r) => r.department || 'GENERAL');
+    return mergeDepartmentOptions(catalogDepts, depts);
+  }, [catalogDepts, compareRecords]);
+
+  const activePriceReportRows = useMemo(() => {
+    const q = compareSearch.trim().toUpperCase();
+    const deptSet = new Set(compareDepts.map((d) => normalizeDepartmentLabel(d).toLowerCase()));
+
+    const filtered = compareRecords.filter((rec) => {
+      if (priceReportKind === 'price_change' && !rec.hasPriceChange) return false;
+      if (priceReportKind === 'promo_change' && !rec.hasPromoChange) return false;
+      if (priceReportKind === 'new_promo' && !rec.isNewPromo) return false;
+      if (priceReportKind === 'ended_promo' && !rec.isEndedPromo) return false;
+      if (deptSet.size > 0) {
+        const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
+        if (!deptSet.has(recDept)) return false;
+      }
+      if (q) {
+        const hit =
+          rec.itemCode.toUpperCase().includes(q) ||
+          rec.itemName.toUpperCase().includes(q) ||
+          (rec.barcode || '').toUpperCase().includes(q) ||
+          (rec.department || '').toUpperCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+
+    const primaryDiff = (rec: PriceComparisonRecord) => {
+      if (priceReportKind === 'price_change') return rec.priceDiff;
+      if (priceReportKind === 'promo_change') return rec.promoDiff;
+      if (priceReportKind === 'new_promo') return rec.livePromoPrice;
+      return -rec.dbPromoPrice;
+    };
+
+    const sorted = [...filtered];
+    if (compareSortBy === 'diffDesc') {
+      sorted.sort((a, b) => Math.abs(primaryDiff(b)) - Math.abs(primaryDiff(a)));
+    } else if (compareSortBy === 'increaseDesc') {
+      sorted.sort((a, b) => primaryDiff(b) - primaryDiff(a));
+    } else if (compareSortBy === 'dropDesc') {
+      sorted.sort((a, b) => primaryDiff(a) - primaryDiff(b));
+    } else if (compareSortBy === 'codeAsc') {
+      sorted.sort((a, b) => a.itemCode.localeCompare(b.itemCode));
+    } else if (compareSortBy === 'nameAsc') {
+      sorted.sort((a, b) => a.itemName.localeCompare(b.itemName));
+    } else if (compareSortBy === 'deptAsc') {
+      sorted.sort(
+        (a, b) =>
+          (a.department || 'GENERAL').localeCompare(b.department || 'GENERAL') ||
+          a.itemName.localeCompare(b.itemName),
+      );
+    } else {
+      sorted.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
+    }
+    return sorted;
+  }, [compareRecords, priceReportKind, compareDepts, compareSearch, compareSortBy]);
+
+  const handleRunPriceComparison = async () => {
+    if (!isOnline || compareRunning) return;
+    if (compareScope === 'department' && compareDepts.length === 0) {
+      setRegNotice({
+        ok: false,
+        text: 'Select one or more Departments first, or switch Scope to Priority or All Items.',
+      });
+      return;
+    }
+    setRegNotice(null);
+    const controller = new AbortController();
+    compareAbortRef.current = controller;
+    setCompareRunning(true);
+    hasPickedCompareDateRef.current = true;
+    setCompareDate(today);
+    try {
+      const result = await runDailyPriceComparison({
+        scope: compareScope,
+        departments: compareDepts,
+        batchSize: 40,
+        signal: controller.signal,
+        onProgress: (progressSummary) => {
+          setCompareSummary(progressSummary);
+          void listPriceComparisonRecords(today).then(setCompareRecords);
+        },
+      });
+      setCompareSummary(result);
+      await loadComparisonData(today);
+      setRegNotice({
+        ok: result.errorCount === 0 || result.comparedCount > 0,
+        text: `Compared ${result.comparedCount.toLocaleString()} item(s) against item.melcom.com — ${result.priceChangeCount} price change(s), ${result.promoChangeCount} promo change(s), ${result.newPromoCount} new promo(s), ${result.endedPromoCount} ended promo(s).`,
+      });
+    } catch (err) {
+      setRegNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to complete daily Melcom comparison.',
+      });
+    } finally {
+      compareAbortRef.current = null;
+      setCompareRunning(false);
+    }
+  };
+
+  const handleStopPriceComparison = () => {
+    compareAbortRef.current?.abort();
+  };
+
   const exportReport = async (format: ReportExportFormat) => {
     setExportingFormat(format);
     setRegNotice(null);
     try {
+      if (activeTab === 'price_promo') {
+        const meta = PRICE_REPORT_META[priceReportKind];
+        const rows = activePriceReportRows;
+        const filterParts: string[] = [`Report Date: ${compareDate}`];
+        if (compareDepts.length > 0) filterParts.push(`Dept: ${compareDepts.join(', ')}`);
+        if (compareSearch.trim()) filterParts.push(`Search: "${compareSearch.trim()}"`);
+
+        const columns: ReportColumn<PriceComparisonRecord>[] = [
+          {
+            header: 'Report Date',
+            excelWidth: 13,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            getValue: (r) => r.reportDate,
+          },
+          {
+            header: 'Item Code',
+            excelWidth: 14,
+            pdfMaxChars: 12,
+            pdfRatio: 8,
+            getValue: (r) => r.itemCode,
+          },
+          {
+            header: 'Item Description',
+            excelWidth: 38,
+            pdfMaxChars: 28,
+            pdfRatio: 20,
+            getValue: (r) => r.itemName,
+          },
+          {
+            header: 'Department',
+            excelWidth: 20,
+            pdfMaxChars: 15,
+            pdfRatio: 11,
+            getValue: (r) => r.department || 'GENERAL',
+          },
+          {
+            header: 'DB Price (GHS)',
+            excelWidth: 15,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            type: 'number',
+            getValue: (r) => r.dbSellingPrice,
+          },
+          {
+            header: 'Live Melcom Price',
+            excelWidth: 17,
+            pdfMaxChars: 11,
+            pdfRatio: 9,
+            type: 'number',
+            getValue: (r) => r.liveSellingPrice,
+          },
+          {
+            header: 'Price Diff (GHS)',
+            excelWidth: 16,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            type: 'number',
+            getValue: (r) => r.priceDiff,
+            getPdfTextColor: (r) =>
+              r.priceDiff > 0
+                ? '0.784 0.086 0.114'
+                : r.priceDiff < 0
+                  ? '0.06 0.54 0.29'
+                  : '0.2 0.25 0.33',
+          },
+          {
+            header: 'DB Promo (GHS)',
+            excelWidth: 15,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            type: 'number',
+            getValue: (r) => r.dbPromoPrice,
+          },
+          {
+            header: 'Live Promo (GHS)',
+            excelWidth: 16,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            type: 'number',
+            getValue: (r) => r.livePromoPrice,
+          },
+          {
+            header: 'Promo Diff / Status',
+            excelWidth: 20,
+            pdfMaxChars: 16,
+            pdfRatio: 12,
+            getValue: (r) => {
+              if (r.isNewPromo) return `NEW (${r.livePromoPrice.toFixed(2)})`;
+              if (r.isEndedPromo) return `ENDED (was ${r.dbPromoPrice.toFixed(2)})`;
+              if (r.hasPromoChange) return formatDiff(r.promoDiff);
+              return '—';
+            },
+            getPdfTextColor: (r) =>
+              r.isNewPromo
+                ? '0.043 0.388 0.722'
+                : r.isEndedPromo
+                  ? '0.784 0.086 0.114'
+                  : r.promoDiff < 0
+                    ? '0.06 0.54 0.29'
+                    : '0.2 0.25 0.33',
+          },
+          {
+            header: 'Checked At',
+            excelWidth: 22,
+            pdfMaxChars: 16,
+            pdfRatio: 10,
+            getValue: (r) => r.checkedAt.slice(0, 19).replace('T', ' '),
+          },
+        ];
+
+        const totalPriceDiff = Math.round(rows.reduce((acc, r) => acc + r.priceDiff, 0) * 100) / 100;
+        const totalPromoDiff = Math.round(rows.reduce((acc, r) => acc + r.promoDiff, 0) * 100) / 100;
+
+        await exportTabularReport(format, {
+          title: meta.title,
+          reportDate: compareDate,
+          todayStr: today,
+          filtersSummary: filterParts.join(' | '),
+          sortLabel: PRICE_COMPARE_SORT_LABELS[compareSortBy],
+          summaryLine: `Report: ${meta.title} | Items: ${rows.length.toLocaleString()} | Source: Local Database vs item.melcom.com`,
+          filenameBase: `${meta.filenamePrefix}-${compareDate}`,
+          sheetName: meta.shortLabel.slice(0, 31),
+          columns,
+          rows,
+          totalsRow: {
+            0: 'TOTAL',
+            2: `${rows.length.toLocaleString()} item(s)`,
+            6: totalPriceDiff,
+            9: priceReportKind === 'promo_change' ? formatDiff(totalPromoDiff) : `${rows.length} items`,
+          },
+        });
+        return;
+      }
+
       if (activeTab === 'register') {
         const withinNum =
           expiryWithinDays.trim() !== '' && Number.isFinite(Number(expiryWithinDays))
@@ -868,21 +1271,25 @@ export function StockReportsPanel({
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
             <FileSpreadsheet className="h-3.5 w-3.5 text-[#0F8A4B]" />
             <span>
-              {activeTab === 'register'
-                ? 'Company Item Expiry Register'
-                : 'Store & Department Reports'}
+              {activeTab === 'price_promo'
+                ? 'Database vs item.melcom.com Comparison'
+                : activeTab === 'register'
+                  ? 'Company Item Expiry Register'
+                  : 'Store & Department Reports'}
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-semibold text-slate-700">
-              {activeTab === 'register'
-                ? `${(regData?.summary.totalRecords ?? 0).toLocaleString()} lots${regData?.reportDate ? ` · Date ${regData.reportDate}` : ''}`
-                : isAdmin
-                  ? selectedStores.length > 0
-                    ? selectedStores.join(', ')
-                    : 'All Stores'
-                  : `${assignedStore} Only`}
+              {activeTab === 'price_promo'
+                ? `${PRICE_REPORT_META[priceReportKind].title} · ${compareDate}`
+                : activeTab === 'register'
+                  ? `${(regData?.summary.totalRecords ?? 0).toLocaleString()} lots${regData?.reportDate ? ` · Date ${regData.reportDate}` : ''}`
+                  : isAdmin
+                    ? selectedStores.length > 0
+                      ? selectedStores.join(', ')
+                      : 'All Stores'
+                    : `${assignedStore} Only`}
             </span>
-            {pendingCount > 0 && activeTab !== 'register' && (
+            {pendingCount > 0 && (activeTab === 'expiry' || activeTab === 'receipts') && (
               <>
                 <span aria-hidden="true">·</span>
                 <span className="text-amber-700">{pendingCount} pending offline sync</span>
@@ -890,12 +1297,27 @@ export function StockReportsPanel({
             )}
           </div>
           <h2 className="mt-0.5 font-display text-xl font-extrabold text-[#0B1220]">
-            {activeTab === 'register' ? 'Expiry Register Database' : 'Generate Report'}
+            {activeTab === 'price_promo'
+              ? 'Price & Promo Change Reports'
+              : activeTab === 'register'
+                ? 'Expiry Register Database'
+                : 'Generate Report'}
           </h2>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('price_promo')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'price_promo'
+                  ? 'bg-white text-[#C8161D] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Price &amp; Promo
+            </button>
             <button
               type="button"
               onClick={() => setActiveTab('register')}
@@ -954,12 +1376,32 @@ export function StockReportsPanel({
 
           <button
             type="button"
-            onClick={() => void (activeTab === 'register' ? loadRegisterData() : loadData())}
-            disabled={activeTab === 'register' ? regLoading : isLoading}
+            onClick={() =>
+              void (activeTab === 'price_promo'
+                ? loadComparisonData()
+                : activeTab === 'register'
+                  ? loadRegisterData()
+                  : loadData())
+            }
+            disabled={
+              activeTab === 'price_promo'
+                ? compareLoading || compareRunning
+                : activeTab === 'register'
+                  ? regLoading
+                  : isLoading
+            }
             className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${(activeTab === 'register' ? regLoading : isLoading) ? 'animate-spin' : ''}`}
+              className={`h-3.5 w-3.5 ${
+                (activeTab === 'price_promo'
+                  ? compareLoading
+                  : activeTab === 'register'
+                    ? regLoading
+                    : isLoading)
+                  ? 'animate-spin'
+                  : ''
+              }`}
             />
             <span>Refresh</span>
           </button>
@@ -974,9 +1416,11 @@ export function StockReportsPanel({
               onClick={() => void exportReport('pdf')}
               disabled={
                 Boolean(exportingFormat) ||
-                (activeTab === 'register'
-                  ? (regData?.summary.matchingRecords ?? 0) === 0
-                  : activeRows.length === 0)
+                (activeTab === 'price_promo'
+                  ? activePriceReportRows.length === 0
+                  : activeTab === 'register'
+                    ? (regData?.summary.matchingRecords ?? 0) === 0
+                    : activeRows.length === 0)
               }
               className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#C8161D] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#a91117] disabled:opacity-40 whitespace-nowrap shrink-0"
             >
@@ -988,9 +1432,11 @@ export function StockReportsPanel({
               onClick={() => void exportReport('xlsx')}
               disabled={
                 Boolean(exportingFormat) ||
-                (activeTab === 'register'
-                  ? (regData?.summary.matchingRecords ?? 0) === 0
-                  : activeRows.length === 0)
+                (activeTab === 'price_promo'
+                  ? activePriceReportRows.length === 0
+                  : activeTab === 'register'
+                    ? (regData?.summary.matchingRecords ?? 0) === 0
+                    : activeRows.length === 0)
               }
               className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#0F8A4B] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#0b703c] disabled:opacity-40 whitespace-nowrap shrink-0"
             >
@@ -1002,9 +1448,11 @@ export function StockReportsPanel({
               onClick={() => void exportReport('csv')}
               disabled={
                 Boolean(exportingFormat) ||
-                (activeTab === 'register'
-                  ? (regData?.summary.matchingRecords ?? 0) === 0
-                  : activeRows.length === 0)
+                (activeTab === 'price_promo'
+                  ? activePriceReportRows.length === 0
+                  : activeTab === 'register'
+                    ? (regData?.summary.matchingRecords ?? 0) === 0
+                    : activeRows.length === 0)
               }
               className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#0B1220] px-2.5 py-1 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap shrink-0"
             >
@@ -1027,7 +1475,417 @@ export function StockReportsPanel({
         </section>
       )}
 
-      {activeTab === 'register' ? (
+      {activeTab === 'price_promo' ? (
+        <>
+          {/* Daily Comparison Runner Controls */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <h3 className="font-display text-base font-extrabold text-[#0B1220]">
+                  Compare Stored Database vs Daily Live Lookup (item.melcom.com)
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Pulls live selling &amp; promo prices from item.melcom.com, compares against stored
+                  database prices, and populates the 4 daily reports below.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Comparison scope"
+                  value={compareScope}
+                  onChange={(e) => setCompareScope(e.target.value as PriceComparisonScope)}
+                  disabled={compareRunning}
+                  className="min-h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none disabled:opacity-60"
+                >
+                  <option value="priority">Priority Items (Synced &amp; Scanned)</option>
+                  <option value="department">Selected Departments</option>
+                  <option value="all">All Catalog Items (Full Sweep)</option>
+                </select>
+
+                {compareRunning ? (
+                  <button
+                    type="button"
+                    onClick={handleStopPriceComparison}
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleRunPriceComparison()}
+                    disabled={!isOnline}
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#a91117] disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>Compare DB vs item.melcom.com</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {compareSummary && (compareRunning || compareSummary.totalTargetCount > 0) && (
+              <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-800">
+                    {compareRunning
+                      ? 'Comparing stored catalog against item.melcom.com...'
+                      : compareSummary.status === 'completed'
+                        ? 'Daily comparison completed'
+                        : 'Latest comparison snapshot'}
+                  </span>
+                  <span className="font-mono font-bold text-slate-700 tabular-nums">
+                    {compareSummary.comparedCount.toLocaleString()} /{' '}
+                    {compareSummary.totalTargetCount.toLocaleString()} checked
+                    {compareSummary.notFoundCount > 0
+                      ? ` · ${compareSummary.notFoundCount} not found`
+                      : ''}
+                    {compareSummary.errorCount > 0 ? ` · ${compareSummary.errorCount} errors` : ''}
+                    {compareSummary.lastRunAt
+                      ? ` · Updated ${compareSummary.lastRunAt.slice(11, 16)}`
+                      : ''}
+                  </span>
+                </div>
+                {compareRunning && compareSummary.totalTargetCount > 0 && (
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="h-full rounded-full bg-[#C8161D] transition-all duration-300"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (compareSummary.comparedCount / compareSummary.totalTargetCount) * 100,
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* 4 Report Switcher Cards */}
+          <section
+            aria-label="Daily comparison report types"
+            className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
+          >
+            {(
+              [
+                {
+                  id: 'price_change',
+                  accentBorder: 'border-[#0B63B8]',
+                  accentBg: 'bg-[#EFF6FF]',
+                  accentText: 'text-[#0B63B8]',
+                  Icon: TrendingUp,
+                },
+                {
+                  id: 'promo_change',
+                  accentBorder: 'border-[#D97706]',
+                  accentBg: 'bg-[#FFF9E6]',
+                  accentText: 'text-[#B45309]',
+                  Icon: Tag,
+                },
+                {
+                  id: 'new_promo',
+                  accentBorder: 'border-[#0F8A4B]',
+                  accentBg: 'bg-[#ECF9F1]',
+                  accentText: 'text-[#0F8A4B]',
+                  Icon: ArrowDownRight,
+                },
+                {
+                  id: 'ended_promo',
+                  accentBorder: 'border-[#C8161D]',
+                  accentBg: 'bg-[#FFF5F5]',
+                  accentText: 'text-[#C8161D]',
+                  Icon: AlertTriangle,
+                },
+              ] as const
+            ).map(({id, accentBorder, accentBg, accentText, Icon}) => {
+              const meta = PRICE_REPORT_META[id];
+              const isSelected = priceReportKind === id;
+              const count = priceCategoryCounts[id];
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setPriceReportKind(id)}
+                  className={`flex flex-col justify-between rounded-2xl border p-4 text-left transition-all ${
+                    isSelected
+                      ? `${accentBorder} ${accentBg} shadow-xs ring-1 ring-inset ring-current/10`
+                      : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className={`text-xs font-extrabold ${isSelected ? accentText : 'text-slate-800'}`}>
+                      {meta.title}
+                    </span>
+                    <Icon className={`h-4 w-4 shrink-0 ${accentText}`} />
+                  </div>
+                  <p className="mt-2 font-mono text-2xl font-extrabold text-[#0B1220] tabular-nums">
+                    {count.toLocaleString()}
+                  </p>
+                  <p className="mt-1 text-xs leading-snug text-slate-600">{meta.description}</p>
+                </button>
+              );
+            })}
+          </section>
+
+          {/* Filters & Search for Active Report */}
+          <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 sm:px-5">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label htmlFor="compare-date-select" className="block text-xs font-bold text-slate-600">
+                  Report Date
+                </label>
+                <select
+                  id="compare-date-select"
+                  value={compareDate}
+                  onChange={(e) => {
+                    hasPickedCompareDateRef.current = true;
+                    setCompareDate(e.target.value);
+                  }}
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                >
+                  {(availableCompareDates.length > 0 ? availableCompareDates : [today]).map((dt) => (
+                    <option key={dt} value={dt}>
+                      {dt === today ? `${dt} (Today)` : dt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <MultiSelectFilter
+                id="compare-dept-filter"
+                label="Departments"
+                allLabel="All Departments"
+                options={compareDepartmentOptions}
+                selected={compareDepts}
+                onChange={setCompareDepts}
+              />
+
+              <div>
+                <label htmlFor="compare-search-input" className="block text-xs font-bold text-slate-600">
+                  Search Item Code / Name
+                </label>
+                <div className="relative mt-1">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    id="compare-search-input"
+                    type="search"
+                    value={compareSearch}
+                    onChange={(e) => setCompareSearch(e.target.value)}
+                    placeholder="Item code, description, barcode..."
+                    className="min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="compare-sort-select" className="block text-xs font-bold text-slate-600">
+                  Sort Order
+                </label>
+                <select
+                  id="compare-sort-select"
+                  value={compareSortBy}
+                  onChange={(e) => setCompareSortBy(e.target.value as PriceCompareSortBy)}
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                >
+                  {(Object.entries(PRICE_COMPARE_SORT_LABELS) as Array<[PriceCompareSortBy, string]>).map(
+                    ([k, lbl]) => (
+                      <option key={k} value={k}>
+                        {lbl}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </div>
+            </div>
+          </section>
+
+          {/* Active Price / Promo Comparison Report Table */}
+          <section className="rounded-2xl border border-slate-200 bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 sm:px-5">
+              <div>
+                <h3 className="font-display text-base font-extrabold text-[#0B1220]">
+                  {PRICE_REPORT_META[priceReportKind].title}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {PRICE_REPORT_META[priceReportKind].description} · Date {compareDate}
+                </p>
+              </div>
+              <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
+                {activePriceReportRows.length.toLocaleString()}{' '}
+                {activePriceReportRows.length === 1 ? 'item' : 'items'}
+              </span>
+            </div>
+
+            {compareLoading ? (
+              <p className="py-10 text-center text-xs font-medium text-slate-500">
+                Loading comparison records...
+              </p>
+            ) : activePriceReportRows.length === 0 ? (
+              <div className="px-4 py-10 text-center">
+                <TrendingUp className="mx-auto h-7 w-7 text-slate-300" />
+                <p className="mt-2 text-sm font-bold text-slate-700">
+                  No items in {PRICE_REPORT_META[priceReportKind].title} for {compareDate}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Click &ldquo;Compare DB vs item.melcom.com&rdquo; above or scan items to check
+                  today&apos;s live price and promo differences.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="hidden overflow-x-auto md:block">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
+                        <th className="px-3.5 py-3">Item Code</th>
+                        <th className="px-3.5 py-3">Item Description</th>
+                        <th className="px-3.5 py-3">Department</th>
+                        <th className="px-3.5 py-3 text-right">DB Price</th>
+                        <th className="px-3.5 py-3 text-right">Melcom Live</th>
+                        <th className="px-3.5 py-3 text-right">Price Diff</th>
+                        <th className="px-3.5 py-3 text-right">DB Promo</th>
+                        <th className="px-3.5 py-3 text-right">Live Promo</th>
+                        <th className="px-3.5 py-3 text-right">Promo Status / Diff</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {activePriceReportRows.map((rec) => {
+                        const priceDiffTone =
+                          rec.priceDiff > 0
+                            ? 'text-[#C8161D]'
+                            : rec.priceDiff < 0
+                              ? 'text-[#0F8A4B]'
+                              : 'text-slate-500';
+                        const promoStatusText = rec.isNewPromo
+                          ? `NEW GH₵ ${rec.livePromoPrice.toFixed(2)}`
+                          : rec.isEndedPromo
+                            ? `ENDED (was ${rec.dbPromoPrice.toFixed(2)})`
+                            : rec.hasPromoChange
+                              ? formatDiff(rec.promoDiff)
+                              : '—';
+                        const promoTone = rec.isNewPromo
+                          ? 'text-[#0B63B8]'
+                          : rec.isEndedPromo
+                            ? 'text-[#C8161D]'
+                            : rec.promoDiff < 0
+                              ? 'text-[#0F8A4B]'
+                              : rec.promoDiff > 0
+                                ? 'text-[#C8161D]'
+                                : 'text-slate-500';
+                        return (
+                          <tr key={rec.id} className="hover:bg-slate-50/70">
+                            <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
+                              {rec.itemCode}
+                            </td>
+                            <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
+                              {rec.itemName}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-slate-600">
+                              {rec.department || 'GENERAL'}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                              {formatGhs(rec.dbSellingPrice)}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                              {formatGhs(rec.liveSellingPrice)}
+                            </td>
+                            <td className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${priceDiffTone}`}>
+                              {rec.hasPriceChange ? (
+                                <span className="inline-flex items-center justify-end gap-0.5">
+                                  {rec.priceDiff > 0 ? (
+                                    <ArrowUpRight className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ArrowDownRight className="h-3.5 w-3.5" />
+                                  )}
+                                  {formatDiff(rec.priceDiff)}
+                                  {rec.priceDiffPct !== null ? ` (${rec.priceDiffPct > 0 ? '+' : ''}${rec.priceDiffPct}%)` : ''}
+                                </span>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                              {formatGhs(rec.dbPromoPrice)}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                              {formatGhs(rec.livePromoPrice)}
+                            </td>
+                            <td className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${promoTone}`}>
+                              {promoStatusText}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <ul className="divide-y divide-slate-100 md:hidden">
+                  {activePriceReportRows.map((rec) => (
+                    <li key={rec.id} className="px-4 py-3 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="font-display text-sm font-bold text-slate-900">
+                          {rec.itemName}
+                        </p>
+                        <span className="shrink-0 font-mono font-bold text-slate-800">
+                          {rec.itemCode}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-slate-500">{rec.department || 'GENERAL'}</p>
+                      <div className="mt-2 grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-2 font-mono tabular-nums">
+                        <div>
+                          <span className="block text-[11px] text-slate-500">Selling (DB → Live)</span>
+                          <span className="font-bold text-slate-900">
+                            {formatGhs(rec.dbSellingPrice)} → {formatGhs(rec.liveSellingPrice)}
+                          </span>
+                          {rec.hasPriceChange && (
+                            <span
+                              className={`block font-bold ${
+                                rec.priceDiff > 0 ? 'text-[#C8161D]' : 'text-[#0F8A4B]'
+                              }`}
+                            >
+                              {formatDiff(rec.priceDiff)}
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          <span className="block text-[11px] text-slate-500">Promo (DB → Live)</span>
+                          <span className="font-bold text-slate-900">
+                            {formatGhs(rec.dbPromoPrice)} → {formatGhs(rec.livePromoPrice)}
+                          </span>
+                          <span
+                            className={`block font-bold ${
+                              rec.isNewPromo
+                                ? 'text-[#0B63B8]'
+                                : rec.isEndedPromo
+                                  ? 'text-[#C8161D]'
+                                  : 'text-slate-700'
+                            }`}
+                          >
+                            {rec.isNewPromo
+                              ? 'New Promo'
+                              : rec.isEndedPromo
+                                ? 'Promo Ended'
+                                : rec.hasPromoChange
+                                  ? formatDiff(rec.promoDiff)
+                                  : '—'}
+                          </span>
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </section>
+        </>
+      ) : activeTab === 'register' ? (
         <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 sm:px-5">
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-bold text-slate-700">
@@ -1232,7 +2090,7 @@ export function StockReportsPanel({
         </section>
       )}
 
-      {activeTab === 'register' ? (
+      {activeTab === 'price_promo' ? null : activeTab === 'register' ? (
         <>
           {/* Expiry Register Date & Search Filters */}
           <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">

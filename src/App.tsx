@@ -703,6 +703,7 @@ export default function App() {
       }
 
       const offline = Boolean(options?.isOfflineSession || !token);
+      clearActiveMomoSession();
       authTokenRef.current = offline ? null : token;
       setAuthToken(offline ? null : token);
       setOnlineSessionFlag(!offline && Boolean(token));

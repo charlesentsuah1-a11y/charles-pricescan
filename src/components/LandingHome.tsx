@@ -249,7 +249,7 @@ export function LandingHome({
                 clampDescriptions ? 'line-clamp-2 md:line-clamp-none' : ''
               }`}
             >
-              Track expired or close-to-expiry items by date range and see when stock was received.
+              Track expiry dates, stock receipts, and daily Melcom price or promo change reports.
             </p>
             {(receiptsCount > 0 || expiryRegisterCount > 0) && (
               <p className="mt-0.5 truncate font-mono text-xs font-semibold text-[#0B6938] tabular-nums md:mt-2">

@@ -21,6 +21,9 @@ import type {
   ExpiryUploadResponse,
   LookupResponse,
   LookupSyncChange,
+  PriceComparisonCategory,
+  PriceComparisonRecord,
+  PriceComparisonRunSummary,
   ScanHistoryEntry,
   ShopReportsResponse,
   StockReceiptDraft,
@@ -38,11 +41,12 @@ import {
 } from '../utils/reportExporters.ts';
 
 const DB_NAME = 'demaadi_catalog_db';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const STORE_ITEMS = 'items';
 const STORE_ALIASES = 'aliases';
 const STORE_META = 'meta';
 const STORE_EXPIRY = 'expiry_records';
+const STORE_PRICE_COMPARISONS = 'price_comparisons';
 
 const META_SEED_VERSION = 'seedVersion';
 const META_LAST_SYNC_DATE = 'lastDailySyncDate';
@@ -61,8 +65,10 @@ const META_SERVER_TOTAL_SIGNINS = 'serverTotalSignIns';
 const META_PENDING_RECEIPTS = 'pendingStockReceipts';
 const META_CACHED_RECEIPTS = 'cachedStockReceipts';
 const META_PENDING_D1_SCANS = 'pendingD1Scans';
+const META_LAST_PRICE_COMPARE_SUMMARY = 'lastPriceCompareSummary';
 
-const SYNC_BATCH_SIZE = 100;
+const SYNC_BATCH_SIZE = 40;
+const COMPARE_BATCH_SIZE = 40;
 
 interface StoredItemRecord extends CatalogItem {
   itemCode: string;
@@ -364,6 +370,19 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_EXPIRY)) {
         db.createObjectStore(STORE_EXPIRY, {keyPath: 'id'});
       }
+      if (!db.objectStoreNames.contains(STORE_PRICE_COMPARISONS)) {
+        const cmpStore = db.createObjectStore(STORE_PRICE_COMPARISONS, {keyPath: 'id'});
+        cmpStore.createIndex('reportDate', 'reportDate', {unique: false});
+        cmpStore.createIndex('itemCode', 'itemCode', {unique: false});
+      } else if (tx) {
+        const cmpStore = tx.objectStore(STORE_PRICE_COMPARISONS);
+        if (!cmpStore.indexNames.contains('reportDate')) {
+          cmpStore.createIndex('reportDate', 'reportDate', {unique: false});
+        }
+        if (!cmpStore.indexNames.contains('itemCode')) {
+          cmpStore.createIndex('itemCode', 'itemCode', {unique: false});
+        }
+      }
 
       // Migrate any previously recorded non-itemCode aliases into items.barcode / items.barcodes
       if (event.oldVersion > 0 && event.oldVersion < 2 && tx && db.objectStoreNames.contains(STORE_ALIASES)) {
@@ -438,6 +457,83 @@ function normalizePriceVal(v: string | undefined): string {
   if (!raw) return '';
   const num = Number(raw.replace(/,/g, ''));
   return !Number.isNaN(num) && Number.isFinite(num) ? String(num) : raw;
+}
+
+export function parseNumericPrice(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw * 100) / 100 : 0;
+  }
+  if (typeof raw !== 'string') return 0;
+  const cleaned = raw.replace(/[^0-9.-]/g, '').trim();
+  if (!cleaned) return 0;
+  const num = Number(cleaned);
+  return Number.isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : 0;
+}
+
+function evaluatePriceComparison(
+  reportDate: string,
+  baselineSelling: number,
+  baselinePromo: number,
+  existingItemPresent: boolean,
+  liveItem: CatalogItem,
+  checkedAt: string,
+  existingComp?: PriceComparisonRecord,
+): PriceComparisonRecord | null {
+  const dbSelling = existingComp ? existingComp.dbSellingPrice : baselineSelling;
+  const dbPromo = existingComp ? existingComp.dbPromoPrice : baselinePromo;
+  const liveSelling = parseNumericPrice(liveItem.sellingPrice);
+  const livePromo = parseNumericPrice(liveItem.promoPrice);
+
+  const hasPriceChange =
+    existingItemPresent && liveSelling > 0 && Math.abs(liveSelling - dbSelling) >= 0.005;
+  const hasPromoChange =
+    existingItemPresent &&
+    dbPromo > 0 &&
+    livePromo > 0 &&
+    Math.abs(livePromo - dbPromo) >= 0.005;
+  const isNewPromo = dbPromo <= 0 && livePromo > 0;
+  const isEndedPromo = existingItemPresent && dbPromo > 0 && livePromo <= 0;
+
+  const categories: PriceComparisonCategory[] = [];
+  if (hasPriceChange) categories.push('price_change');
+  if (hasPromoChange) categories.push('promo_change');
+  if (isNewPromo) categories.push('new_promo');
+  if (isEndedPromo) categories.push('ended_promo');
+
+  if (categories.length === 0) {
+    return null;
+  }
+
+  const priceDiff = Math.round((liveSelling - dbSelling) * 100) / 100;
+  const priceDiffPct =
+    dbSelling > 0 ? Math.round(((liveSelling - dbSelling) / dbSelling) * 10000) / 100 : null;
+  const promoDiff = Math.round((livePromo - dbPromo) * 100) / 100;
+  const promoDiffPct =
+    dbPromo > 0 ? Math.round(((livePromo - dbPromo) / dbPromo) * 10000) / 100 : null;
+
+  const itemCode = normalizeCode(liveItem.itemCode);
+  return {
+    id: `${reportDate}::${itemCode}`,
+    reportDate,
+    itemCode,
+    barcode: liveItem.barcode,
+    itemName: liveItem.itemName || itemCode,
+    department: liveItem.department || 'GENERAL',
+    dbSellingPrice: dbSelling,
+    dbPromoPrice: dbPromo,
+    liveSellingPrice: liveSelling,
+    livePromoPrice: livePromo,
+    priceDiff,
+    priceDiffPct,
+    promoDiff,
+    promoDiffPct,
+    hasPriceChange,
+    hasPromoChange,
+    isNewPromo,
+    isEndedPromo,
+    categories,
+    checkedAt,
+  };
 }
 
 function hasItemChanged(existing: StoredItemRecord, incoming: CatalogItem): boolean {
@@ -759,11 +855,20 @@ export async function upsertItemFromOnline(
   const normalizedQuery = normalizeCode(queryCode);
   const itemKey = normalizeCode(liveItem.itemCode || normalizedQuery);
   const nowIso = new Date().toISOString();
+  const reportDate = getTodayDateString();
+  const compId = `${reportDate}::${itemKey}`;
+  const hasCompStore = db.objectStoreNames.contains(STORE_PRICE_COMPARISONS);
 
-  const readTx = db.transaction(STORE_ITEMS, 'readonly');
+  const readStores = hasCompStore ? [STORE_ITEMS, STORE_PRICE_COMPARISONS] : [STORE_ITEMS];
+  const readTx = db.transaction(readStores, 'readonly');
   let existing = (await idbRequest(readTx.objectStore(STORE_ITEMS).get(itemKey))) as
     | StoredItemRecord
     | undefined;
+  const existingComp = hasCompStore
+    ? ((await idbRequest(readTx.objectStore(STORE_PRICE_COMPARISONS).get(compId))) as
+        | PriceComparisonRecord
+        | undefined)
+    : undefined;
   if (!existing) {
     const strippedKey = itemKey.replace(/^0+/, '');
     if (strippedKey && strippedKey !== itemKey) {
@@ -776,9 +881,23 @@ export async function upsertItemFromOnline(
 
   const extraBarcode = isDistinctBarcode(normalizedQuery, itemKey) ? normalizedQuery : undefined;
   const {record, isNew, isUpdated} = buildMergedRecord(existing, liveItem, itemKey, nowIso, extraBarcode);
+  const comparison = hasCompStore
+    ? evaluatePriceComparison(
+        reportDate,
+        parseNumericPrice(existing?.sellingPrice),
+        parseNumericPrice(existing?.promoPrice),
+        Boolean(existing),
+        {...record, ...liveItem, itemCode: itemKey},
+        nowIso,
+        existingComp,
+      )
+    : null;
 
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction([STORE_ITEMS, STORE_ALIASES], 'readwrite');
+    const writeStores = hasCompStore
+      ? [STORE_ITEMS, STORE_ALIASES, STORE_PRICE_COMPARISONS]
+      : [STORE_ITEMS, STORE_ALIASES];
+    const tx = db.transaction(writeStores, 'readwrite');
     tx.objectStore(STORE_ITEMS).put(record);
     writeAliasesForItem(tx.objectStore(STORE_ALIASES), itemKey, record.barcodes);
 
@@ -787,6 +906,15 @@ export async function upsertItemFromOnline(
         code: normalizedQuery,
         targetItemCode: itemKey,
       } satisfies AliasRecord);
+    }
+
+    if (hasCompStore) {
+      const cmpStore = tx.objectStore(STORE_PRICE_COMPARISONS);
+      if (comparison) {
+        cmpStore.put(comparison);
+      } else if (existingComp) {
+        cmpStore.delete(compId);
+      }
     }
 
     tx.oncomplete = () => resolve();
@@ -895,32 +1023,49 @@ export async function searchLocalItems(rawQuery: string, limit = 20): Promise<Ca
 async function upsertBatchFromSync(
   db: IDBDatabase,
   incomingItems: CatalogItem[],
-): Promise<{updatedCount: number; addedCount: number}> {
+): Promise<{
+  updatedCount: number;
+  addedCount: number;
+  comparisonRecords: PriceComparisonRecord[];
+}> {
   if (incomingItems.length === 0) {
-    return {updatedCount: 0, addedCount: 0};
+    return {updatedCount: 0, addedCount: 0, comparisonRecords: []};
   }
 
   const nowIso = new Date().toISOString();
-  const readTx = db.transaction(STORE_ITEMS, 'readonly');
+  const reportDate = getTodayDateString();
+  const hasCompStore = db.objectStoreNames.contains(STORE_PRICE_COMPARISONS);
+  const readStores = hasCompStore ? [STORE_ITEMS, STORE_PRICE_COMPARISONS] : [STORE_ITEMS];
+  const readTx = db.transaction(readStores, 'readonly');
   const itemReadStore = readTx.objectStore(STORE_ITEMS);
+  const cmpReadStore = hasCompStore ? readTx.objectStore(STORE_PRICE_COMPARISONS) : null;
 
   const existingEntries = await Promise.all(
     incomingItems.map(async (item) => {
       const key = normalizeCode(item.itemCode);
+      const compId = `${reportDate}::${key}`;
       const existing = (await idbRequest(itemReadStore.get(key))) as StoredItemRecord | undefined;
-      return {key, item, existing};
+      const existingComp = cmpReadStore
+        ? ((await idbRequest(cmpReadStore.get(compId))) as PriceComparisonRecord | undefined)
+        : undefined;
+      return {key, compId, item, existing, existingComp};
     }),
   );
 
   let updatedCount = 0;
   let addedCount = 0;
+  const comparisonRecords: PriceComparisonRecord[] = [];
 
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction([STORE_ITEMS, STORE_ALIASES], 'readwrite');
+    const writeStores = hasCompStore
+      ? [STORE_ITEMS, STORE_ALIASES, STORE_PRICE_COMPARISONS]
+      : [STORE_ITEMS, STORE_ALIASES];
+    const tx = db.transaction(writeStores, 'readwrite');
     const itemStore = tx.objectStore(STORE_ITEMS);
     const aliasStore = tx.objectStore(STORE_ALIASES);
+    const cmpStore = hasCompStore ? tx.objectStore(STORE_PRICE_COMPARISONS) : null;
 
-    for (const {key, item, existing} of existingEntries) {
+    for (const {key, compId, item, existing, existingComp} of existingEntries) {
       if (!key) continue;
       const {record, isNew, isUpdated} = buildMergedRecord(existing, item, key, nowIso);
       if (isNew) {
@@ -932,13 +1077,31 @@ async function upsertBatchFromSync(
         itemStore.put(record);
       }
       writeAliasesForItem(aliasStore, key, record.barcodes);
+
+      if (cmpStore) {
+        const comparison = evaluatePriceComparison(
+          reportDate,
+          parseNumericPrice(existing?.sellingPrice),
+          parseNumericPrice(existing?.promoPrice),
+          Boolean(existing),
+          {...record, ...item, itemCode: key},
+          nowIso,
+          existingComp,
+        );
+        if (comparison) {
+          cmpStore.put(comparison);
+          comparisonRecords.push(comparison);
+        } else if (existingComp) {
+          cmpStore.delete(compId);
+        }
+      }
     }
 
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
 
-  return {updatedCount, addedCount};
+  return {updatedCount, addedCount, comparisonRecords};
 }
 
 async function syncBarcodesWithServer(db: IDBDatabase): Promise<{
@@ -1048,7 +1211,7 @@ export async function lookupItemSmart(
 
   let hitServerLookup = false;
 
-  if (isOnline && authTokenGetter()) {
+  if (isOnline) {
     try {
       const response = await authedFetch(
         `/api/catalog/lookup?code=${encodeURIComponent(normalized)}`,
@@ -1440,7 +1603,7 @@ export async function runDailyDatabaseSync(
       return getDatabaseStats();
     }
 
-    if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return getDatabaseStats();
     }
 
@@ -1455,7 +1618,7 @@ export async function runDailyDatabaseSync(
         const statusData = (await statusRes.json()) as SyncStatusResponse;
         upstreamReachable = statusData.upstreamReachable;
 
-        if (statusData.version && statusData.version !== currentSeedVersion) {
+        if (statusData.version && statusData.version !== currentSeedVersion && authTokenGetter()) {
           const catalogRes = await authedFetch('/api/catalog/data', {
             skipUnauthorizedRedirect: true,
           });
@@ -1469,8 +1632,10 @@ export async function runDailyDatabaseSync(
       return getDatabaseStats();
     }
 
-    // Two-way barcode sync before batch item sync so new barcodes are shared and pulled
-    const {updatedFromServer: barcodeUpdates, missingItemCodes} = await syncBarcodesWithServer(db);
+    // Two-way barcode sync before batch item sync when authenticated
+    const {updatedFromServer: barcodeUpdates, missingItemCodes} = authTokenGetter()
+      ? await syncBarcodesWithServer(db)
+      : {updatedFromServer: 0, missingItemCodes: []};
 
     // Collect all codes from IndexedDB (plus any server barcode item codes missing locally)
     const keysTx = db.transaction(STORE_ITEMS, 'readonly');
@@ -2877,4 +3042,287 @@ export async function downloadExpiryRegisterCsv(
 ): Promise<void> {
   return downloadExpiryRegisterFile(params, 'csv', isOnline);
 }
+
+// --- Daily Database vs item.melcom.com Price & Promo Comparison Engine ---
+
+async function syncPriceComparisonRecordsToServer(
+  records: PriceComparisonRecord[],
+): Promise<void> {
+  if (records.length === 0 || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return;
+  }
+  const chunkSize = 100;
+  for (let i = 0; i < records.length; i += chunkSize) {
+    const slice = records.slice(i, i + chunkSize);
+    await authedFetch('/api/catalog/price-comparisons', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({records: slice}),
+      skipUnauthorizedRedirect: true,
+    }).catch(() => {});
+  }
+}
+
+export async function listPriceComparisonRecords(
+  reportDate?: string,
+  options?: {syncFromServer?: boolean},
+): Promise<PriceComparisonRecord[]> {
+  await ensureCatalogSeeded().catch(() => {});
+  const db = await openDatabase();
+  if (!db.objectStoreNames.contains(STORE_PRICE_COMPARISONS)) {
+    return [];
+  }
+
+  if (options?.syncFromServer && (typeof navigator === 'undefined' || navigator.onLine)) {
+    try {
+      const qs = reportDate ? `?date=${encodeURIComponent(reportDate)}` : '';
+      const res = await authedFetch(`/api/catalog/price-comparisons${qs}`, {
+        skipUnauthorizedRedirect: true,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {records?: PriceComparisonRecord[]};
+        if (Array.isArray(data.records) && data.records.length > 0) {
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(STORE_PRICE_COMPARISONS, 'readwrite');
+            const store = tx.objectStore(STORE_PRICE_COMPARISONS);
+            for (const rec of data.records!) {
+              if (rec?.id && rec?.reportDate && rec?.itemCode) {
+                store.put(rec);
+              }
+            }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore network error; serve from local IndexedDB
+    }
+  }
+
+  const tx = db.transaction(STORE_PRICE_COMPARISONS, 'readonly');
+  const store = tx.objectStore(STORE_PRICE_COMPARISONS);
+  let records: PriceComparisonRecord[];
+  if (reportDate && store.indexNames.contains('reportDate')) {
+    records = (await idbRequest(
+      store.index('reportDate').getAll(reportDate),
+    )) as PriceComparisonRecord[];
+  } else {
+    records = (await idbRequest(store.getAll())) as PriceComparisonRecord[];
+    if (reportDate) {
+      records = records.filter((r) => r.reportDate === reportDate);
+    }
+  }
+  return records.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
+}
+
+export async function getPriceComparisonDates(): Promise<string[]> {
+  await ensureCatalogSeeded().catch(() => {});
+  const db = await openDatabase();
+  if (!db.objectStoreNames.contains(STORE_PRICE_COMPARISONS)) {
+    return [];
+  }
+  const tx = db.transaction(STORE_PRICE_COMPARISONS, 'readonly');
+  const all = (await idbRequest(
+    tx.objectStore(STORE_PRICE_COMPARISONS).getAll(),
+  )) as PriceComparisonRecord[];
+  const dates = new Set<string>();
+  for (const r of all) {
+    if (r.reportDate) dates.add(r.reportDate);
+  }
+  return Array.from(dates).sort((a, b) => b.localeCompare(a));
+}
+
+function summarizeComparisonRecords(
+  reportDate: string,
+  records: PriceComparisonRecord[],
+  metaSummary?: Partial<PriceComparisonRunSummary> | null,
+): PriceComparisonRunSummary {
+  let priceChangeCount = 0;
+  let promoChangeCount = 0;
+  let newPromoCount = 0;
+  let endedPromoCount = 0;
+  let latestCheckedAt: string | null = null;
+
+  for (const r of records) {
+    if (r.hasPriceChange) priceChangeCount += 1;
+    if (r.hasPromoChange) promoChangeCount += 1;
+    if (r.isNewPromo) newPromoCount += 1;
+    if (r.isEndedPromo) endedPromoCount += 1;
+    if (!latestCheckedAt || r.checkedAt > latestCheckedAt) {
+      latestCheckedAt = r.checkedAt;
+    }
+  }
+
+  const sameDateMeta = metaSummary && metaSummary.reportDate === reportDate ? metaSummary : null;
+  return {
+    reportDate,
+    comparedCount: sameDateMeta?.comparedCount ?? records.length,
+    totalTargetCount: sameDateMeta?.totalTargetCount ?? records.length,
+    notFoundCount: sameDateMeta?.notFoundCount ?? 0,
+    errorCount: sameDateMeta?.errorCount ?? 0,
+    priceChangeCount,
+    promoChangeCount,
+    newPromoCount,
+    endedPromoCount,
+    lastRunAt: sameDateMeta?.lastRunAt ?? latestCheckedAt,
+    status: sameDateMeta?.status ?? 'idle',
+  };
+}
+
+export async function getPriceComparisonRunSummary(
+  reportDate = getTodayDateString(),
+): Promise<PriceComparisonRunSummary> {
+  await ensureCatalogSeeded().catch(() => {});
+  const db = await openDatabase();
+  const [records, savedMeta] = await Promise.all([
+    listPriceComparisonRecords(reportDate),
+    getMeta<PriceComparisonRunSummary>(db, META_LAST_PRICE_COMPARE_SUMMARY).catch(() => null),
+  ]);
+  return summarizeComparisonRecords(reportDate, records, savedMeta);
+}
+
+export type PriceComparisonScope = 'priority' | 'department' | 'all';
+
+export async function runDailyPriceComparison(options?: {
+  scope?: PriceComparisonScope;
+  departments?: string[];
+  batchSize?: number;
+  onProgress?: (summary: PriceComparisonRunSummary) => void;
+  signal?: AbortSignal;
+}): Promise<PriceComparisonRunSummary> {
+  await ensureCatalogSeeded();
+  const db = await openDatabase();
+  const today = getTodayDateString();
+  const scope: PriceComparisonScope = options?.scope ?? 'priority';
+  const batchSize = Math.max(10, Math.min(45, options?.batchSize ?? COMPARE_BATCH_SIZE));
+
+  const readTx = db.transaction(STORE_ITEMS, 'readonly');
+  const allItems = (await idbRequest(readTx.objectStore(STORE_ITEMS).getAll())) as StoredItemRecord[];
+
+  const deptSet = new Set(
+    (options?.departments ?? [])
+      .map((d) => normalizeDepartmentLabel(d).toLowerCase())
+      .filter(Boolean),
+  );
+
+  let targetItems: StoredItemRecord[] = [];
+  if (scope === 'department' && deptSet.size > 0) {
+    targetItems = allItems.filter((item) =>
+      deptSet.has(normalizeDepartmentLabel(item.department || 'GENERAL').toLowerCase()),
+    );
+  } else if (scope === 'all') {
+    targetItems = allItems;
+  } else {
+    const cachedReceipts =
+      ((await getMeta<StockReceiptRecord[]>(db, META_CACHED_RECEIPTS).catch(() => null)) ?? []);
+    const pendingReceipts =
+      ((await getMeta<StockReceiptRecord[]>(db, META_PENDING_RECEIPTS).catch(() => null)) ?? []);
+    const receiptCodes = new Set<string>();
+    for (const r of [...cachedReceipts, ...pendingReceipts]) {
+      if (r.itemCode) receiptCodes.add(normalizeCode(r.itemCode));
+    }
+    const priority = allItems.filter(
+      (item) =>
+        item.origin === 'live' ||
+        (Array.isArray(item.barcodes) && item.barcodes.length > 0) ||
+        receiptCodes.has(item.itemCode),
+    );
+    if (priority.length < 200) {
+      const seen = new Set(priority.map((i) => i.itemCode));
+      for (const item of allItems) {
+        if (seen.has(item.itemCode)) continue;
+        if (parseNumericPrice(item.sellingPrice) > 0) {
+          priority.push(item);
+          seen.add(item.itemCode);
+        }
+        if (priority.length >= 240) break;
+      }
+    }
+    targetItems = priority;
+  }
+
+  const targetCodes = targetItems.map((i) => i.itemCode).filter(Boolean);
+  let comparedCount = 0;
+  let notFoundCount = 0;
+  let errorCount = 0;
+
+  const buildSummary = async (
+    status: PriceComparisonRunSummary['status'],
+  ): Promise<PriceComparisonRunSummary> => {
+    const records = await listPriceComparisonRecords(today);
+    const summary = summarizeComparisonRecords(today, records, {
+      reportDate: today,
+      comparedCount,
+      totalTargetCount: targetCodes.length,
+      notFoundCount,
+      errorCount,
+      lastRunAt: new Date().toISOString(),
+      status,
+    });
+    await setMetaEntries(db, [[META_LAST_PRICE_COMPARE_SUMMARY, summary]]).catch(() => {});
+    return summary;
+  };
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const offlineSummary = await buildSummary('paused');
+    options?.onProgress?.(offlineSummary);
+    return offlineSummary;
+  }
+
+  options?.onProgress?.(await buildSummary('running'));
+
+  for (let cursor = 0; cursor < targetCodes.length; cursor += batchSize) {
+    if (options?.signal?.aborted || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      const paused = await buildSummary('paused');
+      options?.onProgress?.(paused);
+      return paused;
+    }
+
+    const slice = targetCodes.slice(cursor, cursor + batchSize);
+    try {
+      const res = await authedFetch('/api/catalog/sync-batch', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({codes: slice}),
+        skipUnauthorizedRedirect: true,
+        signal: options?.signal,
+      });
+
+      if (!res.ok) {
+        errorCount += slice.length;
+        comparedCount += slice.length;
+        const paused = await buildSummary('paused');
+        options?.onProgress?.(paused);
+        return paused;
+      }
+
+      const batchData = (await res.json()) as SyncBatchResponse;
+      const {comparisonRecords} = await upsertBatchFromSync(db, batchData.items || []);
+      if (comparisonRecords.length > 0) {
+        void syncPriceComparisonRecordsToServer(comparisonRecords);
+      }
+
+      comparedCount += slice.length;
+      notFoundCount += Array.isArray(batchData.notFoundCodes) ? batchData.notFoundCodes.length : 0;
+      errorCount += Array.isArray(batchData.errorCodes) ? batchData.errorCodes.length : 0;
+
+      const currentSummary = await buildSummary(
+        comparedCount < targetCodes.length ? 'running' : 'completed',
+      );
+      options?.onProgress?.(currentSummary);
+
+      await new Promise((resolve) => window.setTimeout(resolve, 30));
+    } catch {
+      const paused = await buildSummary('paused');
+      options?.onProgress?.(paused);
+      return paused;
+    }
+  }
+
+  const finalSummary = await buildSummary('completed');
+  options?.onProgress?.(finalSummary);
+  return finalSummary;
+}
+
 

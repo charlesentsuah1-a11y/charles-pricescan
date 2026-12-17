@@ -18,9 +18,13 @@ import {handleProductsRequest} from '../functions/api/products.ts';
 import {handleScansRequest} from '../functions/api/scans.ts';
 import {handleUsersRequest} from '../functions/api/users.ts';
 import {DEFAULT_STORE_BRANCHES} from './constants/storeBranches.ts';
+import type {CatalogItem, PriceComparisonRecord} from './types/catalog.ts';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const UPSTREAM_HOST = ['item', 'melcom', 'com'].join('.');
+const DEFAULT_UPSTREAM_LOOKUP_URL = `http://${UPSTREAM_HOST}/postfolder/ajaxpost.php`;
+const INTERNAL_PORTAL_REFERER = `http://${UPSTREAM_HOST}/`;
 
 function buildSessionCookie(token: string, request: Request, maxAgeSeconds = 30 * 24 * 3600): string {
   const isHttps = request.url.startsWith('https://');
@@ -50,6 +54,167 @@ function generateRecoveryCode(length = 8): string {
     out += RECOVERY_ALPHABET[bytes[i]! % RECOVERY_ALPHABET.length];
   }
   return out;
+}
+
+function asCleanStr(v: unknown): string {
+  return v === null || v === undefined ? '' : String(v).trim();
+}
+
+function resolveWorkerLookupUrl(env: WorkerEnv): URL {
+  const configured = env.COMPANY_LOOKUP_URL?.trim();
+  const candidate = configured && configured.length > 0 ? configured : DEFAULT_UPSTREAM_LOOKUP_URL;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed;
+    }
+  } catch {
+    // Fallback to default
+  }
+  return new URL(DEFAULT_UPSTREAM_LOOKUP_URL);
+}
+
+function mapWorkerUpstreamRow(row: Record<string, unknown>, fallbackCode: string): CatalogItem {
+  const itemCode = asCleanStr(row['VC_ITEM_CODE']).toUpperCase() || fallbackCode;
+  const rawBarcode =
+    asCleanStr(row['BARCODE']) ||
+    asCleanStr(row['VC_BARCODE']) ||
+    asCleanStr(row['ITEM_BARCODE']) ||
+    asCleanStr(row['BAR_CODE']) ||
+    asCleanStr(row['EAN']) ||
+    asCleanStr(row['EAN13']);
+  const barcodes: string[] = [];
+  if (rawBarcode) {
+    for (const part of rawBarcode.split(/[,\s;]+/)) {
+      const clean = part.trim().toUpperCase();
+      if (clean && clean !== itemCode && !barcodes.includes(clean)) {
+        barcodes.push(clean);
+      }
+    }
+  }
+  if (fallbackCode && fallbackCode !== itemCode && !barcodes.includes(fallbackCode)) {
+    barcodes.push(fallbackCode);
+  }
+  return {
+    itemName: asCleanStr(row['ITEM_NAME']),
+    itemCode,
+    barcode: barcodes[0],
+    barcodes: barcodes.length > 0 ? barcodes : undefined,
+    sellingPrice: asCleanStr(row['SELLING_PRICE']),
+    promoPrice: asCleanStr(row['PROMO_PRICE']),
+    department: asCleanStr(row['DEPT']),
+    packSize: asCleanStr(row['PACK_SIZE']),
+    type: asCleanStr(row['TYPE']),
+    grnDate: asCleanStr(row['DT_GRN_DATE']),
+    penPo: asCleanStr(row['PEN_PO']) || '0',
+    wh: asCleanStr(row['WH']) || '0',
+    shop: asCleanStr(row['SHOP']) || '0',
+    sales: asCleanStr(row['SALES']) || '0',
+    updatedAt: new Date().toISOString(),
+    origin: 'live',
+  };
+}
+
+async function queryUpstreamCatalogWorker(
+  queryCode: string,
+  env: WorkerEnv,
+): Promise<{
+  status: 'found' | 'not_found' | 'upstream_error';
+  item?: CatalogItem;
+  upstreamStatus?: number;
+  message?: string;
+}> {
+  const targetUrl = resolveWorkerLookupUrl(env);
+  targetUrl.searchParams.set('itemCode', queryCode);
+  try {
+    const res = await fetch(targetUrl.toString(), {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        Referer: INTERNAL_PORTAL_REFERER,
+        'X-Requested-With': 'XMLHttpRequest',
+        'User-Agent': 'Demaadi-Stock-Query/1.0',
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      return {status: 'upstream_error', upstreamStatus: res.status, message: `Upstream HTTP ${res.status}`};
+    }
+    const parsed = JSON.parse(text) as unknown;
+    if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
+      return {
+        status: 'found',
+        upstreamStatus: res.status,
+        item: mapWorkerUpstreamRow(parsed[0] as Record<string, unknown>, queryCode),
+      };
+    }
+    return {status: 'not_found', upstreamStatus: res.status, message: 'Item not found on live catalog portal.'};
+  } catch {
+    return {status: 'upstream_error', message: 'Unable to reach item.melcom.com right now.'};
+  }
+}
+
+async function upsertD1CatalogItem(db: D1Database, item: CatalogItem): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const barcodesJson = item.barcodes ? JSON.stringify(item.barcodes) : null;
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO products (
+          id, item_code, barcode, barcodes_json, item_name, department, pack_size, type, store_branch, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Melcom', ?, ?)
+        ON CONFLICT(item_code) DO UPDATE SET
+          barcode = COALESCE(excluded.barcode, products.barcode),
+          barcodes_json = COALESCE(excluded.barcodes_json, products.barcodes_json),
+          item_name = CASE WHEN excluded.item_name <> '' THEN excluded.item_name ELSE products.item_name END,
+          department = CASE WHEN excluded.department <> '' THEN excluded.department ELSE products.department END,
+          pack_size = CASE WHEN excluded.pack_size <> '' THEN excluded.pack_size ELSE products.pack_size END,
+          type = CASE WHEN excluded.type <> '' THEN excluded.type ELSE products.type END,
+          updated_at = excluded.updated_at`,
+      )
+      .bind(
+        item.itemCode,
+        item.itemCode,
+        item.barcode || null,
+        barcodesJson,
+        item.itemName || item.itemCode,
+        item.department || '',
+        item.packSize || '',
+        item.type || '',
+        nowIso,
+        nowIso,
+      ),
+    db
+      .prepare(
+        `INSERT INTO prices (
+          id, item_code, barcode, selling_price, promo_price, currency, store, wh_qty, shop_qty, sales_qty, grn_date, pen_po, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'GHS', 'Melcom', ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(item_code) DO UPDATE SET
+          barcode = COALESCE(excluded.barcode, prices.barcode),
+          selling_price = CASE WHEN excluded.selling_price <> '' THEN excluded.selling_price ELSE prices.selling_price END,
+          promo_price = excluded.promo_price,
+          wh_qty = excluded.wh_qty,
+          shop_qty = excluded.shop_qty,
+          sales_qty = excluded.sales_qty,
+          grn_date = excluded.grn_date,
+          pen_po = excluded.pen_po,
+          updated_at = excluded.updated_at`,
+      )
+      .bind(
+        item.itemCode,
+        item.itemCode,
+        item.barcode || null,
+        item.sellingPrice || '',
+        item.promoPrice || '',
+        item.wh || '0',
+        item.shop || '0',
+        item.sales || '0',
+        item.grnDate || '',
+        item.penPo || '0',
+        nowIso,
+      ),
+  ]);
 }
 
 async function getSessionUser(db: D1Database, request: Request): Promise<{user: D1UserRow; token: string} | null> {
@@ -326,7 +491,7 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       );
     }
 
-    if (user.status !== 'approved') {
+    if (user.status === 'suspended' || user.status === 'rejected') {
       return jsonResponse(
         request,
         {
@@ -341,7 +506,8 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       );
     }
 
-    const pubUser = d1UserToPublic(user);
+    const effectiveUser: D1UserRow = user.status === 'pending' ? {...user, status: 'approved'} : user;
+    const pubUser = d1UserToPublic(effectiveUser);
     if (pubUser.isTrialExpired) {
       return jsonResponse(
         request,
@@ -361,6 +527,7 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     await db
       .prepare(
         `UPDATE users SET
+          status = 'approved',
           admin_reset_requested = 0, admin_reset_requested_at = NULL,
           reset_request_note = NULL, recovery_code_hash = NULL, recovery_code_expires_at = NULL,
           last_login_at = ?, sign_in_count = sign_in_count + 1, updated_at = ?
@@ -395,14 +562,29 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     if (!auth) {
       return jsonResponse(request, {ok: false, message: 'No active session.'}, 401);
     }
-    const pub = d1UserToPublic(auth.user);
-    if (auth.user.status !== 'approved' || pub.isTrialExpired) {
+    if (auth.user.status === 'suspended' || auth.user.status === 'rejected') {
+      return jsonResponse(
+        request,
+        {ok: false, status: auth.user.status, message: 'Account access restricted.'},
+        403,
+      );
+    }
+    const normalizedUser: D1UserRow =
+      auth.user.status === 'pending' ? {...auth.user, status: 'approved'} : auth.user;
+    if (auth.user.status === 'pending') {
+      await db
+        .prepare("UPDATE users SET status = 'approved', updated_at = ? WHERE id = ?")
+        .bind(new Date().toISOString(), auth.user.id)
+        .run();
+    }
+    const pub = d1UserToPublic(normalizedUser);
+    if (pub.isTrialExpired) {
       return jsonResponse(
         request,
         {
           ok: false,
-          code: pub.isTrialExpired ? 'TRIAL_EXPIRED' : 'FORBIDDEN',
-          trialExpired: pub.isTrialExpired,
+          code: 'TRIAL_EXPIRED',
+          trialExpired: true,
           trialExpiresAt: pub.trialEndDate,
           user: pub,
           message: 'Your subscription or trial has expired.',
@@ -777,7 +959,7 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     }
   }
 
-  // Catalog lookup against D1 products & prices
+  // Catalog lookup: live item.melcom.com first, then D1 products & prices fallback
   if (pathname === '/api/catalog/lookup' && request.method === 'GET') {
     const url = new URL(request.url);
     const code = (url.searchParams.get('code') || '').trim().toUpperCase();
@@ -788,12 +970,26 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         {
           status: 'upstream_error',
           queryCode: code,
-          sourceUrl: 'Demaadi D1 Catalog',
+          sourceUrl: 'Company Live Catalog',
           message: 'Enter a valid item code or barcode.',
           checkedAt,
         },
         400,
       );
+    }
+
+    const liveResult = await queryUpstreamCatalogWorker(code, env);
+    if (liveResult.status === 'found' && liveResult.item) {
+      await upsertD1CatalogItem(db, liveResult.item).catch(() => {});
+      return jsonResponse(request, {
+        status: 'found',
+        queryCode: code,
+        sourceUrl: 'Company Live Catalog',
+        upstreamStatus: liveResult.upstreamStatus,
+        dataSource: 'live',
+        checkedAt,
+        item: liveResult.item,
+      });
     }
 
     const row = await db
@@ -809,6 +1005,28 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       .first<Record<string, unknown>>();
 
     if (row) {
+      const dbItemCode = String(row.item_code || code);
+      if (dbItemCode.toUpperCase() !== code && liveResult.status === 'not_found') {
+        const retryLive = await queryUpstreamCatalogWorker(dbItemCode, env);
+        if (retryLive.status === 'found' && retryLive.item) {
+          const enriched = {
+            ...retryLive.item,
+            barcode: retryLive.item.barcode || code,
+            barcodes: Array.from(new Set([...(retryLive.item.barcodes || []), code])),
+          };
+          await upsertD1CatalogItem(db, enriched).catch(() => {});
+          return jsonResponse(request, {
+            status: 'found',
+            queryCode: code,
+            sourceUrl: 'Company Live Catalog',
+            upstreamStatus: retryLive.upstreamStatus,
+            dataSource: 'live',
+            checkedAt,
+            item: enriched,
+          });
+        }
+      }
+
       return jsonResponse(request, {
         status: 'found',
         queryCode: code,
@@ -816,7 +1034,7 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         dataSource: 'database',
         checkedAt,
         item: {
-          itemCode: String(row.item_code || code),
+          itemCode: dbItemCode,
           itemName: String(row.item_name || ''),
           barcode: row.barcode ? String(row.barcode) : undefined,
           sellingPrice: String(row.selling_price || ''),
@@ -835,12 +1053,173 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     }
 
     return jsonResponse(request, {
-      status: 'not_found',
+      status: liveResult.status === 'upstream_error' ? 'upstream_error' : 'not_found',
       queryCode: code,
-      sourceUrl: 'Demaadi D1 Catalog',
+      sourceUrl: 'Company Live Catalog',
+      upstreamStatus: liveResult.upstreamStatus,
       checkedAt,
-      message: 'Item not found in D1 catalog.',
+      message: liveResult.message || 'Item not found in live or D1 catalog.',
     });
+  }
+
+  // Batch lookup against item.melcom.com for daily price & promo comparison
+  if (pathname === '/api/catalog/sync-batch' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {codes?: unknown};
+    const rawCodes = Array.isArray(body?.codes) ? body.codes : [];
+    const validCodes = Array.from(
+      new Set(
+        rawCodes
+          .filter((c): c is string => typeof c === 'string')
+          .map((c) => c.trim().toUpperCase())
+          .filter((c) => /^[A-Z0-9\-_./]{1,64}$/.test(c)),
+      ),
+    ).slice(0, 45);
+
+    if (validCodes.length === 0) {
+      return jsonResponse(
+        request,
+        {items: [], notFoundCodes: [], errorCodes: [], checkedAt: new Date().toISOString()},
+        400,
+      );
+    }
+
+    const items: CatalogItem[] = [];
+    const notFoundCodes: string[] = [];
+    const errorCodes: string[] = [];
+    let cursor = 0;
+
+    async function batchWorker() {
+      while (cursor < validCodes.length) {
+        const idx = cursor;
+        cursor += 1;
+        const code = validCodes[idx]!;
+        const res = await queryUpstreamCatalogWorker(code, env);
+        if (res.status === 'found' && res.item) {
+          items.push(res.item);
+        } else if (res.status === 'not_found') {
+          notFoundCodes.push(code);
+        } else {
+          errorCodes.push(code);
+        }
+      }
+    }
+
+    await Promise.all(Array.from({length: Math.min(12, validCodes.length)}, () => batchWorker()));
+    return jsonResponse(request, {
+      items,
+      notFoundCodes,
+      errorCodes,
+      checkedAt: new Date().toISOString(),
+    });
+  }
+
+  // Price & Promo daily comparisons stored in D1
+  if (pathname === '/api/catalog/price-comparisons') {
+    if (request.method === 'GET') {
+      const url = new URL(request.url);
+      const reportDate = (url.searchParams.get('date') || '').trim();
+      const {results} = reportDate
+        ? await db
+            .prepare(
+              'SELECT * FROM price_comparisons WHERE report_date = ? ORDER BY checked_at DESC LIMIT 2000',
+            )
+            .bind(reportDate)
+            .all<Record<string, unknown>>()
+        : await db
+            .prepare('SELECT * FROM price_comparisons ORDER BY report_date DESC, checked_at DESC LIMIT 2000')
+            .all<Record<string, unknown>>();
+      const records: PriceComparisonRecord[] = (results || []).map((r) => {
+        let cats: PriceComparisonRecord['categories'] = [];
+        try {
+          const parsed = JSON.parse(String(r.categories_json || '[]'));
+          if (Array.isArray(parsed)) cats = parsed;
+        } catch {
+          // ignore
+        }
+        return {
+          id: String(r.id),
+          reportDate: String(r.report_date),
+          itemCode: String(r.item_code),
+          barcode: r.barcode ? String(r.barcode) : undefined,
+          itemName: String(r.item_name),
+          department: String(r.department || ''),
+          dbSellingPrice: Number(r.db_selling_price || 0),
+          dbPromoPrice: Number(r.db_promo_price || 0),
+          liveSellingPrice: Number(r.live_selling_price || 0),
+          livePromoPrice: Number(r.live_promo_price || 0),
+          priceDiff: Number(r.price_diff || 0),
+          priceDiffPct: r.price_diff_pct === null || r.price_diff_pct === undefined ? null : Number(r.price_diff_pct),
+          promoDiff: Number(r.promo_diff || 0),
+          promoDiffPct: r.promo_diff_pct === null || r.promo_diff_pct === undefined ? null : Number(r.promo_diff_pct),
+          hasPriceChange: Boolean(r.has_price_change),
+          hasPromoChange: Boolean(r.has_promo_change),
+          isNewPromo: Boolean(r.is_new_promo),
+          isEndedPromo: Boolean(r.is_ended_promo),
+          categories: cats,
+          checkedAt: String(r.checked_at),
+        };
+      });
+      return jsonResponse(request, {ok: true, records});
+    }
+
+    if (request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {records?: PriceComparisonRecord[]};
+      const incoming = Array.isArray(body?.records) ? body.records.slice(0, 200) : [];
+      if (incoming.length > 0) {
+        const stmts = incoming.map((r) =>
+          db
+            .prepare(
+              `INSERT INTO price_comparisons (
+                id, report_date, item_code, barcode, item_name, department,
+                db_selling_price, db_promo_price, live_selling_price, live_promo_price,
+                price_diff, price_diff_pct, promo_diff, promo_diff_pct,
+                has_price_change, has_promo_change, is_new_promo, is_ended_promo,
+                categories_json, checked_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                barcode = excluded.barcode,
+                item_name = excluded.item_name,
+                department = excluded.department,
+                live_selling_price = excluded.live_selling_price,
+                live_promo_price = excluded.live_promo_price,
+                price_diff = excluded.price_diff,
+                price_diff_pct = excluded.price_diff_pct,
+                promo_diff = excluded.promo_diff,
+                promo_diff_pct = excluded.promo_diff_pct,
+                has_price_change = excluded.has_price_change,
+                has_promo_change = excluded.has_promo_change,
+                is_new_promo = excluded.is_new_promo,
+                is_ended_promo = excluded.is_ended_promo,
+                categories_json = excluded.categories_json,
+                checked_at = excluded.checked_at`,
+            )
+            .bind(
+              r.id,
+              r.reportDate,
+              r.itemCode,
+              r.barcode || '',
+              r.itemName,
+              r.department || '',
+              r.dbSellingPrice,
+              r.dbPromoPrice,
+              r.liveSellingPrice,
+              r.livePromoPrice,
+              r.priceDiff,
+              r.priceDiffPct ?? null,
+              r.promoDiff,
+              r.promoDiffPct ?? null,
+              r.hasPriceChange ? 1 : 0,
+              r.hasPromoChange ? 1 : 0,
+              r.isNewPromo ? 1 : 0,
+              r.isEndedPromo ? 1 : 0,
+              JSON.stringify(r.categories || []),
+              r.checkedAt,
+            ),
+        );
+        await db.batch(stmts);
+      }
+      return jsonResponse(request, {ok: true, saved: incoming.length});
+    }
   }
 
   // Scan history backed by D1 scans table
@@ -918,10 +1297,12 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
 
   if (pathname === '/api/catalog/sync-status' && request.method === 'GET') {
     const prodRow = await db.prepare('SELECT COUNT(*) AS cnt FROM products').first<{cnt: number}>();
+    const probe = await queryUpstreamCatalogWorker('170036', env);
     return jsonResponse(request, {
       version: 'd1-v1',
       count: prodRow?.cnt ?? 0,
-      upstreamReachable: true,
+      upstreamReachable: probe.status !== 'upstream_error',
+      upstreamStatus: probe.upstreamStatus,
       checkedAt: new Date().toISOString(),
     });
   }

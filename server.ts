@@ -42,6 +42,7 @@ import {
   type AuthenticatedRequest,
   createAuthRouter,
   isTrustedOriginUrl,
+  optionalApprovedUser,
   requireAdmin,
   requireApprovedUser,
 } from './server/auth.ts';
@@ -75,6 +76,7 @@ import type {
   ExpiryRegisterQueryResponse,
   ExpiryUploadResponse,
   LookupResponse,
+  PriceComparisonRecord,
   ScanHistoryEntry,
   StockReceiptRecord,
   StoreDepartmentActivity,
@@ -199,7 +201,12 @@ function mergeDistinctBarcodes(
 
 async function enrichItemWithBarcodes(item: CatalogItem): Promise<CatalogItem> {
   const normItem = normalizeCode(item.itemCode);
-  const stored = await getItemBarcodesFromRedis(normItem);
+  let stored: string[] = [];
+  try {
+    stored = await getItemBarcodesFromRedis(normItem);
+  } catch {
+    stored = [];
+  }
   const combined = mergeDistinctBarcodes(normItem, item.barcode, item.barcodes, stored);
 
   if (combined.length === 0) {
@@ -324,7 +331,11 @@ async function mapCatalogRow(
   }
 
   if (candidateBarcodes.length > 0) {
-    await registerItemBarcodesInRedis(itemCode, candidateBarcodes);
+    try {
+      await registerItemBarcodesInRedis(itemCode, candidateBarcodes);
+    } catch {
+      // Ignore Redis unavailability during live catalog mapping
+    }
   }
 
   return enrichItemWithBarcodes({
@@ -1276,7 +1287,7 @@ export async function createExpressApp(options?: {
 
   // --- Catalog Lookup & Barcodes (backed by Upstash Redis) ---
 
-  app.get('/api/catalog/lookup', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+  app.get('/api/catalog/lookup', optionalApprovedUser, async (req: AuthenticatedRequest, res, next) => {
     try {
       const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
       const queryCode = rawCode.trim().toUpperCase();
@@ -1296,16 +1307,27 @@ export async function createExpressApp(options?: {
         return;
       }
 
-      await recordAppUsageEvent(req.authUser?.email, 'lookup', 1, 1);
+      if (req.authUser?.email) {
+        await recordAppUsageEvent(req.authUser.email, 'lookup', 1, 1).catch(() => {});
+      }
 
       const recordAndRespond = async (payload: LookupResponse) => {
         if (payload.status === 'found' && payload.item) {
           const itemCode = normalizeCode(payload.item.itemCode);
-          if (isDistinctBarcode(queryCode, itemCode)) {
-            await registerItemBarcodesInRedis(itemCode, [queryCode]);
+          let storedRedisBarcodes: string[] = [];
+          let existingProduct: AppEntityRecord | null = null;
+          try {
+            if (isDistinctBarcode(queryCode, itemCode)) {
+              await registerItemBarcodesInRedis(itemCode, [queryCode]);
+            }
+            [existingProduct, storedRedisBarcodes] = await Promise.all([
+              getCollectionItem('products', itemCode),
+              getItemBarcodesFromRedis(itemCode),
+            ]);
+          } catch {
+            storedRedisBarcodes = [];
+            existingProduct = null;
           }
-          const existingProduct = await getCollectionItem('products', itemCode);
-          const storedRedisBarcodes = await getItemBarcodesFromRedis(itemCode);
           const mergedBarcodes = mergeDistinctBarcodes(
             itemCode,
             payload.item.barcode,
@@ -1319,7 +1341,7 @@ export async function createExpressApp(options?: {
             mergedBarcodes.length > 0 &&
             mergedBarcodes.some((bc) => !storedRedisBarcodes.includes(bc))
           ) {
-            await registerItemBarcodesInRedis(itemCode, mergedBarcodes);
+            await registerItemBarcodesInRedis(itemCode, mergedBarcodes).catch(() => {});
           }
 
           const finalItem: CatalogItem = {
@@ -1342,7 +1364,7 @@ export async function createExpressApp(options?: {
             quantity: Number.isFinite(parsedQty) ? parsedQty : undefined,
             storeBranch: activeShopBranch || undefined,
             createdBy: req.authUser?.email || activeUsername,
-          });
+          }).catch(() => {});
           if (activeShopBranch) {
             await recordShopLookupDetail({
               storeBranch: activeShopBranch,
@@ -1355,7 +1377,7 @@ export async function createExpressApp(options?: {
               shopQty: finalItem.shop,
               dataSource: payload.dataSource ?? 'live',
               username: activeUsername,
-            });
+            }).catch(() => {});
           }
           res.json({
             ...payload,
@@ -1375,11 +1397,11 @@ export async function createExpressApp(options?: {
         return;
       }
 
-      const mappedItemCode = await resolveMappedItemCodeFromRedis(queryCode);
+      const mappedItemCode = await resolveMappedItemCodeFromRedis(queryCode).catch(() => null);
       if (upstreamResult.status === 'not_found' && mappedItemCode && mappedItemCode !== queryCode) {
         const mappedUpstream = await queryUpstreamCatalog(mappedItemCode);
         if (mappedUpstream.status === 'found' && mappedUpstream.item) {
-          await registerItemBarcodesInRedis(mappedUpstream.item.itemCode, [queryCode]);
+          await registerItemBarcodesInRedis(mappedUpstream.item.itemCode, [queryCode]).catch(() => {});
           await recordAndRespond({
             ...mappedUpstream,
             queryCode,
@@ -1399,7 +1421,7 @@ export async function createExpressApp(options?: {
         if (altVariant) {
           const altUpstream = await queryUpstreamCatalog(altVariant);
           if (altUpstream.status === 'found' && altUpstream.item) {
-            await registerItemBarcodesInRedis(altUpstream.item.itemCode, [queryCode, altVariant]);
+            await registerItemBarcodesInRedis(altUpstream.item.itemCode, [queryCode, altVariant]).catch(() => {});
             await recordAndRespond({
               ...altUpstream,
               queryCode,
@@ -1414,11 +1436,11 @@ export async function createExpressApp(options?: {
         upstreamResult.status === 'upstream_error' ||
         (upstreamResult.status === 'not_found' && Boolean(mappedItemCode));
 
-      const redisProduct = await findProductByCodeOrBarcodeInRedis(mappedItemCode || queryCode);
+      const redisProduct = await findProductByCodeOrBarcodeInRedis(mappedItemCode || queryCode).catch(() => null);
       if (redisProduct) {
         const productCode = normalizeCode(redisProduct.code || redisProduct.id);
         if (isDistinctBarcode(queryCode, productCode)) {
-          await registerItemBarcodesInRedis(productCode, [queryCode]);
+          await registerItemBarcodesInRedis(productCode, [queryCode]).catch(() => {});
         }
         const productAsItem: CatalogItem = {
           itemCode: productCode,
@@ -1452,14 +1474,14 @@ export async function createExpressApp(options?: {
 
       const fallbackItem = findInBundledCatalog(queryCode, mappedItemCode);
       if (fallbackItem) {
-        const fallbackStoredBarcodes = await getItemBarcodesFromRedis(fallbackItem.itemCode);
+        const fallbackStoredBarcodes = await getItemBarcodesFromRedis(fallbackItem.itemCode).catch(() => []);
         if (
           canFallbackToStoredCatalog ||
           isDistinctBarcode(queryCode, fallbackItem.itemCode) ||
           fallbackStoredBarcodes.length > 0
         ) {
           if (isDistinctBarcode(queryCode, fallbackItem.itemCode)) {
-            await registerItemBarcodesInRedis(fallbackItem.itemCode, [queryCode]);
+            await registerItemBarcodesInRedis(fallbackItem.itemCode, [queryCode]).catch(() => {});
           }
           await recordAndRespond({
             status: 'found',
@@ -1481,7 +1503,7 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.get('/api/catalog/sync-status', requireApprovedUser, async (_req, res, next) => {
+  app.get('/api/catalog/sync-status', optionalApprovedUser, async (_req, res, next) => {
     try {
       const catalog = readBundledCatalogFile();
       const probe = await queryUpstreamCatalog('170036');
@@ -1497,7 +1519,7 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.post('/api/catalog/sync-batch', requireApprovedUser, async (req, res, next) => {
+  app.post('/api/catalog/sync-batch', optionalApprovedUser, async (req, res, next) => {
     try {
       const rawCodes = Array.isArray((req.body as {codes?: unknown})?.codes)
         ? ((req.body as {codes: unknown[]}).codes ?? [])
@@ -1557,6 +1579,64 @@ export async function createExpressApp(options?: {
       });
     } catch (err) {
       next(err);
+    }
+  });
+
+  app.get('/api/catalog/price-comparisons', optionalApprovedUser, async (req, res) => {
+    try {
+      const reportDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const redis = getRedis();
+      const map = await redis.hgetall<Record<string, unknown>>(
+        reportDate ? `d1:price_comparisons:${reportDate}` : 'd1:price_comparisons',
+      );
+      const records: PriceComparisonRecord[] = [];
+      if (map && typeof map === 'object') {
+        for (const raw of Object.values(map)) {
+          if (!raw) continue;
+          const parsed =
+            typeof raw === 'string'
+              ? (JSON.parse(raw) as PriceComparisonRecord)
+              : (raw as PriceComparisonRecord);
+          if (!reportDate || parsed.reportDate === reportDate) {
+            records.push(parsed);
+          }
+        }
+      }
+      records.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
+      res.json({ok: true, records: records.slice(0, 2000)});
+    } catch {
+      res.json({ok: true, records: []});
+    }
+  });
+
+  app.post('/api/catalog/price-comparisons', optionalApprovedUser, async (req, res) => {
+    try {
+      const incoming = Array.isArray((req.body as {records?: unknown})?.records)
+        ? ((req.body as {records: PriceComparisonRecord[]}).records ?? []).slice(0, 200)
+        : [];
+      if (incoming.length > 0) {
+        const redis = getRedis();
+        const pipeline = redis.pipeline();
+        const allPayload: Record<string, string> = {};
+        const byDate: Record<string, Record<string, string>> = {};
+        for (const rec of incoming) {
+          if (!rec?.id || !rec?.reportDate || !rec?.itemCode) continue;
+          const serialized = JSON.stringify(rec);
+          allPayload[rec.id] = serialized;
+          byDate[rec.reportDate] = byDate[rec.reportDate] || {};
+          byDate[rec.reportDate][rec.id] = serialized;
+        }
+        if (Object.keys(allPayload).length > 0) {
+          pipeline.hset('d1:price_comparisons', allPayload);
+        }
+        for (const [dt, fields] of Object.entries(byDate)) {
+          pipeline.hset(`d1:price_comparisons:${dt}`, fields);
+        }
+        await pipeline.exec();
+      }
+      res.json({ok: true, saved: incoming.length});
+    } catch {
+      res.json({ok: true, saved: 0});
     }
   });
 

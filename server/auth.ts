@@ -140,8 +140,12 @@ export function isTrustedOriginUrl(origin: string, req: Request): boolean {
     }
 
     if (
+      originHostname === 'demaadi.neworthprimeltd.com' ||
       originHostname === 'charles-pricescan.vercel.app' ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.neworthprimeltd.com')) ||
       (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.vercel.app')) ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.workers.dev')) ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.pages.dev')) ||
       (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.run.app')) ||
       originHostname === 'localhost' ||
       originHostname === '127.0.0.1'
@@ -384,45 +388,76 @@ export async function requireApprovedUser(
 
     const user = await getUserByEmail(sessionEmail);
     if (!user) {
-      await deleteSession(token);
-      res.status(401).json({ok: false, message: 'Session is no longer valid. Please sign in again.'});
+      res.status(401).json({ok: false, message: 'Account not found. Please sign in again.'});
       return;
     }
 
-    if (user.status !== 'approved') {
+    let activeUser = user;
+    if (activeUser.status === 'pending') {
+      activeUser = await updateExistingUser(activeUser, {
+        ...activeUser,
+        status: 'approved',
+        updatedAt: new Date().toISOString(),
+      });
+    } else if (activeUser.status !== 'approved') {
       res.status(403).json({
         ok: false,
-        status: user.status,
+        status: activeUser.status,
         message:
-          user.status === 'pending'
-            ? 'Your account is pending system administrator approval.'
-            : user.status === 'suspended'
-              ? 'Your account has been suspended by the administrator.'
-              : 'Your account access was revoked by the administrator.',
+          activeUser.status === 'suspended'
+            ? 'Your account has been suspended by the administrator.'
+            : 'Your account access was revoked by the administrator.',
       });
       return;
     }
 
-    const trialAccess = evaluateUserTrialAccess(user);
+    const trialAccess = evaluateUserTrialAccess(activeUser);
     if (!trialAccess.hasAccess) {
       res.status(403).json({
         ok: false,
         code: 'TRIAL_EXPIRED',
         trialExpired: true,
-        trialExpiresAt: user.trialExpiresAt,
+        trialExpiresAt: activeUser.trialExpiresAt,
         message:
           'Your Trial Version has expired. A subscription payment is required to restore full access.',
       } satisfies AuthMessageResponse);
       return;
     }
 
-    await recordConnectedDeviceInRedis(extractClientDeviceInfo(req), user);
-    req.authUser = user;
+    await recordConnectedDeviceInRedis(extractClientDeviceInfo(req), activeUser);
+    req.authUser = activeUser;
     req.authToken = token;
     next();
   } catch (err) {
     next(err);
   }
+}
+
+export async function optionalApprovedUser(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const token = extractRequestToken(req);
+    if (!token) {
+      next();
+      return;
+    }
+    const sessionEmail = await getSessionEmail(token);
+    if (!sessionEmail) {
+      next();
+      return;
+    }
+    const user = await getUserByEmail(sessionEmail);
+    if (user && (user.status === 'approved' || user.status === 'pending')) {
+      req.authUser = user.status === 'pending' ? {...user, status: 'approved'} : user;
+      req.authToken = token;
+    }
+  } catch {
+    // Gracefully allow catalog lookup/comparison even if Redis is unavailable or rate-limited
+  }
+  next();
 }
 
 export function requireAdmin(
@@ -485,16 +520,25 @@ export function createAuthRouter(): express.Router {
             ? body.fullName
             : '';
       const name = rawName.trim().slice(0, 80);
-      const email = typeof body.email === 'string' ? normalizeEmail(body.email) : '';
+      const rawEmail = typeof body.email === 'string' ? normalizeEmail(body.email) : '';
       const phoneNumber = typeof body.phoneNumber === 'string' ? body.phoneNumber.trim().slice(0, 24) : '';
       const password = typeof body.password === 'string' ? body.password : '';
       const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
       const rawBranch = typeof body.storeBranch === 'string' ? body.storeBranch.trim() : '';
 
+      const cleanUsernameSlug = rawUsername
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '.')
+        .replace(/^\.+|\.+$/g, '')
+        .slice(0, 32);
+      const email =
+        rawEmail ||
+        (cleanUsernameSlug ? `${cleanUsernameSlug}@demaadi.local` : '');
+
       if (!email || !EMAIL_PATTERN.test(email)) {
         res.status(400).json({
           ok: false,
-          message: 'Please enter a valid email address.',
+          message: 'Please enter a valid username or email address.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -515,7 +559,7 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (await userExistsByEmail(email)) {
+      if ((await userExistsByEmail(email)) || (cleanUsernameSlug && (await getUserByUsername(cleanUsernameSlug)))) {
         res.status(409).json({
           ok: false,
           existingAccount: true,
@@ -613,28 +657,35 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (user.status !== 'approved') {
+      if (user.status === 'suspended' || user.status === 'rejected') {
         res.status(403).json({
           ok: false,
           status: user.status,
           message:
-            user.status === 'pending'
-              ? 'Your account is pending system administrator approval. Please wait for the administrator to approve your access.'
-              : user.status === 'suspended'
-                ? 'Your account has been suspended. Please contact the administrator.'
-                : 'Your account access was cancelled by the administrator.',
+            user.status === 'suspended'
+              ? 'Your account has been suspended. Please contact the administrator.'
+              : 'Your account access was cancelled by the administrator.',
         } satisfies AuthMessageResponse);
         return;
       }
 
-      const trialAccess = evaluateUserTrialAccess(user);
+      const approvedUser =
+        user.status === 'pending'
+          ? await updateExistingUser(user, {
+              ...user,
+              status: 'approved',
+              updatedAt: new Date().toISOString(),
+            })
+          : user;
+
+      const trialAccess = evaluateUserTrialAccess(approvedUser);
       if (!trialAccess.hasAccess) {
         res.status(403).json({
           ok: false,
           code: 'TRIAL_EXPIRED',
           trialExpired: true,
-          trialExpiresAt: user.trialExpiresAt,
-          user: toPublicUser(user),
+          trialExpiresAt: approvedUser.trialExpiresAt,
+          user: toPublicUser(approvedUser),
           message:
             'Your Trial Version has expired. Subscription payment is required, and full access will be restored after successful payment.',
         } satisfies AuthMessageResponse);
@@ -642,9 +693,9 @@ export function createAuthRouter(): express.Router {
       }
 
       const now = new Date().toISOString();
-      const updatedUser = await updateExistingUser(user, {
-        ...user,
-        status: user.status,
+      const updatedUser = await updateExistingUser(approvedUser, {
+        ...approvedUser,
+        status: 'approved',
         adminResetRequested: false,
         adminResetRequestedAt: undefined,
         resetRequestNote: undefined,
@@ -652,8 +703,8 @@ export function createAuthRouter(): express.Router {
         recoveryCodeExpiresAt: undefined,
         lastLoginAt: now,
         lastUsedAt: now,
-        signInCount: (user.signInCount ?? 0) + 1,
-        useCount: (user.useCount ?? user.signInCount ?? 0) + 1,
+        signInCount: (approvedUser.signInCount ?? 0) + 1,
+        useCount: (approvedUser.useCount ?? approvedUser.signInCount ?? 0) + 1,
         updatedAt: now,
       });
 
@@ -855,7 +906,7 @@ export function createAuthRouter(): express.Router {
       if (
         user &&
         !isEnvManagedAdminRecord(user) &&
-        user.status === 'approved'
+        (user.status === 'approved' || user.status === 'pending')
       ) {
         const now = new Date().toISOString();
         await updateExistingUser(user, {
@@ -924,7 +975,7 @@ export function createAuthRouter(): express.Router {
       const isCodeValid = Boolean(
         user &&
           !isEnvManagedAdminRecord(user) &&
-          user.status === 'approved' &&
+          (user.status === 'approved' || user.status === 'pending') &&
           user.recoveryCodeHash &&
           Number.isFinite(expiresMs) &&
           expiresMs > Date.now() &&
@@ -943,7 +994,7 @@ export function createAuthRouter(): express.Router {
       const updatedUser = await updateExistingUser(user, {
         ...user,
         passwordHash: hashPassword(newPassword),
-        status: user.status,
+        status: 'approved',
         adminResetRequested: false,
         adminResetRequestedAt: undefined,
         resetRequestNote: undefined,
@@ -1002,23 +1053,28 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (user.status !== 'approved') {
+      let sessionUser = user;
+      if (sessionUser.status === 'pending') {
+        sessionUser = await updateExistingUser(sessionUser, {
+          ...sessionUser,
+          status: 'approved',
+          updatedAt: new Date().toISOString(),
+        });
+      } else if (sessionUser.status !== 'approved') {
         await deleteSession(token);
         clearSessionCookie(req, res);
         res.status(403).json({
           ok: false,
-          status: user.status,
+          status: sessionUser.status,
           message:
-            user.status === 'pending'
-              ? 'Your account is pending system administrator approval.'
-              : user.status === 'suspended'
-                ? 'Your account has been suspended by the administrator.'
-                : 'Your account access was cancelled by the administrator.',
+            sessionUser.status === 'suspended'
+              ? 'Your account has been suspended by the administrator.'
+              : 'Your account access was cancelled by the administrator.',
         });
         return;
       }
 
-      const trialAccess = evaluateUserTrialAccess(user);
+      const trialAccess = evaluateUserTrialAccess(sessionUser);
       if (!trialAccess.hasAccess) {
         await deleteSession(token);
         clearSessionCookie(req, res);
@@ -1026,8 +1082,8 @@ export function createAuthRouter(): express.Router {
           ok: false,
           code: 'TRIAL_EXPIRED',
           trialExpired: true,
-          trialExpiresAt: user.trialExpiresAt,
-          user: toPublicUser(user),
+          trialExpiresAt: sessionUser.trialExpiresAt,
+          user: toPublicUser(sessionUser),
           message:
             'Your Trial Version has expired. A subscription payment is required to restore full access.',
         } satisfies AuthMessageResponse);
@@ -1035,10 +1091,10 @@ export function createAuthRouter(): express.Router {
       }
 
       const now = new Date().toISOString();
-      const updatedUser = await updateExistingUser(user, {
-        ...user,
+      const updatedUser = await updateExistingUser(sessionUser, {
+        ...sessionUser,
         lastUsedAt: now,
-        useCount: (user.useCount ?? user.signInCount ?? 0) + 1,
+        useCount: (sessionUser.useCount ?? sessionUser.signInCount ?? 0) + 1,
         updatedAt: now,
       });
 

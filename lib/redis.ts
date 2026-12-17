@@ -471,7 +471,23 @@ export async function getUserByIdentifier(identifier: string): Promise<RedisUser
   if (!clean) return null;
   const byEmail = await getUserByEmail(clean);
   if (byEmail) return byEmail;
-  return getUserByUsername(clean);
+  const byUsername = await getUserByUsername(clean);
+  if (byUsername) return byUsername;
+
+  const digits = clean.replace(/\D/g, '');
+  const normalizedPhone =
+    digits.startsWith('233') && digits.length === 12 ? `0${digits.slice(3)}` : digits;
+  if (normalizedPhone && /^0[1-9]\d{8}$/.test(normalizedPhone)) {
+    const byPhoneEmail = await getUserByEmail(`${normalizedPhone}@gh.demaadi.local`);
+    if (byPhoneEmail) return byPhoneEmail;
+    const byPhoneUser = await getUserByUsername(normalizedPhone);
+    if (byPhoneUser) return byPhoneUser;
+    const all = await listAllUsers().catch(() => []);
+    const phoneMatch = all.find((u) => u.phoneNumber === normalizedPhone);
+    if (phoneMatch) return phoneMatch;
+  }
+
+  return getUserByEmail(`${clean}@demaadi.local`);
 }
 
 export async function countUsers(): Promise<number> {
