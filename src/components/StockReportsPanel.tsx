@@ -126,7 +126,7 @@ export function StockReportsPanel({
   initialTab = 'register',
 }: StockReportsPanelProps) {
   const isAdmin = user.role === 'admin';
-  const assignedStore = (user.storeBranch || '').trim();
+  const assignedStore = (user.storeBranch || '').trim() || 'Main Store';
   const hasStoreAccess = isAdmin || Boolean(assignedStore);
 
   const today = useMemo(() => getTodayDateString(), []);

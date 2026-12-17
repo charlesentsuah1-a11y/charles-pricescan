@@ -72,6 +72,12 @@ export interface RedisUserRecord {
   subscriptionPaymentRequested?: boolean;
   subscriptionPaymentRef?: string;
   subscriptionPaymentRequestedAt?: string;
+  phoneNumber?: string;
+  subscriptionStartDate?: string;
+  subscriptionEndDate?: string;
+  momoPaymentNumber?: string;
+  momoNetwork?: 'MTN' | 'Telecel' | 'AT';
+  paystackReference?: string;
 }
 
 export interface ConnectedDeviceRecord {
@@ -249,6 +255,16 @@ function hydrateUserRecord(raw: Record<string, unknown> | null): RedisUserRecord
       raw.subscriptionPaymentRequested === 1,
     subscriptionPaymentRef: asOptionalString(raw.subscriptionPaymentRef),
     subscriptionPaymentRequestedAt: asOptionalString(raw.subscriptionPaymentRequestedAt),
+    phoneNumber: asOptionalString(raw.phoneNumber),
+    subscriptionStartDate: asOptionalString(raw.subscriptionStartDate),
+    subscriptionEndDate: asOptionalString(raw.subscriptionEndDate),
+    momoPaymentNumber:
+      asOptionalString(raw.momoPaymentNumber),
+    momoNetwork:
+      raw.momoNetwork === 'MTN' || raw.momoNetwork === 'Telecel' || raw.momoNetwork === 'AT'
+        ? raw.momoNetwork
+        : undefined,
+    paystackReference: asOptionalString(raw.paystackReference),
   };
 }
 
@@ -282,6 +298,12 @@ function serializeUserHashFields(user: RedisUserRecord): Record<string, string |
     subscriptionPaymentRequested: user.subscriptionPaymentRequested ? '1' : '0',
     subscriptionPaymentRef: user.subscriptionPaymentRef ?? '',
     subscriptionPaymentRequestedAt: user.subscriptionPaymentRequestedAt ?? '',
+    phoneNumber: user.phoneNumber ?? '',
+    subscriptionStartDate: user.subscriptionStartDate ?? '',
+    subscriptionEndDate: user.subscriptionEndDate ?? '',
+    momoPaymentNumber: user.momoPaymentNumber ?? '',
+    momoNetwork: user.momoNetwork ?? '',
+    paystackReference: user.paystackReference ?? '',
   };
 }
 
@@ -294,16 +316,35 @@ export function evaluateUserTrialAccess(
   isTrialExpired: boolean;
   trialDaysRemaining?: number;
 } {
-  // Admins, paid active accounts, exempt accounts, and legacy accounts (without trial metadata) retain full access
+  // Admins, exempt accounts, and legacy accounts (without trial metadata) retain full access
   if (
     user.role === 'admin' ||
-    user.subscriptionStatus === 'active' ||
     user.subscriptionStatus === 'exempt' ||
     !user.subscriptionStatus
   ) {
     return {
       hasAccess: true,
       effectiveStatus: user.subscriptionStatus || 'exempt',
+      isTrialExpired: false,
+      trialDaysRemaining: undefined,
+    };
+  }
+
+  if (user.subscriptionStatus === 'active') {
+    if (user.subscriptionEndDate) {
+      const todayStr = new Date(nowMs).toISOString().slice(0, 10);
+      if (user.subscriptionEndDate < todayStr) {
+        return {
+          hasAccess: false,
+          effectiveStatus: 'expired',
+          isTrialExpired: true,
+          trialDaysRemaining: 0,
+        };
+      }
+    }
+    return {
+      hasAccess: true,
+      effectiveStatus: 'active',
       isTrialExpired: false,
       trialDaysRemaining: undefined,
     };
@@ -379,6 +420,14 @@ export function toPublicUser(user: RedisUserRecord): AuthUser {
     subscriptionPaymentRequested: Boolean(user.subscriptionPaymentRequested),
     subscriptionPaymentRef: user.subscriptionPaymentRef,
     subscriptionPaymentRequestedAt: user.subscriptionPaymentRequestedAt,
+    phoneNumber: user.phoneNumber,
+    signupDate: (user.trialStartedAt || user.createdAt || '').slice(0, 10) || undefined,
+    trialEndDate: (user.trialExpiresAt || '').slice(0, 10) || undefined,
+    subscriptionStartDate: user.subscriptionStartDate || null,
+    subscriptionEndDate: user.subscriptionEndDate || null,
+    momoPaymentNumber: user.momoPaymentNumber,
+    momoNetwork: user.momoNetwork,
+    paystackReference: user.paystackReference,
   };
 }
 

@@ -21,7 +21,12 @@ import {
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {getScopedShopReportsData} from '../db/catalogDb.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
-import {formatReadableDate} from '../utils/momoSubscription.ts';
+import {
+  changeMomoPassword,
+  formatReadableDate,
+  momoUserToAuthUser,
+  updateMomoProfile,
+} from '../utils/momoSubscription.ts';
 import {DEFAULT_TEXT_SCALE_INDEX, TEXT_SCALE_STEPS} from '../utils/textScale.ts';
 import type {
   AuthMessageResponse,
@@ -103,15 +108,30 @@ export function ProfileView({
     setProfileMsg(null);
     setProfileErr(null);
 
+    if (!authToken || !isOnline) {
+      const updatedLocal = user.phoneNumber
+        ? updateMomoProfile(user.phoneNumber, {fullName: fullName.trim()})
+        : null;
+      const nextAuthUser: AuthUser = updatedLocal
+        ? momoUserToAuthUser(updatedLocal)
+        : {
+            ...user,
+            fullName: fullName.trim() || user.fullName,
+            email: email.trim() || user.email,
+            updatedAt: new Date().toISOString(),
+          };
+      onUserUpdated(nextAuthUser);
+      setProfileMsg('Profile details saved on this device.');
+      return;
+    }
+
     setProfileSaving(true);
 
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
       };
-      if (authToken) {
-        headers.Authorization = `Bearer ${authToken}`;
-      }
       const res = await fetch(apiUrl('/api/auth/profile'), {
         method: 'PATCH',
         credentials: 'include',
@@ -144,8 +164,9 @@ export function ProfileView({
     setPasswordMsg(null);
     setPasswordErr(null);
 
-    if (newPassword.length < 8) {
-      setPasswordErr('New password must be at least 8 characters.');
+    const minLen = authToken ? 8 : 4;
+    if (newPassword.length < minLen) {
+      setPasswordErr(`New password must be at least ${minLen} characters.`);
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -153,14 +174,34 @@ export function ProfileView({
       return;
     }
 
+    if (!authToken) {
+      if (user.phoneNumber) {
+        const res = changeMomoPassword(user.phoneNumber, currentPassword, newPassword);
+        if (!res.ok) {
+          setPasswordErr(res.message);
+          return;
+        }
+        onUserUpdated(momoUserToAuthUser(res.user), undefined, newPassword);
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        setPasswordMsg('Password updated cleanly on this device.');
+        return;
+      }
+      onUserUpdated(user, undefined, newPassword);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordMsg('Offline device password updated.');
+      return;
+    }
+
     setPasswordSaving(true);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
       };
-      if (authToken) {
-        headers.Authorization = `Bearer ${authToken}`;
-      }
       const res = await fetch(apiUrl('/api/auth/change-password'), {
         method: 'POST',
         credentials: 'include',
@@ -229,13 +270,17 @@ export function ProfileView({
             </h2>
             <p className="truncate text-xs text-slate-500">
               <span className="font-mono font-semibold text-slate-700">
-                {user.phoneNumber || `@${user.username}`}
+                {user.username ? `@${user.username}` : user.phoneNumber}
               </span>
               {' · '}
               <span>
-                {user.subscriptionStatus === 'active'
-                  ? `Subscribed${user.momoNetwork ? ` · ${user.momoNetwork}` : ''}`
-                  : 'Mobile Money Account'}
+                {user.role === 'admin'
+                  ? 'Administrator'
+                  : user.subscriptionStatus === 'active'
+                    ? `Subscribed${user.momoNetwork ? ` · ${user.momoNetwork}` : ''}`
+                    : user.subscriptionStatus === 'trial'
+                      ? '30-Day Free Trial'
+                      : 'Approved Staff'}
               </span>
               {user.storeBranch ? ` · ${user.storeBranch}` : ''}
               {isOfflineSession || !isOnline ? ' · Offline Mode' : ''}
@@ -655,7 +700,7 @@ export function ProfileView({
 
               <button
                 type="submit"
-                disabled={profileSaving || !isOnline || !authToken}
+                disabled={profileSaving}
                 className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#040D1E] px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 sm:w-auto"
               >
                 <Save className="h-3.5 w-3.5" />
@@ -724,13 +769,13 @@ export function ProfileView({
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
                     <label className="mb-0.5 block text-xs font-bold text-slate-700">
-                      New (min 8)
+                      New ({authToken ? 'min 8' : 'min 4'})
                     </label>
                     <div className="flex items-center gap-1.5">
                       <input
                         type={showPasswords ? 'text' : 'password'}
                         required
-                        minLength={8}
+                        minLength={authToken ? 8 : 4}
                         value={newPassword}
                         onChange={(e) => setNewPassword(e.target.value)}
                         placeholder="New password"
@@ -760,7 +805,7 @@ export function ProfileView({
                       <input
                         type={showPasswords ? 'text' : 'password'}
                         required
-                        minLength={8}
+                        minLength={authToken ? 8 : 4}
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         placeholder="Confirm"
@@ -785,7 +830,7 @@ export function ProfileView({
 
                 <button
                   type="submit"
-                  disabled={passwordSaving || !isOnline || !authToken}
+                  disabled={passwordSaving}
                   className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-bold text-white hover:bg-[#a91218] disabled:opacity-50 sm:w-auto"
                 >
                   <KeyRound className="h-3.5 w-3.5" />

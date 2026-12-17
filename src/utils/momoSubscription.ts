@@ -327,6 +327,76 @@ export function syncEvaluatedStatusInStorage(
   return {user, evaluation};
 }
 
+export function listMomoStoredUsers(): MomoStoredUser[] {
+  const map = readAllUsersMap();
+  return Object.values(map).sort(
+    (a, b) => Date.parse(b.lastLoginAt || b.updatedAt || '') - Date.parse(a.lastLoginAt || a.updatedAt || ''),
+  );
+}
+
+export function authUserToMomoStoredUser(
+  user: AuthUser,
+  todayStr: string = getLocalDateString(),
+): MomoStoredUser | null {
+  if (user.role === 'admin' || user.subscriptionStatus === 'exempt') {
+    return null;
+  }
+  const signupDate = (user.signupDate || user.trialStartedAt || user.createdAt || todayStr).slice(0, 10);
+  const trialEndDate = (
+    user.trialEndDate ||
+    user.trialExpiresAt ||
+    addDaysToDateString(signupDate, MOMO_TRIAL_DAYS)
+  ).slice(0, 10);
+  const subscriptionStartDate = user.subscriptionStartDate
+    ? user.subscriptionStartDate.slice(0, 10)
+    : user.subscriptionActivatedAt
+      ? user.subscriptionActivatedAt.slice(0, 10)
+      : null;
+  const subscriptionEndDate = user.subscriptionEndDate
+    ? user.subscriptionEndDate.slice(0, 10)
+    : null;
+
+  const evalRes = evaluateMomoAccess(
+    {
+      signupDate,
+      trialEndDate,
+      subscriptionEndDate,
+      status:
+        user.subscriptionStatus === 'active'
+          ? 'active'
+          : user.subscriptionStatus === 'expired'
+            ? 'expired'
+            : 'trial',
+    },
+    todayStr,
+  );
+
+  return {
+    id: user.id,
+    fullName: user.fullName || user.username,
+    phoneNumber: user.phoneNumber || user.username,
+    password: '',
+    storeBranch: user.storeBranch,
+    signupDate,
+    trialEndDate,
+    status:
+      evalRes.mode === 'active'
+        ? 'active'
+        : evalRes.mode === 'trial'
+          ? 'trial'
+          : 'expired',
+    subscriptionStartDate,
+    subscriptionEndDate,
+    momoPaymentNumber: user.momoPaymentNumber,
+    momoNetwork: user.momoNetwork,
+    paystackReference: user.paystackReference,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+    lastLoginAt: user.lastLoginAt,
+    signInCount: user.signInCount,
+  };
+}
+
 export function momoUserToAuthUser(
   momoUser: MomoStoredUser,
   todayStr: string = getLocalDateString(),
@@ -339,12 +409,19 @@ export function momoUserToAuthUser(
         ? 'trial'
         : 'expired';
 
+  const looksLikePhone = /^0[1-9]\d{8}$/.test(normalizeGhanaPhone(momoUser.phoneNumber));
+  const cleanUsername = momoUser.phoneNumber.trim();
+
   return {
     id: momoUser.id,
-    username: momoUser.phoneNumber,
-    email: `${momoUser.phoneNumber}@gh.demaadi.local`,
+    username: cleanUsername,
+    email: cleanUsername.includes('@')
+      ? cleanUsername
+      : looksLikePhone
+        ? `${normalizeGhanaPhone(cleanUsername)}@gh.demaadi.local`
+        : `${cleanUsername.toLowerCase()}@demaadi.local`,
     fullName: momoUser.fullName,
-    storeBranch: momoUser.storeBranch,
+    storeBranch: momoUser.storeBranch || 'Main Store',
     role: 'user',
     status: 'approved',
     createdAt: momoUser.createdAt,
@@ -358,7 +435,7 @@ export function momoUserToAuthUser(
     trialDaysRemaining: evaluation.mode === 'trial' ? evaluation.daysLeft : undefined,
     isTrialExpired: evaluation.locked,
     subscriptionActivatedAt: momoUser.subscriptionStartDate || undefined,
-    phoneNumber: momoUser.phoneNumber,
+    phoneNumber: looksLikePhone ? normalizeGhanaPhone(momoUser.phoneNumber) : undefined,
     signupDate: momoUser.signupDate,
     trialEndDate: momoUser.trialEndDate,
     subscriptionStartDate: momoUser.subscriptionStartDate,
@@ -401,14 +478,14 @@ export function signupMomoAccount(input: {
   const today = input.todayStr || getLocalDateString();
   const trialEndDate = addDaysToDateString(today, MOMO_TRIAL_DAYS);
   const nowIso = new Date().toISOString();
-  const cleanBranch = input.storeBranch ? resolveKnownOrCustomBranch(input.storeBranch) : '';
+  const cleanBranch = input.storeBranch ? resolveKnownOrCustomBranch(input.storeBranch) : 'Main Store';
 
   const newUser: MomoStoredUser = {
     id: `momo_${phoneCheck.normalized}_${Date.now().toString(36)}`,
     fullName: cleanName,
     phoneNumber: phoneCheck.normalized,
     password: input.password,
-    storeBranch: cleanBranch || undefined,
+    storeBranch: cleanBranch || 'Main Store',
     signupDate: today,
     trialEndDate,
     status: 'trial',
@@ -482,6 +559,67 @@ export function signInMomoAccount(input: {
   return {ok: true, user, evaluation};
 }
 
+export function signInMomoAccountByIdentifier(input: {
+  identifier: string;
+  password: string;
+  todayStr?: string;
+}):
+  | {ok: true; user: MomoStoredUser; evaluation: MomoAccessEvaluation}
+  | {ok: false; reason: 'not_found' | 'wrong_password' | 'invalid_input'; message: string} {
+  const cleanId = input.identifier.trim();
+  if (!cleanId || !input.password) {
+    return {
+      ok: false,
+      reason: 'invalid_input',
+      message: 'Enter your username, phone number, or email and password.',
+    };
+  }
+
+  const phoneCheck = validateGhanaPhone(cleanId);
+  if (phoneCheck.valid) {
+    return signInMomoAccount({
+      phoneNumber: phoneCheck.normalized,
+      password: input.password,
+      todayStr: input.todayStr,
+    });
+  }
+
+  const normId = cleanId.toLowerCase();
+  const allUsers = Object.values(readAllUsersMap());
+  const matched = allUsers.find(
+    (u) =>
+      u.phoneNumber.toLowerCase() === normId ||
+      u.fullName.trim().toLowerCase() === normId,
+  );
+  if (!matched) {
+    return {
+      ok: false,
+      reason: 'not_found',
+      message: 'No account found, please Sign Up',
+    };
+  }
+
+  if (matched.password !== input.password) {
+    return {
+      ok: false,
+      reason: 'wrong_password',
+      message: 'Incorrect password. Please try again.',
+    };
+  }
+
+  const today = input.todayStr || getLocalDateString();
+  const nowIso = new Date().toISOString();
+  const updatedBase: MomoStoredUser = {
+    ...matched,
+    lastLoginAt: nowIso,
+    signInCount: (matched.signInCount ?? 0) + 1,
+    updatedAt: nowIso,
+  };
+  const {user, evaluation} = syncEvaluatedStatusInStorage(updatedBase, today);
+  persistUserRecord(user, true);
+  return {ok: true, user, evaluation};
+}
+
 export function restoreActiveMomoSession(
   todayStr: string = getLocalDateString(),
 ): {user: MomoStoredUser; evaluation: MomoAccessEvaluation} | null {
@@ -490,7 +628,7 @@ export function restoreActiveMomoSession(
     return null;
   }
   const allUsers = readAllUsersMap();
-  const user = allUsers[normalizeGhanaPhone(activePhone)];
+  const user = allUsers[normalizeGhanaPhone(activePhone)] || allUsers[activePhone.trim()];
   if (!user) {
     safeRemoveStorage(MOMO_ACTIVE_PHONE_STORAGE_KEY);
     return null;
@@ -498,11 +636,57 @@ export function restoreActiveMomoSession(
   return syncEvaluatedStatusInStorage(user, todayStr);
 }
 
+export function updateMomoProfile(
+  phoneNumber: string,
+  updates: {fullName?: string; storeBranch?: string},
+): MomoStoredUser | null {
+  const norm = normalizeGhanaPhone(phoneNumber) || phoneNumber.trim();
+  const allUsers = readAllUsersMap();
+  const existing = allUsers[norm];
+  if (!existing) return null;
+
+  const updated: MomoStoredUser = {
+    ...existing,
+    fullName: updates.fullName?.trim() || existing.fullName,
+    storeBranch: updates.storeBranch ? resolveKnownOrCustomBranch(updates.storeBranch) : existing.storeBranch,
+    updatedAt: new Date().toISOString(),
+  };
+  persistUserRecord(updated, true);
+  return updated;
+}
+
+export function changeMomoPassword(
+  phoneNumber: string,
+  currentPassword: string,
+  newPassword: string,
+): {ok: true; user: MomoStoredUser} | {ok: false; message: string} {
+  const norm = normalizeGhanaPhone(phoneNumber) || phoneNumber.trim();
+  const allUsers = readAllUsersMap();
+  const existing = allUsers[norm];
+  if (!existing) {
+    return {ok: false, message: 'Account not found.'};
+  }
+  if (existing.password && existing.password !== currentPassword) {
+    return {ok: false, message: 'Current password is incorrect.'};
+  }
+  if (newPassword.length < 4) {
+    return {ok: false, message: 'New password must be at least 4 characters.'};
+  }
+  const updated: MomoStoredUser = {
+    ...existing,
+    password: newPassword,
+    updatedAt: new Date().toISOString(),
+  };
+  persistUserRecord(updated, true);
+  return {ok: true, user: updated};
+}
+
 export function activateMomoSubscription(input: {
   accountPhoneNumber: string;
   momoPaidNumber: string;
   momoNetwork: string;
   paystackReference: string;
+  seedUser?: MomoStoredUser;
   todayStr?: string;
 }):
   | {ok: true; user: MomoStoredUser; evaluation: MomoAccessEvaluation; message: string}
@@ -533,8 +717,13 @@ export function activateMomoSubscription(input: {
   }
 
   const normAccountPhone = normalizeGhanaPhone(input.accountPhoneNumber);
+  const rawKey = input.accountPhoneNumber.trim();
   const allUsers = readAllUsersMap();
-  const targetUser = allUsers[normAccountPhone];
+  const targetUser =
+    (normAccountPhone ? allUsers[normAccountPhone] : undefined) ||
+    allUsers[rawKey] ||
+    input.seedUser;
+
   if (!targetUser) {
     return {
       ok: false,
@@ -558,7 +747,9 @@ export function activateMomoSubscription(input: {
     updatedAt: nowIso,
   };
 
-  persistUserRecord(updatedUser, true);
+  if (normAccountPhone && /^0[1-9]\d{8}$/.test(normAccountPhone)) {
+    persistUserRecord(updatedUser, true);
+  }
   const evaluation = evaluateMomoAccess(updatedUser, today);
   const readableEnd = formatReadableDate(subscriptionEndDate);
 

@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -14,11 +15,14 @@ import {
   getCollectionItem,
   getCollectionsSummary,
   getItemBarcodesFromRedis,
+  getRedis,
   getScanHistory,
   getScopedShopReports,
+  getUserById,
   isAppCollectionName,
   isDistinctBarcode,
   isUpstashConfigured,
+  listAllUsers,
   listCollectionItems,
   listKnownBranches,
   listReceiptDepartmentsFromRedis,
@@ -32,6 +36,7 @@ import {
   resolveMappedItemCodeFromRedis,
   saveCollectionItem,
   saveStockReceiptInRedis,
+  toPublicUser,
 } from './lib/redis.ts';
 import {
   type AuthenticatedRequest,
@@ -720,7 +725,7 @@ export async function createExpressApp(options?: {
     try {
       const user = req.authUser!;
       const isAdmin = user.role === 'admin';
-      const userBranch = resolveKnownOrCustomBranch(user.storeBranch || '');
+      const userBranch = resolveKnownOrCustomBranch(user.storeBranch || '') || 'Main Store';
       const requestedBranch = resolveKnownOrCustomBranch(
         typeof req.query.branch === 'string'
           ? req.query.branch
@@ -865,15 +870,7 @@ export async function createExpressApp(options?: {
     try {
       const user = req.authUser!;
       const isAdmin = user.role === 'admin';
-      const userBranch = resolveKnownOrCustomBranch(user.storeBranch || '');
-
-      if (!isAdmin && !userBranch) {
-        res.status(403).json({
-          ok: false,
-          message: 'Your account must be assigned to a store before recording stock receipts.',
-        });
-        return;
-      }
+      const userBranch = resolveKnownOrCustomBranch(user.storeBranch || '') || 'Main Store';
 
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
         string,
@@ -978,6 +975,304 @@ export async function createExpressApp(options?: {
   app.put('/api/stock-receipts/:id', requireApprovedUser, blockImmutableStockReceiptMutation);
   app.patch('/api/stock-receipts/:id', requireApprovedUser, blockImmutableStockReceiptMutation);
   app.delete('/api/stock-receipts/:id', requireApprovedUser, blockImmutableStockReceiptMutation);
+
+  // --- D1-Compatible REST Routes (/api/scans, /api/products, /api/prices, /api/users) ---
+
+  app.get('/api/scans', async (req, res, next) => {
+    try {
+      const barcodeFilter =
+        typeof req.query.barcode === 'string' ? req.query.barcode.trim().toUpperCase() : '';
+      const storeFilter = typeof req.query.store === 'string' ? req.query.store.trim().toLowerCase() : '';
+      const limit = Math.max(1, Math.min(1000, Number(req.query.limit || 200)));
+
+      const redis = getRedis();
+      const [ids, map] = await Promise.all([
+        redis.lrange<string>('d1:scans:ids', 0, limit * 2),
+        redis.hgetall<Record<string, unknown>>('d1:scans'),
+      ]);
+
+      const scans: Array<Record<string, unknown>> = [];
+      if (map && typeof map === 'object') {
+        const orderedIds = Array.isArray(ids) && ids.length > 0 ? ids : Object.keys(map);
+        for (const id of orderedIds) {
+          const raw = map[String(id)];
+          if (!raw) continue;
+          const parsed =
+            typeof raw === 'string'
+              ? (JSON.parse(raw) as Record<string, unknown>)
+              : (raw as Record<string, unknown>);
+          if (barcodeFilter) {
+            const bc = String(parsed.barcode || '').toUpperCase();
+            const ic = String(parsed.item_code || '').toUpperCase();
+            if (bc !== barcodeFilter && ic !== barcodeFilter) continue;
+          }
+          if (storeFilter && String(parsed.store || '').toLowerCase() !== storeFilter) continue;
+          scans.push(parsed);
+          if (scans.length >= limit) break;
+        }
+      }
+      res.json({ok: true, scans});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/scans', async (req, res, next) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const barcode = String(body.barcode || body.itemCode || '')
+        .trim()
+        .toUpperCase()
+        .slice(0, 64);
+      const itemCode = String(body.itemCode || body.barcode || '')
+        .trim()
+        .toUpperCase()
+        .slice(0, 64);
+      const productName = String(body.productName || body.itemName || itemCode || '')
+        .trim()
+        .slice(0, 200);
+      const price = String(body.price ?? body.sellingPrice ?? '').trim().slice(0, 40);
+      const store = 'Melcom';
+      const expiryDate = String(body.expiryDate || '').trim().slice(0, 20);
+      const receiptDate = String(body.receiptDate || body.receivedDate || '').trim().slice(0, 20);
+      const entryDate = String(body.entryDate || new Date().toISOString().slice(0, 10))
+        .trim()
+        .slice(0, 20);
+      const department = body.department ? String(body.department).trim().slice(0, 80) : null;
+      const cartons = Number.isFinite(Number(body.cartons)) ? Number(body.cartons) : 0;
+      const quantity = Number.isFinite(Number(body.quantity ?? body.qty))
+        ? Number(body.quantity ?? body.qty)
+        : 0;
+      const userId = body.userId ? String(body.userId).trim().slice(0, 80) : null;
+      const username = body.username ? String(body.username).trim().slice(0, 80) : null;
+
+      if (!barcode || !productName) {
+        res.status(400).json({
+          ok: false,
+          message: 'barcode and productName are required to record a scan.',
+        });
+        return;
+      }
+
+      const id = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+      const scanRecord = {
+        id,
+        barcode,
+        item_code: itemCode || barcode,
+        product_name: productName,
+        price,
+        store,
+        department,
+        cartons,
+        quantity,
+        expiry_date: expiryDate,
+        receipt_date: receiptDate,
+        entry_date: entryDate,
+        user_id: userId,
+        username,
+        created_at: nowIso,
+      };
+
+      const redis = getRedis();
+      const pipeline = redis.pipeline();
+      pipeline.hset('d1:scans', {[id]: JSON.stringify(scanRecord)});
+      pipeline.lpush('d1:scans:ids', id);
+      await pipeline.exec();
+
+      if (itemCode) {
+        const numericPrice = Number(price);
+        await saveCollectionItem('products', {
+          id: itemCode,
+          code: itemCode,
+          barcode,
+          name: productName,
+          category: department || undefined,
+          price: Number.isFinite(numericPrice) ? numericPrice : undefined,
+          storeBranch: store,
+          createdBy: username || 'staff',
+        });
+      }
+
+      res.status(201).json({ok: true, scan: scanRecord});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/products', async (req, res, next) => {
+    try {
+      const code =
+        typeof req.query.code === 'string'
+          ? req.query.code.trim().toUpperCase()
+          : typeof req.query.barcode === 'string'
+            ? req.query.barcode.trim().toUpperCase()
+            : '';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toUpperCase() : '';
+      const items = await listCollectionItems('products');
+      if (code) {
+        const match = items.find(
+          (item) =>
+            normalizeCode(item.code || item.id) === code ||
+            normalizeCode(item.barcode || '') === code,
+        );
+        res.json({ok: true, product: match ?? null});
+        return;
+      }
+      const filtered = q
+        ? items.filter(
+            (item) =>
+              (item.name || '').toUpperCase().includes(q) ||
+              (item.code || '').toUpperCase().includes(q) ||
+              (item.barcode || '').toUpperCase().includes(q),
+          )
+        : items;
+      res.json({ok: true, products: filtered.slice(0, 200)});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/products', async (req, res, next) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const itemCode = String(body.itemCode || body.code || body.barcode || '')
+        .trim()
+        .toUpperCase()
+        .slice(0, 64);
+      const itemName = String(body.itemName || body.name || '').trim().slice(0, 200);
+      if (!itemCode || !itemName) {
+        res.status(400).json({ok: false, message: 'itemCode and itemName are required.'});
+        return;
+      }
+      const saved = await saveCollectionItem('products', {
+        id: itemCode,
+        code: itemCode,
+        barcode: typeof body.barcode === 'string' ? body.barcode.trim().toUpperCase() : undefined,
+        name: itemName,
+        category: typeof body.department === 'string' ? body.department.trim() : undefined,
+        storeBranch: typeof body.storeBranch === 'string' ? body.storeBranch.trim() : 'Melcom',
+        createdBy: 'staff',
+      });
+      res.status(201).json({ok: true, product: saved});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/prices', async (req, res, next) => {
+    try {
+      const code =
+        typeof req.query.code === 'string'
+          ? req.query.code.trim().toUpperCase()
+          : typeof req.query.barcode === 'string'
+            ? req.query.barcode.trim().toUpperCase()
+            : '';
+      const items = await listCollectionItems('products');
+      if (code) {
+        const match = items.find(
+          (item) =>
+            normalizeCode(item.code || item.id) === code ||
+            normalizeCode(item.barcode || '') === code,
+        );
+        res.json({
+          ok: true,
+          price: match
+            ? {
+                item_code: match.code || match.id,
+                barcode: match.barcode || null,
+                selling_price: match.price !== undefined ? String(match.price) : '',
+                item_name: match.name || '',
+                store: match.storeBranch || 'Melcom',
+              }
+            : null,
+        });
+        return;
+      }
+      const prices = items.slice(0, 200).map((item) => ({
+        item_code: item.code || item.id,
+        barcode: item.barcode || null,
+        selling_price: item.price !== undefined ? String(item.price) : '',
+        item_name: item.name || '',
+        store: item.storeBranch || 'Melcom',
+      }));
+      res.json({ok: true, prices});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/prices', async (req, res, next) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const itemCode = String(body.itemCode || body.code || body.barcode || '')
+        .trim()
+        .toUpperCase()
+        .slice(0, 64);
+      if (!itemCode) {
+        res.status(400).json({ok: false, message: 'itemCode is required.'});
+        return;
+      }
+      const existing = await getCollectionItem('products', itemCode);
+      const numericPrice = Number(body.sellingPrice ?? body.price);
+      const saved = await saveCollectionItem('products', {
+        ...(existing ?? {}),
+        id: itemCode,
+        code: itemCode,
+        name: existing?.name || itemCode,
+        barcode:
+          typeof body.barcode === 'string' && body.barcode.trim()
+            ? body.barcode.trim().toUpperCase()
+            : existing?.barcode,
+        price: Number.isFinite(numericPrice) ? numericPrice : existing?.price,
+        storeBranch:
+          typeof body.store === 'string' && body.store.trim()
+            ? body.store.trim()
+            : existing?.storeBranch || 'Melcom',
+        createdBy: existing?.createdBy || 'staff',
+      });
+      res.status(201).json({
+        ok: true,
+        price: {
+          item_code: saved.code || saved.id,
+          barcode: saved.barcode || null,
+          selling_price: saved.price !== undefined ? String(saved.price) : '',
+          store: saved.storeBranch || 'Melcom',
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/users', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const authUser = req.authUser!;
+      if (authUser.role !== 'admin') {
+        res.json({ok: true, users: [toPublicUser(authUser)]});
+        return;
+      }
+      const idFilter = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+      if (idFilter) {
+        const found = await getUserById(idFilter);
+        res.json({ok: true, users: found ? [toPublicUser(found)] : []});
+        return;
+      }
+      const all = await listAllUsers();
+      res.json({ok: true, users: all.map(toPublicUser)});
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // --- Catalog Lookup & Barcodes (backed by Upstash Redis) ---
 

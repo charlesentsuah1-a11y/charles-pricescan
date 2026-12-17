@@ -4,6 +4,8 @@ import type {AuthUser, RememberedAuthSummary, UserRole, UserStatus} from '../typ
 const OFFLINE_ACCOUNTS_STORAGE_KEY = 'demaadi_offline_accounts_v1';
 const ACTIVE_SESSION_STORAGE_KEY = 'demaadi_active_offline_session_v1';
 const OFFLINE_PENDING_SIGNUPS_KEY = 'demaadi_offline_pending_signups_v1';
+const REMEMBERED_CREDENTIALS_KEY = 'demaadi_remembered_credentials_v1';
+const LAST_AUTH_IDENTIFIER_KEY = 'demaadi_last_auth_identifier_v1';
 
 const PBKDF2_ITERATIONS = 100_000;
 const FALLBACK_SHA256_ITERATIONS = 1_500;
@@ -353,7 +355,8 @@ function matchAccountIndex(accounts: OfflineAccountRecord[], identifier: string)
       normalizeAuthIdentifier(rec.email) === norm ||
       normalizeAuthIdentifier(rec.username) === norm ||
       normalizeAuthIdentifier(rec.userSnapshot.email) === norm ||
-      normalizeAuthIdentifier(rec.userSnapshot.username) === norm,
+      normalizeAuthIdentifier(rec.userSnapshot.username) === norm ||
+      normalizeAuthIdentifier(rec.userSnapshot.phoneNumber) === norm,
   );
 }
 
@@ -443,7 +446,9 @@ export function saveOfflineActiveSession(user: AuthUser): void {
   }
 }
 
-export function restoreCachedOfflineSession(): CachedSessionRecord | null {
+export function restoreCachedOfflineSession(options?: {
+  allowExpired?: boolean;
+}): CachedSessionRecord | null {
   const raw = safeReadStorage(ACTIVE_SESSION_STORAGE_KEY);
   if (!raw) return null;
   try {
@@ -451,7 +456,10 @@ export function restoreCachedOfflineSession(): CachedSessionRecord | null {
     if (!parsed.user || typeof parsed.user !== 'object') {
       return null;
     }
-    if (parsed.user.status !== 'approved' || isCachedTrialExpired(parsed.user)) {
+    if (parsed.user.status !== 'approved') {
+      return null;
+    }
+    if (!options?.allowExpired && isCachedTrialExpired(parsed.user)) {
       return null;
     }
     return {
@@ -572,12 +580,9 @@ export async function createOrResumeOfflineStaffSession(input: {
   password?: string;
 }): Promise<{ok: true; user: AuthUser} | {ok: false; message: string}> {
   const cleanIdentifier = input.identifier.trim();
-  const cleanBranch = resolveKnownOrCustomBranch(input.storeBranch);
+  const cleanBranch = resolveKnownOrCustomBranch(input.storeBranch) || 'Main Store';
   if (!cleanIdentifier) {
     return {ok: false, message: 'Enter your name, email, or username to sign in offline.'};
-  }
-  if (!cleanBranch) {
-    return {ok: false, message: 'Select your shop / branch before entering offline mode.'};
   }
 
   const accounts = readOfflineAccounts();
@@ -738,4 +743,121 @@ export function getPendingOfflineSignups(): PendingOfflineSignup[] {
   } catch {
     return [];
   }
+}
+
+export interface RememberedCredentialRecord {
+  identifier: string;
+  username: string;
+  email: string;
+  fullName: string;
+  storeBranch?: string;
+  phoneNumber?: string;
+  password?: string;
+  lastSignedInAt: string;
+}
+
+export function getRememberedCredentials(): RememberedCredentialRecord[] {
+  const raw = safeReadStorage(REMEMBERED_CREDENTIALS_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (rec): rec is RememberedCredentialRecord =>
+          Boolean(rec && typeof rec === 'object' && typeof (rec as RememberedCredentialRecord).identifier === 'string'),
+      )
+      .sort((a, b) => Date.parse(b.lastSignedInAt || '') - Date.parse(a.lastSignedInAt || ''));
+  } catch {
+    return [];
+  }
+}
+
+export function saveRememberedCredential(input: {
+  identifier?: string;
+  username: string;
+  email: string;
+  fullName: string;
+  storeBranch?: string;
+  phoneNumber?: string;
+  password?: string;
+}): void {
+  const cleanId = (input.identifier || input.username || input.phoneNumber || input.email).trim();
+  if (!cleanId) return;
+  const now = new Date().toISOString();
+  const list = getRememberedCredentials();
+  const normId = normalizeAuthIdentifier(cleanId);
+  const normUser = normalizeAuthIdentifier(input.username);
+  const normEmail = normalizeAuthIdentifier(input.email);
+
+  const existingIdx = list.findIndex(
+    (rec) =>
+      normalizeAuthIdentifier(rec.identifier) === normId ||
+      normalizeAuthIdentifier(rec.username) === normUser ||
+      normalizeAuthIdentifier(rec.email) === normEmail,
+  );
+  const existing = existingIdx >= 0 ? list[existingIdx] : undefined;
+
+  const entry: RememberedCredentialRecord = {
+    identifier: cleanId,
+    username: input.username,
+    email: input.email,
+    fullName: input.fullName || input.username,
+    storeBranch: input.storeBranch,
+    phoneNumber: input.phoneNumber,
+    password: typeof input.password === 'string' && input.password.length > 0 ? input.password : existing?.password,
+    lastSignedInAt: now,
+  };
+
+  const filtered = list.filter((_, idx) => idx !== existingIdx);
+  safeWriteStorage(
+    REMEMBERED_CREDENTIALS_KEY,
+    JSON.stringify([entry, ...filtered].slice(0, MAX_REMEMBERED_ACCOUNTS)),
+  );
+  saveLastUsedAuthIdentifier(cleanId);
+}
+
+export function getSavedPasswordForIdentifier(identifier: string): string {
+  const norm = normalizeAuthIdentifier(identifier);
+  if (!norm) return '';
+  const found = getRememberedCredentials().find(
+    (rec) =>
+      normalizeAuthIdentifier(rec.identifier) === norm ||
+      normalizeAuthIdentifier(rec.username) === norm ||
+      normalizeAuthIdentifier(rec.email) === norm ||
+      normalizeAuthIdentifier(rec.phoneNumber) === norm,
+  );
+  return found?.password || '';
+}
+
+export function forgetRememberedAccount(identifier: string): void {
+  const norm = normalizeAuthIdentifier(identifier);
+  if (!norm) return;
+  const filteredCreds = getRememberedCredentials().filter(
+    (rec) =>
+      normalizeAuthIdentifier(rec.identifier) !== norm &&
+      normalizeAuthIdentifier(rec.username) !== norm &&
+      normalizeAuthIdentifier(rec.email) !== norm &&
+      normalizeAuthIdentifier(rec.phoneNumber) !== norm,
+  );
+  safeWriteStorage(REMEMBERED_CREDENTIALS_KEY, JSON.stringify(filteredCreds));
+
+  const accounts = readOfflineAccounts().filter(
+    (rec) =>
+      normalizeAuthIdentifier(rec.username) !== norm &&
+      normalizeAuthIdentifier(rec.email) !== norm &&
+      normalizeAuthIdentifier(rec.userSnapshot.phoneNumber) !== norm,
+  );
+  writeOfflineAccounts(accounts);
+}
+
+export function saveLastUsedAuthIdentifier(identifier: string): void {
+  const clean = identifier.trim();
+  if (clean) {
+    safeWriteStorage(LAST_AUTH_IDENTIFIER_KEY, clean);
+  }
+}
+
+export function getLastUsedAuthIdentifier(): string {
+  return safeReadStorage(LAST_AUTH_IDENTIFIER_KEY) || '';
 }

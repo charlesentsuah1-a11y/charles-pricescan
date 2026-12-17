@@ -25,6 +25,7 @@ import {apiUrl} from './utils/apiUrl.ts';
 import {
   type MomoAccessEvaluation,
   type MomoStoredUser,
+  authUserToMomoStoredUser,
   clearActiveMomoSession,
   evaluateMomoAccess,
   getLocalDateString,
@@ -92,10 +93,12 @@ import {
   recordLocalAppUse,
   runDailyDatabaseSync,
   saveScanHistoryToRedis,
+  saveScanToD1,
   setCatalogAuthCallbacks,
   syncAppUsageWithServer,
   syncBarcodesSnapshot,
   syncExpiryRegisterSnapshot,
+  syncPendingD1Scans,
   syncPendingStockReceipts,
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
@@ -119,6 +122,29 @@ type ActivePanel =
   | 'admin';
 
 const MAX_HISTORY_ITEMS = 15;
+const ONLINE_SESSION_FLAG_KEY = 'demaadi_has_online_session_v1';
+
+function setOnlineSessionFlag(active: boolean): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (active) {
+      window.localStorage.setItem(ONLINE_SESSION_FLAG_KEY, '1');
+    } else {
+      window.localStorage.removeItem(ONLINE_SESSION_FLAG_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function hasOnlineSessionFlag(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return window.localStorage.getItem(ONLINE_SESSION_FLAG_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 async function fetchWithTimeout(
   input: string,
@@ -238,6 +264,7 @@ export default function App() {
   const [showUserGuide, setShowUserGuide] = useState(false);
 
   const authTokenRef = useRef<string | null>(null);
+  const lastAuthPasswordRef = useRef<string>('');
   const authEpochRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeRequestIdRef = useRef(0);
@@ -248,14 +275,17 @@ export default function App() {
   const feedbackModeRef = useRef<ScanFeedbackMode>(feedbackMode);
   feedbackModeRef.current = feedbackMode;
 
-  const momoEvaluation: MomoAccessEvaluation | null = momoUser
-    ? evaluateMomoAccess(momoUser, todayDateStr)
+  const effectiveMomoUser: MomoStoredUser | null =
+    momoUser ?? (currentUser ? authUserToMomoStoredUser(currentUser, todayDateStr) : null);
+
+  const momoEvaluation: MomoAccessEvaluation | null = effectiveMomoUser
+    ? evaluateMomoAccess(effectiveMomoUser, todayDateStr)
     : null;
 
   const isApprovedSession = Boolean(
     currentUser &&
       currentUser.status === 'approved' &&
-      (Boolean(authToken) || isOfflineSession || Boolean(momoUser)),
+      (Boolean(authToken) || isOfflineSession || Boolean(effectiveMomoUser)),
   );
   const effectiveOnline = isOnline && !isOfflineSession;
   const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
@@ -353,6 +383,8 @@ export default function App() {
       authEpochRef.current += 1;
       activeRequestIdRef.current += 1;
       authTokenRef.current = null;
+      lastAuthPasswordRef.current = '';
+      setOnlineSessionFlag(false);
       clearCachedActiveSession();
       setIsOfflineSession(false);
       setAuthToken(null);
@@ -402,7 +434,7 @@ export default function App() {
     };
   }, []);
 
-  // On page load: check localStorage MTN MoMo user session first so app works 100% without a backend
+  // On page load: check localStorage MoMo session, online session cookie, and cached offline session
   useEffect(() => {
     let active = true;
     const bootstrapEpoch = authEpochRef.current;
@@ -426,20 +458,62 @@ export default function App() {
         return;
       }
 
-      const offlineAtBoot = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (offlineAtBoot) {
-        const cached = restoreCachedOfflineSession();
-        if (cached && active && bootstrapEpoch === authEpochRef.current) {
-          hasRecordedSessionUseRef.current = true;
-          authTokenRef.current = null;
-          setAuthToken(null);
-          setIsOfflineSession(true);
-          setCurrentUser(cached.user);
-          setAuthNotice(null);
-          setAuthStatusLoaded(true);
-          void recordLocalAppUse('session', true);
-          return;
+      if (navigator.onLine && hasOnlineSessionFlag()) {
+        try {
+          const res = await fetchWithTimeout('/api/auth/session', {method: 'GET'}, 4000);
+          if (res.ok && active && bootstrapEpoch === authEpochRef.current) {
+            const data = (await res.json()) as Partial<AuthSessionResponse>;
+            if (data.token && data.user && data.user.status === 'approved') {
+              hasRecordedSessionUseRef.current = true;
+              authTokenRef.current = data.token;
+              setAuthToken(data.token);
+              setIsOfflineSession(false);
+              setMomoUser(null);
+              setCurrentUser(data.user);
+              setAuthNotice(null);
+              setAuthStatusLoaded(true);
+              void saveOnlineAuthSession(data.user);
+              void recordLocalAppUse('session', false);
+              void refreshAuthStatus();
+              return;
+            }
+          }
+          if (res.status === 403 && active && bootstrapEpoch === authEpochRef.current) {
+            const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
+            if (errData.code === 'TRIAL_EXPIRED' && errData.user) {
+              authTokenRef.current = null;
+              setAuthToken(null);
+              setIsOfflineSession(false);
+              setMomoUser(authUserToMomoStoredUser(errData.user, today));
+              setCurrentUser(errData.user);
+              setAuthStatusLoaded(true);
+              void refreshAuthStatus();
+              return;
+            }
+          }
+          if (res.status === 401) {
+            setOnlineSessionFlag(false);
+          }
+        } catch {
+          // Server unreachable -> fall through to cached offline session
         }
+      }
+
+      const cached = restoreCachedOfflineSession({allowExpired: true});
+      if (cached && active && bootstrapEpoch === authEpochRef.current) {
+        hasRecordedSessionUseRef.current = true;
+        authTokenRef.current = null;
+        setAuthToken(null);
+        setIsOfflineSession(true);
+        setMomoUser(null);
+        setCurrentUser(cached.user);
+        setAuthNotice(null);
+        setAuthStatusLoaded(true);
+        void recordLocalAppUse('session', true);
+        if (navigator.onLine) {
+          void refreshAuthStatus();
+        }
+        return;
       }
 
       if (active && bootstrapEpoch === authEpochRef.current) {
@@ -567,6 +641,7 @@ export default function App() {
             // Remain safely in offline session if server is still unreachable
           }
         }
+        void syncPendingD1Scans();
         if (authTokenRef.current) {
           void triggerDailySyncIfDue(false);
           void syncBarcodesSnapshot();
@@ -600,18 +675,29 @@ export default function App() {
       hasRecordedSessionUseRef.current = true;
       const today = getLocalDateString();
       setTodayDateStr(today);
+      if (options?.plainPassword) {
+        lastAuthPasswordRef.current = options.plainPassword;
+      }
 
       if (options?.momoUser) {
         const synced = syncEvaluatedStatusInStorage(options.momoUser, today);
-        authTokenRef.current = null;
-        setAuthToken(null);
-        setIsOfflineSession(false);
+        authTokenRef.current = token;
+        setAuthToken(token);
+        setOnlineSessionFlag(Boolean(token));
+        setIsOfflineSession(Boolean(options?.isOfflineSession));
         setMomoUser(synced.user);
-        setCurrentUser(momoUserToAuthUser(synced.user, today));
+        setCurrentUser({
+          ...user,
+          ...momoUserToAuthUser(synced.user, today),
+          id: user.id,
+          username: user.username,
+          email: user.email,
+        });
         setShowSubscriptionPage(false);
         setSubscriptionNotice(null);
         setAuthNotice(null);
         setActivePanel('home');
+        void saveOnlineAuthSession(user, options?.plainPassword);
         void recordLocalAppUse('session', !navigator.onLine);
         return;
       }
@@ -619,6 +705,7 @@ export default function App() {
       const offline = Boolean(options?.isOfflineSession || !token);
       authTokenRef.current = offline ? null : token;
       setAuthToken(offline ? null : token);
+      setOnlineSessionFlag(!offline && Boolean(token));
       setIsOfflineSession(offline);
       setMomoUser(null);
       setCurrentUser(user);
@@ -639,9 +726,13 @@ export default function App() {
   const handleUserUpdated = useCallback(
     (updatedUser: AuthUser, nextToken?: string, updatedPassword?: string) => {
       setCurrentUser(updatedUser);
+      if (updatedPassword) {
+        lastAuthPasswordRef.current = updatedPassword;
+      }
       if (nextToken) {
         authTokenRef.current = nextToken;
         setAuthToken(nextToken);
+        setOnlineSessionFlag(true);
         setIsOfflineSession(false);
         void saveOnlineAuthSession(updatedUser, updatedPassword);
       } else if (isOfflineSession) {
@@ -659,6 +750,8 @@ export default function App() {
     activeRequestIdRef.current += 1;
     hasRecordedSessionUseRef.current = false;
     authTokenRef.current = null;
+    lastAuthPasswordRef.current = '';
+    setOnlineSessionFlag(false);
     clearActiveMomoSession();
     clearCachedActiveSession();
     setIsOfflineSession(false);
@@ -904,6 +997,7 @@ export default function App() {
     }
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
+        void syncPendingD1Scans();
         void syncBarcodesSnapshot();
         void syncPendingStockReceipts().then(() => {
           void refreshReceiptSummary();
@@ -987,6 +1081,23 @@ export default function App() {
           ) {
             setPendingScannedBarcode(null);
           }
+
+          void saveScanToD1(
+            {
+              barcode: data.item.barcode || normalized,
+              itemCode: data.item.itemCode,
+              productName: data.item.itemName || data.item.itemCode,
+              price: data.item.promoPrice || data.item.sellingPrice || '',
+              store: 'Melcom',
+              department: data.item.department,
+              expiryDate: '',
+              receiptDate: '',
+              entryDate: getTodayDateString(),
+              userId: currentUser?.id,
+              username: currentUser?.username,
+            },
+            isOnline,
+          );
         }
 
         const entry: ScanHistoryEntry = {
@@ -1034,6 +1145,7 @@ export default function App() {
       isApprovedSession,
       isOnline,
       refreshStats,
+      currentUser?.id,
       currentUser?.storeBranch,
       currentUser?.username,
       pendingScannedBarcode,
@@ -1333,11 +1445,14 @@ export default function App() {
 
   // Enforce strict Dashboard lock when 30-day trial or 1-month subscription has ended,
   // or show the voluntary Subscription Renewal screen when requested from Dashboard
-  if (momoUser && momoEvaluation && (momoEvaluation.locked || showSubscriptionPage)) {
+  if (effectiveMomoUser && momoEvaluation && (momoEvaluation.locked || showSubscriptionPage)) {
     return (
       <SubscriptionLockScreen
-        user={momoUser}
+        user={effectiveMomoUser}
         evaluation={momoEvaluation}
+        authToken={authToken}
+        accountIdentifier={currentUser.username || currentUser.email || currentUser.phoneNumber}
+        authPassword={lastAuthPasswordRef.current}
         isVoluntaryRenew={!momoEvaluation.locked && showSubscriptionPage}
         onBackToDashboard={
           !momoEvaluation.locked
@@ -1350,7 +1465,20 @@ export default function App() {
           const today = getLocalDateString();
           setTodayDateStr(today);
           setMomoUser(updatedUser);
-          setCurrentUser(momoUserToAuthUser(updatedUser, today));
+          const updatedAuth: AuthUser = {
+            ...currentUser,
+            subscriptionStatus: 'active',
+            isTrialExpired: false,
+            subscriptionStartDate: updatedUser.subscriptionStartDate,
+            subscriptionEndDate: updatedUser.subscriptionEndDate,
+            subscriptionActivatedAt: updatedUser.subscriptionStartDate || undefined,
+            momoPaymentNumber: updatedUser.momoPaymentNumber,
+            momoNetwork: updatedUser.momoNetwork,
+            paystackReference: updatedUser.paystackReference,
+            updatedAt: updatedUser.updatedAt,
+          };
+          setCurrentUser(updatedAuth);
+          void saveOnlineAuthSession(updatedAuth, lastAuthPasswordRef.current || undefined);
           setShowSubscriptionPage(false);
           setSubscriptionNotice(successMessage);
           setActivePanel('home');
@@ -1725,7 +1853,7 @@ export default function App() {
       )}
 
       {/* Trial or Active Paid Subscription Top Banner */}
-      {momoUser && momoEvaluation && !momoEvaluation.locked && (
+      {effectiveMomoUser && momoEvaluation && !momoEvaluation.locked && (
         momoEvaluation.mode === 'trial' ? (
           <div
             role="status"
@@ -1924,7 +2052,7 @@ export default function App() {
                   void executeLookup(selectedCode);
                 }}
                 onOpenSubscription={
-                  momoUser
+                  effectiveMomoUser
                     ? () => {
                         setIsScanning(false);
                         setShowSubscriptionPage(true);

@@ -31,6 +31,7 @@ import {
   loadStockReceiptDrafts,
   lookupItemSmart,
   saveReceivingSessionDepartment,
+  saveScanToD1,
   saveStockReceipt,
   saveStockReceiptDrafts,
   searchLocalItems,
@@ -100,7 +101,7 @@ export function StockReceivingPanel({
   onReceiptsChanged,
 }: StockReceivingPanelProps) {
   const isAdmin = user.role === 'admin';
-  const effectiveStoreBranch = (user.storeBranch || '').trim() || (isAdmin ? 'Head Office' : '');
+  const effectiveStoreBranch = (user.storeBranch || '').trim() || (isAdmin ? 'Head Office' : 'Main Store');
   const hasStoreAssigned = Boolean(effectiveStoreBranch);
 
   const [subView, setSubView] = useState<ReceivingSubView>('entry');
@@ -575,6 +576,24 @@ export function StockReceivingPanel({
       if (editingDraftId === draft.id) {
         resetEntryForm();
       }
+      void saveScanToD1(
+        {
+          barcode: receipt.barcode || receipt.itemCode,
+          itemCode: receipt.itemCode,
+          productName: receipt.itemName,
+          price: '',
+          store: 'Melcom',
+          department: receipt.department,
+          cartons: receipt.cartons,
+          quantity: receipt.quantity,
+          expiryDate: receipt.expiryDate,
+          receiptDate: receipt.receivedDate,
+          entryDate: getTodayDateString(),
+          userId: user.id,
+          username: user.username,
+        },
+        typeof navigator === 'undefined' ? isOnline : navigator.onLine,
+      );
       executeScanFeedback(feedbackModeRef.current);
       setSaveSuccess(
         `Saved (locked): ${receipt.cartons ?? receipt.quantity} ctn · Qty ${receipt.quantity} · Exp ${receipt.expiryDate} × ${receipt.itemName}${
@@ -601,7 +620,7 @@ export function StockReceivingPanel({
     try {
       for (const draft of drafts) {
         try {
-          await saveStockReceipt(
+          const {receipt} = await saveStockReceipt(
             {
               itemCode: draft.itemCode,
               itemName: draft.itemName,
@@ -616,6 +635,24 @@ export function StockReceivingPanel({
               receivedByName: user.fullName || user.username,
             },
             isOnline,
+          );
+          void saveScanToD1(
+            {
+              barcode: receipt.barcode || receipt.itemCode,
+              itemCode: receipt.itemCode,
+              productName: receipt.itemName,
+              price: '',
+              store: 'Melcom',
+              department: receipt.department,
+              cartons: receipt.cartons,
+              quantity: receipt.quantity,
+              expiryDate: receipt.expiryDate,
+              receiptDate: receipt.receivedDate,
+              entryDate: getTodayDateString(),
+              userId: user.id,
+              username: user.username,
+            },
+            typeof navigator === 'undefined' ? isOnline : navigator.onLine,
           );
           savedCount += 1;
         } catch {
@@ -672,6 +709,25 @@ export function StockReceivingPanel({
       if (editingDraftId) {
         setDrafts((prev) => prev.filter((d) => d.id !== editingDraftId));
       }
+
+      void saveScanToD1(
+        {
+          barcode: receipt.barcode || receipt.itemCode,
+          itemCode: receipt.itemCode,
+          productName: receipt.itemName,
+          price: selectedItem.promoPrice || selectedItem.sellingPrice || '',
+          store: 'Melcom',
+          department: receipt.department,
+          cartons: receipt.cartons,
+          quantity: receipt.quantity,
+          expiryDate: receipt.expiryDate,
+          receiptDate: receipt.receivedDate,
+          entryDate: getTodayDateString(),
+          userId: user.id,
+          username: user.username,
+        },
+        typeof navigator === 'undefined' ? isOnline : navigator.onLine,
+      );
 
       executeScanFeedback(feedbackModeRef.current);
       setSaveSuccess(

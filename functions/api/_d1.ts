@@ -1,0 +1,363 @@
+export interface D1PreparedStatement {
+  bind(...values: unknown[]): D1PreparedStatement;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{results: T[]; success: boolean; meta?: unknown}>;
+  run(): Promise<{success: boolean; meta?: {changes?: number; last_row_id?: number}}>;
+}
+
+export interface D1Database {
+  prepare(query: string): D1PreparedStatement;
+  batch<T = unknown>(statements: D1PreparedStatement[]): Promise<Array<{results?: T[]; success: boolean}>>;
+  exec(query: string): Promise<unknown>;
+}
+
+export interface AssetsFetcher {
+  fetch(request: Request | string, init?: RequestInit): Promise<Response>;
+}
+
+export interface WorkerEnv {
+  DB: D1Database;
+  ASSETS: AssetsFetcher;
+  ADMIN_USERNAME?: string;
+  ADMIN_PASSWORD?: string;
+  COMPANY_LOOKUP_URL?: string;
+  APP_URL?: string;
+}
+
+export interface PagesFunctionContext {
+  request: Request;
+  env: WorkerEnv;
+  params?: Record<string, string>;
+}
+
+let schemaBootstrapped = false;
+
+export async function ensureD1Schema(db: D1Database): Promise<void> {
+  if (schemaBootstrapped) return;
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      email TEXT NOT NULL UNIQUE,
+      full_name TEXT NOT NULL,
+      phone_number TEXT,
+      store_branch TEXT DEFAULT 'Main Store',
+      role TEXT NOT NULL DEFAULT 'user',
+      status TEXT NOT NULL DEFAULT 'approved',
+      password_hash TEXT NOT NULL,
+      recovery_code_hash TEXT,
+      recovery_code_expires_at TEXT,
+      admin_reset_requested INTEGER NOT NULL DEFAULT 0,
+      admin_reset_requested_at TEXT,
+      reset_request_note TEXT,
+      subscription_status TEXT NOT NULL DEFAULT 'trial',
+      signup_date TEXT NOT NULL,
+      trial_end_date TEXT NOT NULL,
+      subscription_start_date TEXT,
+      subscription_end_date TEXT,
+      momo_payment_number TEXT,
+      momo_network TEXT,
+      paystack_reference TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      last_login_at TEXT,
+      sign_in_count INTEGER NOT NULL DEFAULT 0
+    )`,
+    `CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS products (
+      id TEXT PRIMARY KEY,
+      item_code TEXT NOT NULL UNIQUE,
+      barcode TEXT,
+      barcodes_json TEXT,
+      item_name TEXT NOT NULL,
+      department TEXT,
+      pack_size TEXT,
+      type TEXT,
+      store_branch TEXT DEFAULT 'Melcom',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS prices (
+      id TEXT PRIMARY KEY,
+      item_code TEXT NOT NULL UNIQUE,
+      barcode TEXT,
+      selling_price TEXT NOT NULL DEFAULT '',
+      promo_price TEXT DEFAULT '',
+      currency TEXT NOT NULL DEFAULT 'GHS',
+      store TEXT NOT NULL DEFAULT 'Melcom',
+      wh_qty TEXT DEFAULT '0',
+      shop_qty TEXT DEFAULT '0',
+      sales_qty TEXT DEFAULT '0',
+      grn_date TEXT DEFAULT '',
+      pen_po TEXT DEFAULT '0',
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS scans (
+      id TEXT PRIMARY KEY,
+      barcode TEXT NOT NULL,
+      item_code TEXT,
+      product_name TEXT NOT NULL,
+      price TEXT NOT NULL DEFAULT '',
+      store TEXT NOT NULL DEFAULT 'Melcom',
+      department TEXT,
+      cartons REAL DEFAULT 0,
+      quantity REAL DEFAULT 0,
+      expiry_date TEXT DEFAULT '',
+      receipt_date TEXT DEFAULT '',
+      entry_date TEXT NOT NULL,
+      user_id TEXT,
+      username TEXT,
+      created_at TEXT NOT NULL
+    )`,
+  ];
+
+  await db.batch(statements.map((sql) => db.prepare(sql)));
+  schemaBootstrapped = true;
+}
+
+export function buildCorsHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get('Origin');
+  const headers: Record<string, string> = {
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers':
+      'Content-Type, Authorization, X-Requested-With, X-Device-Id, X-Client-Mac',
+  };
+  if (origin) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    headers['Access-Control-Allow-Credentials'] = 'true';
+    headers['Vary'] = 'Origin';
+  }
+  return headers;
+}
+
+export function jsonResponse(
+  request: Request,
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...buildCorsHeaders(request),
+      ...(extraHeaders || {}),
+    },
+  });
+}
+
+export function optionsResponse(request: Request): Response {
+  return new Response(null, {
+    status: 204,
+    headers: buildCorsHeaders(request),
+  });
+}
+
+export function getTodayDateStr(date = new Date()): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function addDaysToDateStr(dateStr: string, days: number): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  const base = match
+    ? new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])))
+    : new Date();
+  base.setUTCDate(base.getUTCDate() + days);
+  return getTodayDateStr(base);
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export async function hashPasswordWorker(password: string): Promise<string> {
+  const saltBytes = new Uint8Array(16);
+  crypto.getRandomValues(saltBytes);
+  const saltHex = bytesToHex(saltBytes);
+
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: new TextEncoder().encode(saltHex),
+      iterations: 100_000,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256,
+  );
+  return `pbkdf2:${saltHex}:${bytesToHex(new Uint8Array(derived))}`;
+}
+
+export async function verifyPasswordWorker(password: string, storedHash: string): Promise<boolean> {
+  const parts = storedHash.split(':');
+  if (parts.length !== 3 || parts[0] !== 'pbkdf2') {
+    return false;
+  }
+  const [, saltHex, expectedHex] = parts;
+  if (!saltHex || !expectedHex) {
+    return false;
+  }
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: new TextEncoder().encode(saltHex),
+      iterations: 100_000,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256,
+  );
+  return constantTimeEqual(bytesToHex(new Uint8Array(derived)), expectedHex);
+}
+
+export function generateTokenHex(byteLen = 32): string {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+export function extractBearerOrCookieToken(request: Request): string | null {
+  const authHeader = request.headers.get('Authorization') || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (token) return token;
+  }
+  const cookieHeader = request.headers.get('Cookie') || '';
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key === 'demaadi_session') {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+export interface D1UserRow {
+  id: string;
+  username: string;
+  email: string;
+  full_name: string;
+  phone_number: string | null;
+  store_branch: string | null;
+  role: 'admin' | 'user';
+  status: 'approved' | 'pending' | 'rejected' | 'suspended';
+  password_hash: string;
+  recovery_code_hash: string | null;
+  recovery_code_expires_at: string | null;
+  admin_reset_requested: number;
+  admin_reset_requested_at: string | null;
+  reset_request_note: string | null;
+  subscription_status: 'trial' | 'active' | 'expired' | 'exempt';
+  signup_date: string;
+  trial_end_date: string;
+  subscription_start_date: string | null;
+  subscription_end_date: string | null;
+  momo_payment_number: string | null;
+  momo_network: string | null;
+  paystack_reference: string | null;
+  created_at: string;
+  updated_at: string;
+  last_login_at: string | null;
+  sign_in_count: number;
+}
+
+export function d1UserToPublic(row: D1UserRow) {
+  const today = getTodayDateStr();
+  let effectiveSubStatus = row.subscription_status || 'trial';
+  let isTrialExpired = false;
+  let trialDaysRemaining: number | undefined = undefined;
+
+  if (row.role === 'admin' || effectiveSubStatus === 'exempt') {
+    effectiveSubStatus = 'exempt';
+  } else if (row.subscription_end_date) {
+    if (row.subscription_end_date >= today) {
+      effectiveSubStatus = 'active';
+    } else {
+      effectiveSubStatus = 'expired';
+      isTrialExpired = true;
+    }
+  } else if (row.trial_end_date) {
+    if (row.trial_end_date >= today) {
+      effectiveSubStatus = 'trial';
+      const msDiff = Date.parse(`${row.trial_end_date}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`);
+      trialDaysRemaining = Math.max(0, Math.round(msDiff / 86_400_000));
+    } else {
+      effectiveSubStatus = 'expired';
+      isTrialExpired = true;
+      trialDaysRemaining = 0;
+    }
+  }
+
+  return {
+    id: row.id,
+    username: row.username,
+    email: row.email,
+    fullName: row.full_name,
+    phoneNumber: row.phone_number || undefined,
+    storeBranch: row.store_branch || 'Main Store',
+    role: row.role,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastLoginAt: row.last_login_at || undefined,
+    signInCount: row.sign_in_count,
+    hasSignedInBefore: row.sign_in_count > 0 || Boolean(row.last_login_at),
+    adminResetRequested: Boolean(row.admin_reset_requested),
+    adminResetRequestedAt: row.admin_reset_requested_at || undefined,
+    resetRequestNote: row.reset_request_note || undefined,
+    subscriptionStatus: effectiveSubStatus,
+    signupDate: row.signup_date,
+    trialStartedAt: row.signup_date,
+    trialEndDate: row.trial_end_date,
+    trialExpiresAt: row.trial_end_date,
+    trialDaysRemaining,
+    isTrialExpired,
+    subscriptionStartDate: row.subscription_start_date,
+    subscriptionEndDate: row.subscription_end_date,
+    subscriptionActivatedAt: row.subscription_start_date || undefined,
+    momoPaymentNumber: row.momo_payment_number || undefined,
+    momoNetwork: (row.momo_network as 'MTN' | 'Telecel' | 'AT' | null) || undefined,
+    paystackReference: row.paystack_reference || undefined,
+  };
+}

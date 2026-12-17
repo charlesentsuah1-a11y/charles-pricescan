@@ -60,6 +60,7 @@ const META_SERVER_TOTAL_LOOKUPS = 'serverTotalLookups';
 const META_SERVER_TOTAL_SIGNINS = 'serverTotalSignIns';
 const META_PENDING_RECEIPTS = 'pendingStockReceipts';
 const META_CACHED_RECEIPTS = 'cachedStockReceipts';
+const META_PENDING_D1_SCANS = 'pendingD1Scans';
 
 const SYNC_BATCH_SIZE = 100;
 
@@ -130,6 +131,7 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
 
   if (
     !skipUnauthorizedRedirect &&
+    tokenUsed &&
     (response.status === 401 || response.status === 403) &&
     unauthorizedHandler
   ) {
@@ -1330,7 +1332,7 @@ export async function getScopedShopReportsData(
   isOnline: boolean,
   requestedBranch?: string,
 ): Promise<ShopReportsResponse | null> {
-  if (!isOnline) {
+  if (!isOnline || !authTokenGetter()) {
     return null;
   }
   try {
@@ -1594,6 +1596,9 @@ export async function runDailyDatabaseSync(
 // --- Upstash Redis App Data & Scan History API Clients ---
 
 export async function fetchScanHistoryFromRedis(): Promise<ScanHistoryEntry[]> {
+  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return [];
+  }
   try {
     const res = await authedFetch('/api/catalog/history', {
       skipUnauthorizedRedirect: true,
@@ -1609,6 +1614,9 @@ export async function fetchScanHistoryFromRedis(): Promise<ScanHistoryEntry[]> {
 export async function saveScanHistoryToRedis(
   entry: ScanHistoryEntry,
 ): Promise<ScanHistoryEntry[] | null> {
+  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return null;
+  }
   try {
     const res = await authedFetch('/api/catalog/history', {
       method: 'POST',
@@ -1625,6 +1633,9 @@ export async function saveScanHistoryToRedis(
 }
 
 export async function clearScanHistoryInRedis(): Promise<boolean> {
+  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return false;
+  }
   try {
     const res = await authedFetch('/api/catalog/history', {
       method: 'DELETE',
@@ -1647,6 +1658,9 @@ export async function fetchCollectionsSummaryFromRedis(): Promise<
     staff: 0,
     officers: 0,
   };
+  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return empty;
+  }
   try {
     const res = await authedFetch('/api/data/summary', {skipUnauthorizedRedirect: true});
     if (!res.ok) return empty;
@@ -2095,6 +2109,117 @@ export async function saveStockReceipt(
   );
   await setMetaEntries(db, [[META_PENDING_RECEIPTS, [offlineReceipt, ...pending]]]);
   return {receipt: offlineReceipt, savedOffline: true};
+}
+
+export interface D1ScanPayload {
+  barcode: string;
+  itemCode?: string;
+  productName: string;
+  price?: string | number;
+  store?: string;
+  department?: string;
+  cartons?: number;
+  quantity?: number;
+  expiryDate?: string;
+  receiptDate?: string;
+  entryDate?: string;
+  userId?: string;
+  username?: string;
+}
+
+export async function saveScanToD1(
+  input: D1ScanPayload,
+  isOnline = typeof navigator === 'undefined' ? true : navigator.onLine,
+): Promise<{ok: boolean; queuedOffline?: boolean}> {
+  const barcode = normalizeCode(input.barcode || input.itemCode || '');
+  const productName = (input.productName || input.itemCode || barcode || '').trim();
+  if (!barcode || !productName) {
+    return {ok: false};
+  }
+
+  const payload: D1ScanPayload = {
+    barcode,
+    itemCode: normalizeCode(input.itemCode || barcode),
+    productName,
+    price: input.price ?? '',
+    store: 'Melcom',
+    department: input.department ? normalizeDepartmentLabel(input.department) : undefined,
+    cartons: input.cartons,
+    quantity: input.quantity,
+    expiryDate: (input.expiryDate || '').trim(),
+    receiptDate: (input.receiptDate || '').trim(),
+    entryDate: (input.entryDate || getTodayDateString()).trim(),
+    userId: input.userId,
+    username: input.username,
+  };
+
+  if (isOnline) {
+    try {
+      const res = await authedFetch('/api/scans', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+        skipUnauthorizedRedirect: true,
+      });
+      if (res.ok) {
+        return {ok: true, queuedOffline: false};
+      }
+    } catch {
+      // Queue below for reconnect sync
+    }
+  }
+
+  try {
+    const db = await openDatabase();
+    const pending = ((await getMeta<D1ScanPayload[]>(db, META_PENDING_D1_SCANS)) ?? []).filter(
+      Boolean,
+    );
+    await setMetaEntries(db, [[META_PENDING_D1_SCANS, [payload, ...pending].slice(0, 500)]]);
+    return {ok: false, queuedOffline: true};
+  } catch {
+    return {ok: false};
+  }
+}
+
+export async function syncPendingD1Scans(): Promise<number> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return 0;
+  }
+  try {
+    const db = await openDatabase();
+    const pending = ((await getMeta<D1ScanPayload[]>(db, META_PENDING_D1_SCANS)) ?? []).filter(
+      Boolean,
+    );
+    if (pending.length === 0) {
+      return 0;
+    }
+
+    const remaining: D1ScanPayload[] = [];
+    let synced = 0;
+
+    for (const item of pending) {
+      try {
+        const res = await authedFetch('/api/scans', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({...item, store: 'Melcom'}),
+          skipUnauthorizedRedirect: true,
+        });
+        if (res.ok) {
+          synced += 1;
+        } else {
+          remaining.push(item);
+        }
+      } catch {
+        remaining.push(item);
+      }
+    }
+
+    await setMetaEntries(db, [[META_PENDING_D1_SCANS, remaining]]);
+    return synced;
+  } catch {
+    return 0;
+  }
 }
 
 // --- Expiry Register Database (Server + IndexedDB Offline Cache) ---

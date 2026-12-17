@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
+import {apiUrl} from '../utils/apiUrl.ts';
 import {
   type GhanaMomoNetwork,
   type MomoAccessEvaluation,
@@ -18,12 +19,16 @@ import {
   activateMomoSubscription,
   detectGhanaNetwork,
   formatReadableDate,
+  normalizeGhanaPhone,
 } from '../utils/momoSubscription.ts';
 import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from '../utils/textScale.ts';
 
 interface SubscriptionLockScreenProps {
   user: MomoStoredUser;
   evaluation: MomoAccessEvaluation;
+  authToken?: string | null;
+  accountIdentifier?: string;
+  authPassword?: string;
   isVoluntaryRenew?: boolean;
   onBackToDashboard?: () => void;
   onSubscriptionActivated: (updatedUser: MomoStoredUser, successMessage: string) => void;
@@ -33,18 +38,25 @@ interface SubscriptionLockScreenProps {
 export function SubscriptionLockScreen({
   user,
   evaluation,
+  authToken,
+  accountIdentifier,
+  authPassword,
   isVoluntaryRenew = false,
   onBackToDashboard,
   onSubscriptionActivated,
   onSignOut,
 }: SubscriptionLockScreenProps) {
-  const initialPaidNumber = user.momoPaymentNumber || user.phoneNumber;
+  const initialCandidate = user.momoPaymentNumber || user.phoneNumber || '';
+  const initialPaidNumber = /^0[1-9]\d{8}$/.test(normalizeGhanaPhone(initialCandidate))
+    ? normalizeGhanaPhone(initialCandidate)
+    : '';
   const [momoPaidNumber, setMomoPaidNumber] = useState(initialPaidNumber);
   const [momoNetwork, setMomoNetwork] = useState<GhanaMomoNetwork | ''>(
     () => user.momoNetwork || detectGhanaNetwork(initialPaidNumber),
   );
   const [networkEditedByUser, setNetworkEditedByUser] = useState(Boolean(user.momoNetwork));
   const [paystackReference, setPaystackReference] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successInfo, setSuccessInfo] = useState<{
     message: string;
@@ -65,7 +77,7 @@ export function SubscriptionLockScreen({
   const isLocked = evaluation.locked;
   const isSubscriptionExpired = evaluation.mode === 'subscription_expired';
 
-  const handleUnlockSubmit = (e: FormEvent) => {
+  const handleUnlockSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
 
@@ -74,11 +86,36 @@ export function SubscriptionLockScreen({
       momoPaidNumber,
       momoNetwork,
       paystackReference,
+      seedUser: user,
     });
 
     if (!result.ok) {
       setErrorMsg(result.message);
       return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        const headers: Record<string, string> = {'Content-Type': 'application/json'};
+        if (authToken) {
+          headers.Authorization = `Bearer ${authToken}`;
+        }
+        await fetch(apiUrl('/api/auth/subscription-activate'), {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({
+            identifier: accountIdentifier || user.phoneNumber,
+            password: authPassword,
+            momoPaidNumber: result.user.momoPaymentNumber,
+            momoNetwork: result.user.momoNetwork,
+            paystackReference: result.user.paystackReference,
+          }),
+        }).catch(() => null);
+      }
+    } finally {
+      setIsSubmitting(false);
     }
 
     setSuccessInfo({
@@ -271,7 +308,7 @@ export function SubscriptionLockScreen({
               </div>
 
               {/* Step 2: Payment Confirmation Form */}
-              <form onSubmit={handleUnlockSubmit} className="space-y-3.5 border-t border-slate-200 pt-4">
+              <form onSubmit={(e) => void handleUnlockSubmit(e)} className="space-y-3.5 border-t border-slate-200 pt-4">
                 {errorMsg && (
                   <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm font-semibold text-[#C8161D]">
                     {errorMsg}
@@ -353,10 +390,11 @@ export function SubscriptionLockScreen({
 
                 <button
                   type="submit"
-                  className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-[#C8161D] px-5 py-3 text-base font-extrabold text-white shadow-xs transition-colors hover:bg-[#a91218] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D]"
+                  disabled={isSubmitting}
+                  className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-[#C8161D] px-5 py-3 text-base font-extrabold text-white shadow-xs transition-colors hover:bg-[#a91218] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D] disabled:opacity-60"
                 >
                   <ShieldCheck className="h-5 w-5" />
-                  <span>I Have Paid, Unlock My Account</span>
+                  <span>{isSubmitting ? 'Unlocking...' : 'I Have Paid, Unlock My Account'}</span>
                 </button>
               </form>
 

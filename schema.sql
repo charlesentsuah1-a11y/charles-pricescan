@@ -1,0 +1,103 @@
+-- Demaadi Cloudflare D1 Database Schema (database_name = "demaadi-db", binding = "DB")
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL UNIQUE,
+  full_name TEXT NOT NULL,
+  phone_number TEXT,
+  store_branch TEXT DEFAULT 'Main Store',
+  role TEXT NOT NULL DEFAULT 'user',
+  status TEXT NOT NULL DEFAULT 'approved',
+  password_hash TEXT NOT NULL,
+  recovery_code_hash TEXT,
+  recovery_code_expires_at TEXT,
+  admin_reset_requested INTEGER NOT NULL DEFAULT 0,
+  admin_reset_requested_at TEXT,
+  reset_request_note TEXT,
+  subscription_status TEXT NOT NULL DEFAULT 'trial',
+  signup_date TEXT NOT NULL,
+  trial_end_date TEXT NOT NULL,
+  subscription_start_date TEXT,
+  subscription_end_date TEXT,
+  momo_payment_number TEXT,
+  momo_network TEXT,
+  paystack_reference TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_login_at TEXT,
+  sign_in_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone_number);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS products (
+  id TEXT PRIMARY KEY,
+  item_code TEXT NOT NULL UNIQUE,
+  barcode TEXT,
+  barcodes_json TEXT,
+  item_name TEXT NOT NULL,
+  department TEXT,
+  pack_size TEXT,
+  type TEXT,
+  store_branch TEXT DEFAULT 'Melcom',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_products_item_code ON products(item_code);
+CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
+
+CREATE TABLE IF NOT EXISTS prices (
+  id TEXT PRIMARY KEY,
+  item_code TEXT NOT NULL UNIQUE,
+  barcode TEXT,
+  selling_price TEXT NOT NULL DEFAULT '',
+  promo_price TEXT DEFAULT '',
+  currency TEXT NOT NULL DEFAULT 'GHS',
+  store TEXT NOT NULL DEFAULT 'Melcom',
+  wh_qty TEXT DEFAULT '0',
+  shop_qty TEXT DEFAULT '0',
+  sales_qty TEXT DEFAULT '0',
+  grn_date TEXT DEFAULT '',
+  pen_po TEXT DEFAULT '0',
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_prices_item_code ON prices(item_code);
+CREATE INDEX IF NOT EXISTS idx_prices_barcode ON prices(barcode);
+
+CREATE TABLE IF NOT EXISTS scans (
+  id TEXT PRIMARY KEY,
+  barcode TEXT NOT NULL,
+  item_code TEXT,
+  product_name TEXT NOT NULL,
+  price TEXT NOT NULL DEFAULT '',
+  store TEXT NOT NULL DEFAULT 'Melcom',
+  department TEXT,
+  cartons REAL DEFAULT 0,
+  quantity REAL DEFAULT 0,
+  expiry_date TEXT DEFAULT '',
+  receipt_date TEXT DEFAULT '',
+  entry_date TEXT NOT NULL,
+  user_id TEXT,
+  username TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scans_barcode ON scans(barcode);
+CREATE INDEX IF NOT EXISTS idx_scans_store ON scans(store);
+CREATE INDEX IF NOT EXISTS idx_scans_entry_date ON scans(entry_date);
+CREATE INDEX IF NOT EXISTS idx_scans_expiry_date ON scans(expiry_date);

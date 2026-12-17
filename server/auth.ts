@@ -472,6 +472,7 @@ export function createAuthRouter(): express.Router {
         fullName?: unknown;
         username?: unknown;
         email?: unknown;
+        phoneNumber?: unknown;
         storeBranch?: unknown;
         password?: unknown;
         acceptedTrialTerms?: unknown;
@@ -485,6 +486,7 @@ export function createAuthRouter(): express.Router {
             : '';
       const name = rawName.trim().slice(0, 80);
       const email = typeof body.email === 'string' ? normalizeEmail(body.email) : '';
+      const phoneNumber = typeof body.phoneNumber === 'string' ? body.phoneNumber.trim().slice(0, 24) : '';
       const password = typeof body.password === 'string' ? body.password : '';
       const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
       const rawBranch = typeof body.storeBranch === 'string' ? body.storeBranch.trim() : '';
@@ -530,7 +532,7 @@ export function createAuthRouter(): express.Router {
       const role: UserRole = isBootstrapAdmin ? 'admin' : 'user';
       const status: UserStatus = 'approved';
       const username = await resolveUniqueUsername(email, rawUsername);
-      const storeBranch = rawBranch ? await registerKnownBranch(rawBranch) : undefined;
+      const storeBranch = (rawBranch ? await registerKnownBranch(rawBranch) : '') || 'Main Store';
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
       const trialExpiresAt = new Date(nowMs + THIRTY_DAYS_MS).toISOString();
@@ -541,7 +543,8 @@ export function createAuthRouter(): express.Router {
         fullName: name,
         email,
         username,
-        storeBranch: storeBranch || undefined,
+        phoneNumber: phoneNumber || undefined,
+        storeBranch,
         passwordHash: hashPassword(password),
         role,
         status,
@@ -631,6 +634,7 @@ export function createAuthRouter(): express.Router {
           code: 'TRIAL_EXPIRED',
           trialExpired: true,
           trialExpiresAt: user.trialExpiresAt,
+          user: toPublicUser(user),
           message:
             'Your Trial Version has expired. Subscription payment is required, and full access will be restored after successful payment.',
         } satisfies AuthMessageResponse);
@@ -736,6 +740,83 @@ export function createAuthRouter(): express.Router {
     }
   });
 
+  // Immediate Paystack Mobile Money subscription activation
+  router.post('/auth/subscription-activate', async (req, res, next) => {
+    try {
+      const token = extractRequestToken(req);
+      let user: RedisUserRecord | null = null;
+      if (token) {
+        const sessionEmail = await getSessionEmail(token);
+        if (sessionEmail) {
+          user = await getUserByEmail(sessionEmail);
+        }
+      }
+
+      const body = req.body as {
+        identifier?: unknown;
+        password?: unknown;
+        momoPaidNumber?: unknown;
+        momoNetwork?: unknown;
+        paystackReference?: unknown;
+      };
+
+      if (!user && typeof body.identifier === 'string') {
+        const candidate = await getUserByIdentifier(normalizeEmail(body.identifier));
+        if (
+          candidate &&
+          typeof body.password === 'string' &&
+          verifyPassword(body.password, candidate.passwordHash)
+        ) {
+          user = candidate;
+        }
+      }
+
+      if (!user) {
+        res.status(401).json({ok: false, message: 'Authentication required.'});
+        return;
+      }
+
+      const paystackRef =
+        typeof body.paystackReference === 'string' ? body.paystackReference.trim().slice(0, 120) : '';
+      if (paystackRef.length < 3) {
+        res.status(400).json({ok: false, message: 'Please enter a valid Paystack reference.'});
+        return;
+      }
+
+      const momoPaidNumber =
+        typeof body.momoPaidNumber === 'string' ? body.momoPaidNumber.trim().slice(0, 24) : '';
+      const rawNet = typeof body.momoNetwork === 'string' ? body.momoNetwork.trim() : '';
+      const momoNetwork =
+        rawNet === 'MTN' || rawNet === 'Telecel' || rawNet === 'AT' ? rawNet : undefined;
+
+      const today = new Date().toISOString().slice(0, 10);
+      const endDt = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+      const nowIso = new Date().toISOString();
+
+      const updated = await updateExistingUser(user, {
+        ...user,
+        subscriptionStatus: 'active',
+        subscriptionActivatedAt: nowIso,
+        subscriptionStartDate: today,
+        subscriptionEndDate: endDt,
+        momoPaymentNumber: momoPaidNumber || user.momoPaymentNumber,
+        momoNetwork: momoNetwork || user.momoNetwork,
+        paystackReference: paystackRef,
+        subscriptionPaymentRequested: false,
+        subscriptionPaymentRef: paystackRef,
+        updatedAt: nowIso,
+      });
+
+      res.json({
+        ok: true,
+        user: toPublicUser(updated),
+        message: `Payment received. Your subscription is active until ${endDt}`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Account recovery step 1: request administrator reset or recovery code (no account enumeration)
   router.post('/auth/recover-request', async (req, res, next) => {
     try {
@@ -830,10 +911,10 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (newPassword.length < 8 || newPassword.length > 128) {
+      if (newPassword.length < 4 || newPassword.length > 128) {
         res.status(400).json({
           ok: false,
-          message: 'New password must be between 8 and 128 characters.',
+          message: 'New password must be between 4 and 128 characters.',
         } satisfies AuthMessageResponse);
         return;
       }
@@ -946,6 +1027,7 @@ export function createAuthRouter(): express.Router {
           code: 'TRIAL_EXPIRED',
           trialExpired: true,
           trialExpiresAt: user.trialExpiresAt,
+          user: toPublicUser(user),
           message:
             'Your Trial Version has expired. A subscription payment is required to restore full access.',
         } satisfies AuthMessageResponse);
