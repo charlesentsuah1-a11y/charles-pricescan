@@ -42,7 +42,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'prompt',
+        registerType: 'autoUpdate',
         includeAssets: [
           'apple-touch-icon.png',
           'demaadi-logo.png',
@@ -92,8 +92,8 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json,pdf}'],
           globIgnores: ['assets/aistudio/**', '**/assets/aistudio/**', 'version.json'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          clientsClaim: false,
-          skipWaiting: false,
+          clientsClaim: true,
+          skipWaiting: true,
           cleanupOutdatedCaches: true,
           navigateFallbackDenylist: [/^\/api\//, /^\/health$/, /^\/version\.json$/, /^\/ads\.txt$/],
           runtimeCaching: [

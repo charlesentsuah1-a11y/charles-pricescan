@@ -4,23 +4,23 @@ declare const __APP_VERSION__: string;
 declare const __APP_RELEASED_AT__: string;
 
 export const CURRENT_APP_VERSION: string =
-  typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '2.5.0';
+  typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '2.6.0';
 
 export const CURRENT_APP_RELEASED_AT: string =
   typeof __APP_RELEASED_AT__ !== 'undefined' && __APP_RELEASED_AT__
     ? __APP_RELEASED_AT__
-    : '2026-12-18T00:00:00.000Z';
+    : '2026-12-19T10:45:00.000Z';
 
 export const DEFAULT_WHATS_NEW: readonly string[] = [
-  'Improved report filtering.',
-  'Added price-change monitoring.',
-  'Added promotional tracking.',
-  'Added additional report export formats.',
-  'Improved application performance.',
+  'Automatic app upgrades pushed to users.',
+  'Daily Sync once per day after 00:00 GMT with manual trigger.',
+  'Price and promo date filters with item codes in Expiry Register.',
+  'Admin-only Ads & Codes paste and preview panel.',
+  'Updated creator signature (Created By Mr. CAKE).',
 ];
 
 export const DEFAULT_UPGRADE_RECOMMENDATION =
-  'We recommend upgrading to enjoy the latest improvements.';
+  'Upgrading automatically to keep your scanner and reports on the latest release.';
 
 export function compareSemver(a: string, b: string): number {
   const parse = (v: string) =>

@@ -106,6 +106,8 @@ try {
               },
             }),
           );
+          // Automatically push the waiting service worker update live
+          void updateSW(true);
         },
         onRegisteredSW(_swUrl, registration) {
           if (!registration) {
@@ -119,9 +121,9 @@ try {
             void registration.update().catch(() => {});
           };
 
-          // Check immediately, every 3 minutes, and whenever returning to foreground or online
+          // Check immediately, every 60 seconds, and whenever returning to foreground or online
           checkUpdate();
-          window.setInterval(checkUpdate, 3 * 60 * 1000);
+          window.setInterval(checkUpdate, 60 * 1000);
           window.addEventListener('online', checkUpdate);
           window.addEventListener('focus', checkUpdate);
           document.addEventListener('visibilitychange', () => {

@@ -1,12 +1,12 @@
 {
-  "version": "2.5.0",
-  "releasedAt": "2026-12-18T00:00:00.000Z",
+  "version": "2.6.0",
+  "releasedAt": "2026-12-19T10:45:00.000Z",
   "whatsNew": [
-    "Improved report filtering with horizontal wrapping layouts.",
-    "Added automated daily price-change monitoring.",
-    "Added daily promotional tracking with Upcoming, Active, and Ended symbols.",
-    "Added PDF, Excel (.xlsx), Excel 97-2003 (.xls), ODS, and CSV exports.",
-    "Improved application performance and streamlined stock scanning."
+    "Automatic seamless app upgrades pushed to active and installed devices.",
+    "Daily Sync runs strictly once per day after 00:00 GMT with manual trigger control.",
+    "Expanded price and promo date-range filters with item code in Expiry Register.",
+    "Admin-only Ads & Codes manager with paste, live 1.5cm preview, and Run Live.",
+    "Updated full-width single-line creator signature (Created By Mr. CAKE)."
   ],
-  "recommendation": "We recommend upgrading to enjoy the latest improvements."
+  "recommendedAction": "Upgrading automatically to keep your scanner and reports on the latest release."
 }

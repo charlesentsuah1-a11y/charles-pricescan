@@ -82,17 +82,27 @@
   animation: ad-slide-in-left 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-/* Lock assigned ad strip height to 1.5cm while allowing AdSense to measure its slot cleanly */
+/* Lock assigned ad strip to exact 1.5cm height and full screen width */
 .demaadi-ads-slot {
+  box-sizing: border-box !important;
+  flex: 0 0 1.5cm !important;
+  width: 100% !important;
+  max-width: 100% !important;
   height: 1.5cm !important;
+  min-height: 1.5cm !important;
   max-height: 1.5cm !important;
   overflow: hidden !important;
 }
 
-.demaadi-ads-slot ins.adsbygoogle {
-  display: block;
-  width: 100%;
-  min-width: 100%;
+.demaadi-ads-slot ins.adsbygoogle,
+.demaadi-ads-slot ins.adsbygoogle iframe,
+.demaadi-ads-slot iframe {
+  display: block !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  height: 1.5cm !important;
+  max-height: 1.5cm !important;
+  overflow: hidden !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

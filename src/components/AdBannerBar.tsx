@@ -278,24 +278,31 @@ function DemaadiAdSenseSlot({
 
   return (
     <div className="relative block h-[1.5cm] max-h-[1.5cm] w-full min-w-0 flex-1 overflow-hidden">
-      {/* Real Google AdSense unit using official inline style & non-transformed parent for viewability */}
+      {/* Real Google AdSense unit locked to 1.5cm height and full available width */}
       <ins
         ref={insRef}
         className="adsbygoogle"
-        style={{display: 'block'}}
+        style={{
+          display: 'block',
+          width: '100%',
+          maxWidth: '100%',
+          height: '1.5cm',
+          maxHeight: '1.5cm',
+          overflow: 'hidden',
+        }}
         data-ad-client={client}
         data-ad-slot={slot}
-        data-ad-format={format}
-        data-full-width-responsive="true"
+        data-ad-format={format === 'auto' ? 'horizontal' : format}
+        data-full-width-responsive="false"
       />
 
       {/* Smooth left-scrolling strip shown only when AdSense is unfilled, blocked, or offline */}
       {showFallback && (
         <div
           aria-hidden="true"
-          className="ad-marquee-container pointer-events-none absolute inset-0 flex h-[1.5cm] max-h-[1.5cm] items-center overflow-hidden bg-white"
+          className="ad-marquee-container pointer-events-none absolute inset-0 flex h-[1.5cm] max-h-[1.5cm] w-full items-center overflow-hidden bg-white"
         >
-          <div className="animate-ad-scroll-left items-center text-xs font-semibold text-slate-700">
+          <div className="animate-ad-scroll-left items-center text-[12px] font-semibold text-slate-700">
             <span className="inline-flex shrink-0 items-center gap-2 pr-12 whitespace-nowrap">
               <span className="font-display font-extrabold text-[#C8161D]">Demaadi</span>
               <span className="text-slate-300">·</span>
@@ -401,7 +408,7 @@ export function AdBannerBar({maxWidthClass = 'max-w-6xl'}: AdBannerBarProps) {
   const renderMarqueeItem = (ad: AdRecord, copyKey: string) => {
     const href = sanitizeHttpUrl(ad.linkUrl);
     const inner = (
-      <span className="inline-flex shrink-0 items-center gap-2 pr-10 text-xs font-semibold text-slate-800 whitespace-nowrap">
+      <span className="inline-flex shrink-0 items-center gap-2 pr-10 text-[12px] font-semibold text-slate-800 whitespace-nowrap">
         <span className="shrink-0 rounded bg-[#FFF7DA] px-1.5 py-0.5 text-[10px] font-extrabold tracking-wide text-[#8C4A0B] uppercase">
           Sponsored
         </span>
@@ -438,9 +445,9 @@ export function AdBannerBar({maxWidthClass = 'max-w-6xl'}: AdBannerBarProps) {
   return (
     <aside
       aria-label="Sponsored advertisement"
-      className="demaadi-ads-slot h-[1.5cm] max-h-[1.5cm] w-full shrink-0 overflow-hidden border-b border-slate-200/90 bg-white px-3 sm:px-6"
+      className="demaadi-ads-slot h-[1.5cm] max-h-[1.5cm] w-full max-w-full shrink-0 overflow-hidden border-b border-slate-200/90 bg-white px-2"
     >
-      <div className={`mx-auto flex h-full max-h-[1.5cm] w-full min-w-0 ${maxWidthClass} items-center justify-between gap-2 overflow-hidden`}>
+      <div className={`mx-auto flex h-full max-h-[1.5cm] w-full min-w-0 max-w-full items-center justify-between gap-2 overflow-hidden`}>
         {currentAd ? (
           hasCode && parsedAdSense ? (
             <div

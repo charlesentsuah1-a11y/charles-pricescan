@@ -304,9 +304,12 @@ export default function App() {
   const [latestVersionManifest, setLatestVersionManifest] = useState<AppVersionManifest | null>(null);
   const [swHasPendingUpdate, setSwHasPendingUpdate] = useState(false);
   const [updateBannerDismissedKey, setUpdateBannerDismissedKey] = useState<string | null>(null);
+  const [autoUpgradeCountdown, setAutoUpgradeCountdown] = useState<number | null>(null);
+  const [upgradedToastVersion, setUpgradedToastVersion] = useState<string | null>(null);
   const [pendingScannedBarcode, setPendingScannedBarcode] = useState<string | null>(null);
   const [showUserGuide, setShowUserGuide] = useState(false);
   const swApplyUpdateRef = useRef<(() => void) | null>(null);
+  const upgradeInProgressRef = useRef(false);
 
   const authTokenRef = useRef<string | null>(null);
   const lastAuthPasswordRef = useRef<string>('');
@@ -411,6 +414,15 @@ export default function App() {
     };
 
     const handleAppUpdated = () => {
+      if (upgradeInProgressRef.current) {
+        return;
+      }
+      upgradeInProgressRef.current = true;
+      try {
+        window.sessionStorage.setItem('demaadi_upgraded_toast_version', CURRENT_APP_VERSION);
+      } catch {
+        // Ignore sessionStorage errors
+      }
       window.location.reload();
     };
 
@@ -420,14 +432,28 @@ export default function App() {
       }
     };
 
+    try {
+      const upgradedVer = window.sessionStorage.getItem('demaadi_upgraded_toast_version');
+      if (upgradedVer) {
+        window.sessionStorage.removeItem('demaadi_upgraded_toast_version');
+        setUpgradedToastVersion(upgradedVer);
+        window.setTimeout(() => {
+          setUpgradedToastVersion(null);
+        }, 6000);
+      }
+    } catch {
+      // Ignore sessionStorage errors
+    }
+
     void checkAppVersion();
     const pollId = window.setInterval(() => {
       void checkAppVersion();
-    }, 5 * 60_000);
+    }, 60_000);
 
     window.addEventListener('demaadi:sw-update-available', handleSwUpdateAvailable);
     window.addEventListener('demaadi:app-updated', handleAppUpdated);
     window.addEventListener('online', onOnlineOrVisible);
+    window.addEventListener('focus', onOnlineOrVisible);
     document.addEventListener('visibilitychange', onOnlineOrVisible);
 
     return () => {
@@ -436,24 +462,126 @@ export default function App() {
       window.removeEventListener('demaadi:sw-update-available', handleSwUpdateAvailable);
       window.removeEventListener('demaadi:app-updated', handleAppUpdated);
       window.removeEventListener('online', onOnlineOrVisible);
+      window.removeEventListener('focus', onOnlineOrVisible);
       document.removeEventListener('visibilitychange', onOnlineOrVisible);
     };
   }, []);
 
-  const handleUpgradeApp = useCallback(() => {
-    if (swApplyUpdateRef.current) {
-      try {
-        swApplyUpdateRef.current();
-      } catch {
-        window.location.reload();
-      }
-      window.setTimeout(() => {
-        window.location.reload();
-      }, 600);
+  const handleUpgradeApp = useCallback((targetVersion?: string) => {
+    if (upgradeInProgressRef.current) {
       return;
     }
-    window.location.reload();
+    upgradeInProgressRef.current = true;
+    setAutoUpgradeCountdown(null);
+    const resolvedTarget = targetVersion || CURRENT_APP_VERSION;
+    try {
+      window.sessionStorage.setItem(
+        'demaadi_auto_upgrade_attempt',
+        JSON.stringify({version: resolvedTarget, at: Date.now()}),
+      );
+      const toastVersion =
+        resolvedTarget === 'sw-pending' ? CURRENT_APP_VERSION : resolvedTarget;
+      window.sessionStorage.setItem('demaadi_upgraded_toast_version', toastVersion);
+    } catch {
+      // Ignore sessionStorage errors
+    }
+
+    const performReload = async () => {
+      try {
+        if (swApplyUpdateRef.current) {
+          swApplyUpdateRef.current();
+        }
+      } catch {
+        // Continue to cache refresh & reload
+      }
+      try {
+        if ('serviceWorker' in navigator) {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map((r) => r.update().catch(() => {})));
+        }
+        if ('caches' in window) {
+          const keys = await caches.keys();
+          await Promise.all(
+            keys
+              .filter((k) => k.includes('workbox') || k.includes('vite-pwa'))
+              .map((k) => caches.delete(k)),
+          );
+        }
+      } catch {
+        // Ignore cache cleanup errors
+      }
+      window.location.reload();
+    };
+
+    void performReload();
+    window.setTimeout(() => {
+      window.location.reload();
+    }, 1500);
   }, []);
+
+  const pendingNewerManifest = Boolean(
+    latestVersionManifest?.version &&
+      compareSemver(latestVersionManifest.version, CURRENT_APP_VERSION) > 0,
+  );
+  const pendingUpdateKey =
+    latestVersionManifest?.version || (swHasPendingUpdate ? 'sw-pending' : '');
+  const isBusyForAutoUpgrade = isScanning || isLoading || isSyncing;
+
+  // Automatically push updates to users after a brief 5-second countdown when idle (with loop guard)
+  useEffect(() => {
+    const shouldAutoUpgrade = Boolean(
+      (pendingNewerManifest || swHasPendingUpdate) &&
+        !isBusyForAutoUpgrade &&
+        pendingUpdateKey &&
+        updateBannerDismissedKey !== pendingUpdateKey &&
+        !upgradeInProgressRef.current,
+    );
+    if (!shouldAutoUpgrade) {
+      setAutoUpgradeCountdown(null);
+      return;
+    }
+
+    try {
+      const rawAttempt = window.sessionStorage.getItem('demaadi_auto_upgrade_attempt');
+      if (rawAttempt) {
+        const parsed = JSON.parse(rawAttempt) as {version?: string; at?: number};
+        if (
+          parsed?.version === pendingUpdateKey &&
+          typeof parsed.at === 'number' &&
+          Date.now() - parsed.at < 2 * 60_000
+        ) {
+          setAutoUpgradeCountdown(null);
+          return;
+        }
+      }
+    } catch {
+      // Ignore malformed session storage
+    }
+
+    let remaining = 5;
+    setAutoUpgradeCountdown(remaining);
+    const timer = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        window.clearInterval(timer);
+        setAutoUpgradeCountdown(0);
+        handleUpgradeApp(pendingUpdateKey);
+      } else {
+        setAutoUpgradeCountdown(remaining);
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [
+    pendingNewerManifest,
+    swHasPendingUpdate,
+    isBusyForAutoUpgrade,
+    pendingUpdateKey,
+    updateBannerDismissedKey,
+    handleUpgradeApp,
+  ]);
 
   const refreshAuthStatus = useCallback(async () => {
     try {
@@ -1714,10 +1842,98 @@ export default function App() {
     );
   }
 
+  const updateBannerVisible = Boolean(
+    (pendingNewerManifest || swHasPendingUpdate) &&
+      !isBusyForAutoUpgrade &&
+      pendingUpdateKey &&
+      updateBannerDismissedKey !== pendingUpdateKey,
+  );
+
+  const renderAppUpdateBanner = () =>
+    updateBannerVisible ? (
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="app-update-banner"
+        className="shrink-0 border-b border-[#8FCBFF] bg-[#EAF5FF] px-3 py-2 text-[#0B1220] sm:px-6"
+      >
+        <div className="mx-auto flex max-w-6xl flex-wrap items-start justify-between gap-2 text-xs">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 rounded bg-[#0B63B8] px-1.5 py-0.5 text-[10px] font-extrabold tracking-wide text-white uppercase">
+                {autoUpgradeCountdown !== null
+                  ? `AUTO-UPGRADING IN ${autoUpgradeCountdown}S`
+                  : 'NEW UPDATE AVAILABLE'}
+              </span>
+              <span className="font-mono font-bold text-[#0B4A8A]">
+                Installed: v{CURRENT_APP_VERSION}
+              </span>
+              <span className="font-mono font-extrabold text-[#0B1220]">
+                Latest: v{latestVersionManifest?.version || CURRENT_APP_VERSION}
+              </span>
+            </div>
+            <div className="text-[11px] leading-snug text-slate-700">
+              <span className="font-bold text-slate-900">What&apos;s New: </span>
+              {(latestVersionManifest?.whatsNew && latestVersionManifest.whatsNew.length > 0
+                ? latestVersionManifest.whatsNew
+                : DEFAULT_WHATS_NEW
+              ).join(' · ')}{' '}
+              <span className="font-semibold text-[#0B4A8A]">
+                {latestVersionManifest?.recommendedAction || DEFAULT_UPGRADE_RECOMMENDATION}
+              </span>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => handleUpgradeApp(pendingUpdateKey)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#0B63B8] px-3 text-xs font-extrabold text-white transition-colors hover:bg-[#09529a] whitespace-nowrap"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Upgrade Now</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAutoUpgradeCountdown(null);
+                setUpdateBannerDismissedKey(pendingUpdateKey);
+              }}
+              aria-label="Remind me later about app update"
+              className="inline-flex h-8 items-center rounded-lg border border-sky-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-sky-100 whitespace-nowrap"
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : upgradedToastVersion ? (
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="app-upgraded-toast"
+        className="shrink-0 border-b border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-900 sm:px-6"
+      >
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#0F8A4B]" />
+            <span>Upgraded automatically to v{upgradedToastVersion}.</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUpgradedToastVersion(null)}
+            className="text-[11px] font-bold text-emerald-700 hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+    ) : null;
+
   // Enforce full-screen access gate until signed in
   if (!isApprovedSession || !currentUser) {
     return (
       <div className="flex min-h-screen-safe flex-col bg-white">
+        {renderAppUpdateBanner()}
         <div className="flex-1">
           <AuthGate
             authStatus={authStatus}
@@ -1743,6 +1959,7 @@ export default function App() {
   if (effectiveMomoUser && momoEvaluation && (momoEvaluation.locked || showSubscriptionPage)) {
     return (
       <div className="flex min-h-screen-safe flex-col bg-white">
+        {renderAppUpdateBanner()}
         <div className="flex-1">
           <SubscriptionLockScreen
             user={effectiveMomoUser}
@@ -1803,19 +2020,6 @@ export default function App() {
 
   // Keep Home landing screen fixed without vertical overflow; allow responsive scroll on scanner & sub-pages so enlarged scanner + buttons + 6 cards remain reachable on all screens
   const isViewportLocked = activePanel === 'home';
-
-  const hasNewerManifestVersion = Boolean(
-    latestVersionManifest?.version &&
-      compareSemver(latestVersionManifest.version, CURRENT_APP_VERSION) > 0,
-  );
-  const updateKey = latestVersionManifest?.version || (swHasPendingUpdate ? 'sw-pending' : '');
-  const isBusyOperation = isScanning || isLoading || isSyncing;
-  const showAppUpdateBanner = Boolean(
-    (hasNewerManifestVersion || swHasPendingUpdate) &&
-      !isBusyOperation &&
-      updateKey &&
-      updateBannerDismissedKey !== updateKey,
-  );
 
   return (
     <div
@@ -2046,59 +2250,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Non-Interrupting Application Update Notification Banner */}
-      {showAppUpdateBanner && (
-        <div
-          role="status"
-          aria-live="polite"
-          data-testid="app-update-banner"
-          className="shrink-0 border-b border-[#8FCBFF] bg-[#EAF5FF] px-3 py-2 text-[#0B1220] sm:px-6"
-        >
-          <div className="mx-auto flex max-w-6xl flex-wrap items-start justify-between gap-2 text-xs">
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1 rounded bg-[#0B63B8] px-1.5 py-0.5 text-[10px] font-extrabold tracking-wide text-white uppercase">
-                  NEW UPDATE AVAILABLE
-                </span>
-                <span className="font-mono font-bold text-[#0B4A8A]">
-                  Installed: v{CURRENT_APP_VERSION}
-                </span>
-                <span className="font-mono font-extrabold text-[#0B1220]">
-                  Latest: v{latestVersionManifest?.version || CURRENT_APP_VERSION}
-                </span>
-              </div>
-              <div className="text-[11px] leading-snug text-slate-700">
-                <span className="font-bold text-slate-900">What&apos;s New: </span>
-                {(latestVersionManifest?.whatsNew && latestVersionManifest.whatsNew.length > 0
-                  ? latestVersionManifest.whatsNew
-                  : DEFAULT_WHATS_NEW
-                ).join(' · ')}{' '}
-                <span className="font-semibold text-[#0B4A8A]">
-                  {latestVersionManifest?.recommendedAction || DEFAULT_UPGRADE_RECOMMENDATION}
-                </span>
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleUpgradeApp}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#0B63B8] px-3 text-xs font-extrabold text-white transition-colors hover:bg-[#09529a] whitespace-nowrap"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Upgrade Now</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setUpdateBannerDismissedKey(updateKey)}
-                aria-label="Remind me later about app update"
-                className="inline-flex h-8 items-center rounded-lg border border-sky-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-sky-100 whitespace-nowrap"
-              >
-                Later
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Automatic Application Update Push Banner */}
+      {renderAppUpdateBanner()}
 
       {/* Admin Notification Banner */}
       {currentUser.role === 'admin' && adminApprovalAlert && activePanel !== 'admin' && (
