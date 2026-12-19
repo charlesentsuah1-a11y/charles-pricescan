@@ -45,6 +45,7 @@ import {deriveStoreFromZone} from '../utils/expiryStoreMapping.ts';
 import {
   computePromoLifecycleStatus,
   evaluatePromoHistoryRetention,
+  getMonitorDateString,
   shouldRetainPriceHistoryRecord,
 } from '../utils/pricePromoMonitor.ts';
 import {
@@ -1908,7 +1909,7 @@ export async function getDatabaseStats(): Promise<DatabaseStats> {
   const appUses = Math.max(localAppUses, serverTotalUses + pendingUses);
   const totalLookups = serverTotalLookups + pendingLookups;
   const totalSignIns = serverTotalSignIns;
-  const today = getTodayDateString();
+  const today = getMonitorDateString();
 
   let status: DatabaseSyncProgress['status'] = 'idle';
   if (lastDailySyncDate === today) {
@@ -1952,10 +1953,10 @@ export async function runDailyDatabaseSync(
   const execute = async (): Promise<DatabaseStats> => {
     await ensureCatalogSeeded();
     const db = await openDatabase();
-    const today = getTodayDateString();
+    const today = getMonitorDateString();
     const lastSyncDate = await getMeta<string>(db, META_LAST_SYNC_DATE);
 
-    // Run once daily on first launch after 00:00 unless forced manually
+    // Run once daily after 00:00 GMT unless forced manually
     if (!force && lastSyncDate === today) {
       return getDatabaseStats();
     }
@@ -4134,6 +4135,13 @@ export async function fetchDailySyncStatus(): Promise<DailySyncStatusResponse | 
       lastSyncDate: data.lastSyncDate ?? null,
       lastSyncAt: data.lastSyncAt ?? null,
       lastSyncSummary: data.lastSyncSummary ?? null,
+      currentGmtDate: data.currentGmtDate,
+      syncedToday: Boolean(data.syncedToday),
+      lastTriggerSource:
+        data.lastTriggerSource === 'manual' || data.lastTriggerSource === 'scheduled'
+          ? data.lastTriggerSource
+          : null,
+      lastTriggerBy: data.lastTriggerBy ?? null,
       nextScheduledSyncAt: data.nextScheduledSyncAt || '',
       checkedCount: Number(data.checkedCount ?? 0),
       scannedCount: Number(data.scannedCount ?? data.checkedCount ?? 0),
@@ -4153,20 +4161,24 @@ export async function fetchDailySyncStatus(): Promise<DailySyncStatusResponse | 
   }
 }
 
-export async function triggerServerDailySync(): Promise<DailySyncStatusResponse | null> {
+export async function triggerServerDailySync(options?: {
+  force?: boolean;
+}): Promise<DailySyncStatusResponse | null> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return null;
   }
+  const force = options?.force ?? true;
   try {
     const res = await authedFetch('/api/catalog/daily-sync/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({force}),
       skipUnauthorizedRedirect: true,
     });
     if (!res.ok) return null;
     const data = (await res.json()) as DailySyncStatusResponse;
     await Promise.all([
-      listPriceComparisonRecords(getTodayDateString(), {syncFromServer: true}).catch(() => []),
+      listPriceComparisonRecords(getMonitorDateString(), {syncFromServer: true}).catch(() => []),
       listPriceHistoryRecords(undefined, {syncFromServer: true}).catch(() => []),
       listPromoHistoryRecords(undefined, {syncFromServer: true}).catch(() => []),
     ]);

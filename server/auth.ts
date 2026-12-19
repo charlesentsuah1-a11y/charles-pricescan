@@ -36,6 +36,7 @@ import type {
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
+  AuthUser,
   SubscriptionStatus,
   UserRole,
   UserStatus,
@@ -1353,6 +1354,82 @@ export function createAuthRouter(): express.Router {
     }
   });
 
+  router.post(
+    '/admin/users/restore-access',
+    requireApprovedUser,
+    requireAdmin,
+    async (req, res, next) => {
+      try {
+        if (!verifyCookieMutationOrigin(req)) {
+          res.status(403).json({ok: false, message: 'Cross-origin request rejected.'});
+          return;
+        }
+        const allUsers = await listAllUsers();
+        const nowMs = Date.now();
+        const now = new Date(nowMs).toISOString();
+        let restoredStatusCount = 0;
+        let extendedTrialCount = 0;
+        const updatedUsers: AuthUser[] = [];
+
+        for (const u of allUsers) {
+          let changed = false;
+          let nextStatus: UserStatus = u.status;
+          let nextSubStatus: SubscriptionStatus | undefined = u.subscriptionStatus;
+          let nextTrialStartedAt = u.trialStartedAt;
+          let nextTrialExpiresAt = u.trialExpiresAt;
+          let nextPaymentRequested = u.subscriptionPaymentRequested;
+
+          if (u.status === 'pending' || u.status === 'suspended' || u.status === 'rejected') {
+            nextStatus = 'approved';
+            restoredStatusCount += 1;
+            changed = true;
+          }
+
+          if (u.role !== 'admin' && u.subscriptionStatus !== 'exempt') {
+            const evalRes = evaluateUserTrialAccess(u, nowMs);
+            if (!evalRes.hasAccess) {
+              nextSubStatus = 'trial';
+              nextTrialStartedAt = u.trialStartedAt || now;
+              nextTrialExpiresAt = new Date(nowMs + THIRTY_DAYS_MS).toISOString();
+              nextPaymentRequested = false;
+              extendedTrialCount += 1;
+              changed = true;
+            }
+          }
+
+          if (changed) {
+            const updated = await updateExistingUser(u, {
+              ...u,
+              status: nextStatus,
+              subscriptionStatus: nextSubStatus,
+              trialStartedAt: nextTrialStartedAt,
+              trialExpiresAt: nextTrialExpiresAt,
+              subscriptionPaymentRequested: nextPaymentRequested,
+              updatedAt: now,
+            });
+            updatedUsers.push(toPublicUser(updated));
+          } else {
+            updatedUsers.push(toPublicUser(u));
+          }
+        }
+
+        const sorted = [...updatedUsers].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        res.json({
+          ok: true,
+          restoredStatusCount,
+          extendedTrialCount,
+          users: sorted,
+          message:
+            restoredStatusCount === 0 && extendedTrialCount === 0
+              ? 'All accounts are already approved with active access.'
+              : `Restored ${restoredStatusCount} account(s) and continued ${extendedTrialCount} trial period(s) by 30 days.`,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
   router.patch(
     '/admin/users/:id',
     requireApprovedUser,
@@ -1485,6 +1562,13 @@ export function createAuthRouter(): express.Router {
           nextPaymentRequested = false;
           nextPaymentRef = undefined;
           nextPaymentRequestedAt = undefined;
+        } else if (requestedSubAction === 'continue_trial') {
+          const existingExpMs = target.trialExpiresAt ? Date.parse(target.trialExpiresAt) : Number.NaN;
+          const baseMs = Number.isFinite(existingExpMs) && existingExpMs > nowMs ? existingExpMs : nowMs;
+          nextSubscriptionStatus = 'trial';
+          nextTrialStartedAt = target.trialStartedAt || now;
+          nextTrialExpiresAt = new Date(baseMs + THIRTY_DAYS_MS).toISOString();
+          nextPaymentRequested = false;
         } else if (requestedSubAction === 'start_trial' || requestedSubStatus === 'trial') {
           nextSubscriptionStatus = 'trial';
           nextTrialStartedAt = now;

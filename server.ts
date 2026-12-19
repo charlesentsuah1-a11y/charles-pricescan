@@ -491,6 +491,8 @@ interface StoredDailySyncMeta {
   lastSyncDate: string | null;
   lastSyncAt: string | null;
   lastSyncSummary: string | null;
+  lastTriggerSource: 'scheduled' | 'manual' | null;
+  lastTriggerBy: string | null;
   checkedCount: number;
   scannedCount: number;
   priceChangeCount: number;
@@ -559,6 +561,11 @@ async function readDailySyncMeta(): Promise<StoredDailySyncMeta> {
         lastSyncDate: parsed.lastSyncDate ?? null,
         lastSyncAt: parsed.lastSyncAt ?? null,
         lastSyncSummary: parsed.lastSyncSummary ?? null,
+        lastTriggerSource:
+          parsed.lastTriggerSource === 'manual' || parsed.lastTriggerSource === 'scheduled'
+            ? parsed.lastTriggerSource
+            : null,
+        lastTriggerBy: parsed.lastTriggerBy ?? null,
         checkedCount,
         scannedCount: Number(parsed.scannedCount ?? checkedCount),
         priceChangeCount: Number(parsed.priceChangeCount ?? 0),
@@ -580,6 +587,8 @@ async function readDailySyncMeta(): Promise<StoredDailySyncMeta> {
     lastSyncDate: null,
     lastSyncAt: null,
     lastSyncSummary: null,
+    lastTriggerSource: null,
+    lastTriggerBy: null,
     checkedCount: 0,
     scannedCount: 0,
     priceChangeCount: 0,
@@ -597,6 +606,7 @@ async function readDailySyncMeta(): Promise<StoredDailySyncMeta> {
 async function buildDailySyncStatusResponse(): Promise<DailySyncStatusResponse> {
   const meta = await readDailySyncMeta();
   const next = getNextMidnightAccraIso();
+  const currentGmtDate = getMonitorDateString();
   return {
     ok: true,
     schedulerActive: true,
@@ -607,6 +617,10 @@ async function buildDailySyncStatusResponse(): Promise<DailySyncStatusResponse> 
     lastSyncDate: meta.lastSyncDate,
     lastSyncAt: meta.lastSyncAt,
     lastSyncSummary: meta.lastSyncSummary,
+    currentGmtDate,
+    syncedToday: meta.lastSyncDate === currentGmtDate,
+    lastTriggerSource: meta.lastTriggerSource,
+    lastTriggerBy: meta.lastTriggerBy,
     nextScheduledSyncAt: next.iso,
     checkedCount: meta.checkedCount,
     scannedCount: meta.scannedCount,
@@ -625,6 +639,8 @@ async function buildDailySyncStatusResponse(): Promise<DailySyncStatusResponse> 
 
 async function runServerDailyMidnightSync(options?: {
   force?: boolean;
+  triggerSource?: 'scheduled' | 'manual';
+  triggeredBy?: string | null;
 }): Promise<DailySyncStatusResponse> {
   const today = getMonitorDateString();
   if (dailyServerSyncRunning) {
@@ -634,6 +650,11 @@ async function runServerDailyMidnightSync(options?: {
   if (!options?.force && existingMeta.lastSyncDate === today) {
     return buildDailySyncStatusResponse();
   }
+  const effectiveTriggerSource: 'scheduled' | 'manual' =
+    options?.triggerSource ?? (options?.force ? 'manual' : 'scheduled');
+  const effectiveTriggeredBy =
+    options?.triggeredBy ??
+    (effectiveTriggerSource === 'manual' ? 'manual-user' : 'auto-00:00-gmt');
 
   dailyServerSyncRunning = true;
   const syncRef = `SYNC-${today.replace(/-/g, '')}-${Date.now().toString(36).toUpperCase()}`;
@@ -1153,6 +1174,8 @@ async function runServerDailyMidnightSync(options?: {
       lastSyncDate: syncCompleted ? today : existingMeta.lastSyncDate,
       lastSyncAt: nowIso,
       lastSyncSummary: summary,
+      lastTriggerSource: effectiveTriggerSource,
+      lastTriggerBy: effectiveTriggeredBy,
       checkedCount,
       scannedCount: checkedCount,
       priceChangeCount,
@@ -1170,7 +1193,7 @@ async function runServerDailyMidnightSync(options?: {
       console.warn(`[Demaadi Sync] ${summary}`);
     } else {
       console.log(
-        `[Demaadi Sync] ${syncRef} complete — scanned ${checkedCount} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated.`,
+        `[Demaadi Sync] ${syncRef} (${effectiveTriggerSource}) complete — scanned ${checkedCount} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated.`,
       );
     }
     return buildDailySyncStatusResponse();
@@ -1186,11 +1209,35 @@ function scheduleNextMidnightServerSync() {
     dailyMidnightTimer = null;
   }
   const {iso, delayMs} = getNextMidnightAccraIso();
-  console.log(`[Demaadi 00:00 Sync] Scheduled next automatic sync at ${iso} (${APP_TIMEZONE})`);
+  const targetMs = Date.parse(iso);
+  console.log(`[Demaadi 00:00 GMT Sync] Scheduled next automatic sync at ${iso} (${APP_TIMEZONE})`);
   dailyMidnightTimer = setTimeout(() => {
-    void runServerDailyMidnightSync({force: true})
+    const remainingMs = targetMs - Date.now();
+    // Guard against timer jitter firing slightly before 00:00:00 GMT
+    if (remainingMs > 1000) {
+      dailyMidnightTimer = setTimeout(() => {
+        void runServerDailyMidnightSync({
+          force: false,
+          triggerSource: 'scheduled',
+          triggeredBy: 'auto-00:00-gmt',
+        })
+          .catch((err) => {
+            console.error('[Demaadi 00:00 GMT Sync] Failed:', err);
+          })
+          .finally(() => {
+            scheduleNextMidnightServerSync();
+          });
+      }, remainingMs + 1000);
+      dailyMidnightTimer.unref?.();
+      return;
+    }
+    void runServerDailyMidnightSync({
+      force: false,
+      triggerSource: 'scheduled',
+      triggeredBy: 'auto-00:00-gmt',
+    })
       .catch((err) => {
-        console.error('[Demaadi 00:00 Sync] Failed:', err);
+        console.error('[Demaadi 00:00 GMT Sync] Failed:', err);
       })
       .finally(() => {
         scheduleNextMidnightServerSync();
@@ -1201,9 +1248,13 @@ function scheduleNextMidnightServerSync() {
 
 function startDailyMidnightScheduler() {
   scheduleNextMidnightServerSync();
-  // Run a non-blocking boot check if today's 00:00 sync has not yet completed
+  // Run a non-blocking boot check only if today's GMT sync has not yet completed
   const bootTimer = setTimeout(() => {
-    void runServerDailyMidnightSync({force: false}).catch((err) => {
+    void runServerDailyMidnightSync({
+      force: false,
+      triggerSource: 'scheduled',
+      triggeredBy: 'boot-after-00:00-gmt',
+    }).catch((err) => {
       console.error('[Demaadi Boot Sync] Failed:', err);
     });
   }, 4_000);
@@ -2484,9 +2535,24 @@ export async function createExpressApp(options?: {
     res.json(status);
   });
 
-  app.post('/api/catalog/daily-sync/run', requireApprovedUser, async (_req, res, next) => {
+  app.post('/api/catalog/daily-sync/run', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
     try {
-      const status = await runServerDailyMidnightSync({force: true});
+      if (!verifyCookieMutationOrigin(req)) {
+        res.status(403).json({ok: false, message: 'Forbidden origin.'});
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        force?: unknown;
+      };
+      // Default to manual (force: true) for direct user triggers; automated clients send { force: false }.
+      const force = body.force !== false;
+      const status = await runServerDailyMidnightSync({
+        force,
+        triggerSource: force ? 'manual' : 'scheduled',
+        triggeredBy: force
+          ? req.authUser?.username || req.authUser?.email || 'manual-user'
+          : 'auto-00:00-gmt',
+      });
       res.json(status);
     } catch (err) {
       next(err);
@@ -2586,7 +2652,7 @@ export async function createExpressApp(options?: {
 
   const validateAndBuildAdInput = (body: Record<string, unknown>, existingId?: string) => {
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
-    const code = typeof body.code === 'string' ? body.code.trim().slice(0, 8000) : '';
+    const code = typeof body.code === 'string' ? body.code.trim().slice(0, 24000) : '';
     const linkCheck = sanitizeAdLinkUrl(body.linkUrl);
     if (!name) {
       return {error: 'Advertisement Name / Identification is required.'};

@@ -294,6 +294,13 @@ export function StockReportsPanel({
   const [priceHistoryRecords, setPriceHistoryRecords] = useState<PriceHistoryRecord[]>([]);
   const [promoHistoryRecords, setPromoHistoryRecords] = useState<PromoHistoryRecord[]>([]);
   const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
+  const [priceFromDate, setPriceFromDate] = useState<string>('');
+  const [priceToDate, setPriceToDate] = useState<string>('');
+  const [promoFromDate, setPromoFromDate] = useState<string>('');
+  const [promoToDate, setPromoToDate] = useState<string>('');
+  const [endedFromDate, setEndedFromDate] = useState<string>('');
+  const [endedToDate, setEndedToDate] = useState<string>('');
+  const [endedTodayOnly, setEndedTodayOnly] = useState<boolean>(false);
   const [priceChangeFilter, setPriceChangeFilter] = useState<'all' | 'increase' | 'reduction'>('all');
   const [promoStatusFilter, setPromoStatusFilter] = useState<'all' | PromoLifecycleStatus>('all');
   const [promoReasonFilter, setPromoReasonFilter] = useState<
@@ -903,6 +910,8 @@ export function StockReportsPanel({
 
     const filtered = priceHistoryRecords.filter((rec) => {
       if (historyDateFilter && rec.dateRecorded !== historyDateFilter) return false;
+      if (priceFromDate && rec.dateRecorded < priceFromDate) return false;
+      if (priceToDate && rec.dateRecorded > priceToDate) return false;
       if (priceChangeFilter !== 'all' && rec.changeType !== priceChangeFilter) return false;
       if (deptSet.size > 0) {
         const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
@@ -947,6 +956,8 @@ export function StockReportsPanel({
   }, [
     priceHistoryRecords,
     historyDateFilter,
+    priceFromDate,
+    priceToDate,
     priceChangeFilter,
     compareDepts,
     compareSearch,
@@ -959,6 +970,8 @@ export function StockReportsPanel({
     let netDiff = 0;
     for (const r of priceHistoryRecords) {
       if (historyDateFilter && r.dateRecorded !== historyDateFilter) continue;
+      if (priceFromDate && r.dateRecorded < priceFromDate) continue;
+      if (priceToDate && r.dateRecorded > priceToDate) continue;
       if (r.changeType === 'increase') increases += 1;
       else if (r.changeType === 'reduction') reductions += 1;
       netDiff += Number.isFinite(r.priceDiff) ? r.priceDiff : 0;
@@ -969,20 +982,28 @@ export function StockReportsPanel({
       reductions,
       netDiff: Math.round(netDiff * 100) / 100,
     };
-  }, [priceHistoryRecords, historyDateFilter]);
+  }, [priceHistoryRecords, historyDateFilter, priceFromDate, priceToDate]);
 
   const promoHistoryStatusCounts = useMemo(() => {
     let active = 0;
     let upcoming = 0;
     let ended = 0;
+    let endedToday = 0;
+    let priceChanged = 0;
     for (const r of promoHistoryRecords) {
       if (historyDateFilter && r.dateRecorded !== historyDateFilter) continue;
+      if (promoFromDate && r.dateRecorded < promoFromDate) continue;
+      if (promoToDate && r.dateRecorded > promoToDate) continue;
+      if (r.changeReason === 'price_changed') priceChanged += 1;
       if (r.promoStatus === 'Active') active += 1;
       else if (r.promoStatus === 'Upcoming') upcoming += 1;
-      else ended += 1;
+      else {
+        ended += 1;
+        if ((r.endedDate || r.dateRecorded) === today) endedToday += 1;
+      }
     }
-    return {active, upcoming, ended, total: active + upcoming + ended};
-  }, [promoHistoryRecords, historyDateFilter]);
+    return {active, upcoming, ended, endedToday, priceChanged, total: active + upcoming + ended};
+  }, [promoHistoryRecords, historyDateFilter, promoFromDate, promoToDate, today]);
 
   const filteredPromoHistoryRows = useMemo(() => {
     const q = compareSearch.trim().toUpperCase();
@@ -990,7 +1011,22 @@ export function StockReportsPanel({
 
     const filtered = promoHistoryRecords.filter((rec) => {
       if (historyDateFilter && rec.dateRecorded !== historyDateFilter) return false;
-      if (promoStatusFilter !== 'all' && rec.promoStatus !== promoStatusFilter) return false;
+
+      if (endedTodayOnly) {
+        if (rec.promoStatus !== 'Ended') return false;
+        const endedOn = rec.endedDate || rec.dateRecorded;
+        if (endedOn !== today) return false;
+      } else if (endedFromDate || endedToDate) {
+        if (rec.promoStatus !== 'Ended') return false;
+        const endedOn = rec.endedDate || rec.dateRecorded;
+        if (endedFromDate && endedOn < endedFromDate) return false;
+        if (endedToDate && endedOn > endedToDate) return false;
+      } else {
+        if (promoFromDate && rec.dateRecorded < promoFromDate) return false;
+        if (promoToDate && rec.dateRecorded > promoToDate) return false;
+        if (promoStatusFilter !== 'all' && rec.promoStatus !== promoStatusFilter) return false;
+      }
+
       if (promoReasonFilter !== 'all' && rec.changeReason !== promoReasonFilter) return false;
       if (deptSet.size > 0) {
         const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
@@ -1035,11 +1071,17 @@ export function StockReportsPanel({
   }, [
     promoHistoryRecords,
     historyDateFilter,
+    promoFromDate,
+    promoToDate,
+    endedFromDate,
+    endedToDate,
+    endedTodayOnly,
     promoStatusFilter,
     promoReasonFilter,
     compareDepts,
     compareSearch,
     compareSortBy,
+    today,
   ]);
 
   const activePriceReportRows = useMemo(() => {
@@ -1115,7 +1157,7 @@ export function StockReportsPanel({
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('demaadi:daily-sync-started'));
       }
-      const serverSyncPromise = triggerServerDailySync().catch(() => null);
+      const serverSyncPromise = triggerServerDailySync({force: true}).catch(() => null);
       const result = await runDailyPriceComparison({
         scope: compareScope,
         departments: compareDepts,
@@ -1199,9 +1241,11 @@ export function StockReportsPanel({
     try {
       if (activeCategory === 'price' && priceViewMode === 'history') {
         const rows = filteredPriceHistoryRows;
-        const filterParts: string[] = [
-          `Date: ${historyDateFilter || 'All Retained (40 days)'}`,
-        ];
+        const priceRangeLabel =
+          priceFromDate || priceToDate
+            ? `${priceFromDate || 'Start'} to ${priceToDate || today}`
+            : historyDateFilter || 'All Retained (40 days)';
+        const filterParts: string[] = [`Price Change Date: ${priceRangeLabel}`];
         if (priceChangeFilter !== 'all') {
           filterParts.push(
             `Change: ${priceChangeFilter === 'increase' ? 'Price Increases' : 'Price Reductions'}`,
@@ -1309,10 +1353,17 @@ export function StockReportsPanel({
 
       if (activeCategory === 'promo' && promoViewMode === 'history') {
         const rows = filteredPromoHistoryRows;
-        const filterParts: string[] = [
-          `Date: ${historyDateFilter || 'All Active & Retained'}`,
-        ];
-        if (promoStatusFilter !== 'all') {
+        const filterParts: string[] = [];
+        if (endedTodayOnly) {
+          filterParts.push(`Ended Promo: Today (${today})`);
+        } else if (endedFromDate || endedToDate) {
+          filterParts.push(`Ended Promo: ${endedFromDate || 'Start'} to ${endedToDate || today}`);
+        } else if (promoFromDate || promoToDate) {
+          filterParts.push(`Promo Dates: ${promoFromDate || 'Start'} to ${promoToDate || today}`);
+        } else {
+          filterParts.push(`Date: ${historyDateFilter || 'All Active & Retained'}`);
+        }
+        if (!endedTodayOnly && !endedFromDate && !endedToDate && promoStatusFilter !== 'all') {
           filterParts.push(`Status: ${formatPromoStatusDisplay(promoStatusFilter)}`);
         }
         if (promoReasonFilter !== 'all') {
@@ -1821,6 +1872,13 @@ export function StockReportsPanel({
     compareDepts.length > 0 ||
     Boolean(compareSearch.trim()) ||
     Boolean(historyDateFilter) ||
+    Boolean(priceFromDate) ||
+    Boolean(priceToDate) ||
+    Boolean(promoFromDate) ||
+    Boolean(promoToDate) ||
+    Boolean(endedFromDate) ||
+    Boolean(endedToDate) ||
+    endedTodayOnly ||
     priceChangeFilter !== 'all' ||
     promoStatusFilter !== 'all' ||
     promoReasonFilter !== 'all';
@@ -1828,10 +1886,30 @@ export function StockReportsPanel({
     setCompareDepts([]);
     setCompareSearch('');
     setHistoryDateFilter('');
+    setPriceFromDate('');
+    setPriceToDate('');
+    setPromoFromDate('');
+    setPromoToDate('');
+    setEndedFromDate('');
+    setEndedToDate('');
+    setEndedTodayOnly(false);
     setPriceChangeFilter('all');
     setPromoStatusFilter('all');
     setPromoReasonFilter('all');
     setCompareSortBy('diffDesc');
+  };
+
+  const formatDateRangeText = (from: string, to: string, fallback: string) => {
+    if (from && to) return `${from} to ${to}`;
+    if (from) return `from ${from}`;
+    if (to) return `up to ${to}`;
+    return fallback;
+  };
+
+  const shiftDateStr = (daysAgo: number) => {
+    const dt = new Date();
+    dt.setDate(dt.getDate() - daysAgo);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
   };
 
   const renderPriceHistoryTable = () => (
@@ -1842,8 +1920,12 @@ export function StockReportsPanel({
             Daily Price Monitoring History
           </h4>
           <p className="text-xs text-slate-500">
-            Selling price increases &amp; reductions retained for 40 days
-            {historyDateFilter ? ` · Date ${historyDateFilter}` : ' · All retained dates'}
+            Selling price increases &amp; reductions retained for 40 days ·{' '}
+            {priceFromDate || priceToDate
+              ? formatDateRangeText(priceFromDate, priceToDate, 'All retained dates')
+              : historyDateFilter
+                ? `Date ${historyDateFilter}`
+                : 'All retained dates'}
           </p>
         </div>
         <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
@@ -1969,8 +2051,13 @@ export function StockReportsPanel({
             Daily Promo Monitoring History
           </h4>
           <p className="text-xs text-slate-500">
-            Active promos stay retained; ended promos show {formatPromoStatusDisplay('Ended')} and
-            remain for 2 days after ending
+            {endedTodayOnly
+              ? `Showing promos ended today (${today})`
+              : endedFromDate || endedToDate
+                ? `Ended promos ${formatDateRangeText(endedFromDate, endedToDate, 'all dates')}`
+                : promoFromDate || promoToDate
+                  ? `Promo changes ${formatDateRangeText(promoFromDate, promoToDate, 'all dates')}`
+                  : `Active promos stay retained; ended promos show ${formatPromoStatusDisplay('Ended')} and remain for 2 days after ending`}
           </p>
         </div>
         <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
@@ -2080,10 +2167,13 @@ export function StockReportsPanel({
                         {formatGhs(rec.normalPrice)} → {formatGhs(rec.promoPrice)}
                       </span>
                     </div>
-                    <div>
-                      <span className="block text-[11px] text-slate-500">Promo Period</span>
-                      <span className="font-bold text-slate-900">
-                        {rec.promoStartDate || '—'} → {rec.promoEndDate || '—'}
+                    <div className="space-y-0.5">
+                      <span className="block text-[11px] text-slate-500">Promo Dates</span>
+                      <span className="block text-[11px] font-bold text-slate-900">
+                        Start: {rec.promoStartDate || '—'}
+                      </span>
+                      <span className="block text-[11px] font-bold text-slate-900">
+                        End: {rec.promoEndDate || '—'}
                       </span>
                     </div>
                   </div>
@@ -2858,30 +2948,88 @@ export function StockReportsPanel({
               </div>
             </div>
 
-            {/* Horizontal Left-to-Right Wrapping Filters under Price Heading */}
-            <div className="mt-3 flex flex-wrap items-end gap-2.5">
+            {/* Organized Price Change Filter Panel */}
+            <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/60 p-3">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-extrabold tracking-wide text-slate-600 uppercase">
+                  Price Change Filters
+                </span>
+                {priceViewMode === 'history' && (
+                  <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Quick price date presets">
+                    {(
+                      [
+                        {label: 'All Dates', from: '', to: ''},
+                        {label: 'Today', from: today, to: today},
+                        {label: 'Last 7d', from: shiftDateStr(6), to: today},
+                        {label: 'Last 30d', from: shiftDateStr(29), to: today},
+                      ] as const
+                    ).map((preset) => {
+                      const active =
+                        priceFromDate === preset.from && priceToDate === preset.to && !historyDateFilter;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            setHistoryDateFilter('');
+                            setPriceFromDate(preset.from);
+                            setPriceToDate(preset.to);
+                          }}
+                          className={`rounded-lg px-2 py-1 text-[11px] font-bold transition-colors ${
+                            active
+                              ? 'bg-[#0B1220] text-white'
+                              : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-end gap-2.5">
               {priceViewMode === 'history' ? (
                 <>
                   <div className={FILTER_FIELD_CLASS}>
                     <label
-                      htmlFor="price-history-date"
+                      htmlFor="price-from-date"
                       className="block text-xs font-bold text-slate-600"
                     >
-                      Date Recorded
+                      Price Change From
                     </label>
-                    <select
-                      id="price-history-date"
-                      value={historyDateFilter}
-                      onChange={(e) => setHistoryDateFilter(e.target.value)}
-                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    <input
+                      id="price-from-date"
+                      type="date"
+                      value={priceFromDate}
+                      max={priceToDate || undefined}
+                      onChange={(e) => {
+                        setHistoryDateFilter('');
+                        setPriceFromDate(e.target.value);
+                      }}
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className={FILTER_FIELD_CLASS}>
+                    <label
+                      htmlFor="price-to-date"
+                      className="block text-xs font-bold text-slate-600"
                     >
-                      <option value="">All Retained (40 days)</option>
-                      {availableCompareDates.map((dt) => (
-                        <option key={dt} value={dt}>
-                          {dt === today ? `${dt} (Today)` : dt}
-                        </option>
-                      ))}
-                    </select>
+                      Price Change To
+                    </label>
+                    <input
+                      id="price-to-date"
+                      type="date"
+                      value={priceToDate}
+                      min={priceFromDate || undefined}
+                      onChange={(e) => {
+                        setHistoryDateFilter('');
+                        setPriceToDate(e.target.value);
+                      }}
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                    />
                   </div>
 
                   <div className={FILTER_FIELD_CLASS}>
@@ -2899,7 +3047,7 @@ export function StockReportsPanel({
                           e.target.value as 'all' | 'increase' | 'reduction',
                         )
                       }
-                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
                     >
                       <option value="all">All Changes</option>
                       <option value="increase">Price Increases</option>
@@ -2977,6 +3125,7 @@ export function StockReportsPanel({
                     ),
                   )}
                 </select>
+              </div>
               </div>
             </div>
           </section>
@@ -3074,7 +3223,7 @@ export function StockReportsPanel({
             {promoViewMode === 'history' ? (
               <div
                 aria-label="Promo status summary"
-                className="mt-3 flex flex-wrap items-stretch gap-2.5"
+                className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6"
               >
                 {(
                   [
@@ -3082,61 +3231,118 @@ export function StockReportsPanel({
                       id: 'all',
                       label: 'All Promos',
                       count: promoHistoryStatusCounts.total,
+                      selected: !endedTodayOnly && !endedFromDate && !endedToDate && promoStatusFilter === 'all' && promoReasonFilter === 'all',
                       accentBorder: 'border-slate-900',
                       accentBg: 'bg-slate-100',
                       accentText: 'text-[#0B1220]',
+                      onClick: () => {
+                        setEndedTodayOnly(false);
+                        setEndedFromDate('');
+                        setEndedToDate('');
+                        setPromoStatusFilter('all');
+                        setPromoReasonFilter('all');
+                      },
                     },
                     {
                       id: 'Active',
-                      label: 'Active',
+                      label: 'Current / Active',
                       count: promoHistoryStatusCounts.active,
+                      selected: !endedTodayOnly && !endedFromDate && !endedToDate && promoStatusFilter === 'Active',
                       accentBorder: 'border-[#0F8A4B]',
                       accentBg: 'bg-[#ECF9F1]',
                       accentText: 'text-[#0F8A4B]',
+                      onClick: () => {
+                        setEndedTodayOnly(false);
+                        setEndedFromDate('');
+                        setEndedToDate('');
+                        setPromoStatusFilter('Active');
+                      },
                     },
                     {
                       id: 'Upcoming',
                       label: 'Upcoming',
                       count: promoHistoryStatusCounts.upcoming,
+                      selected: !endedTodayOnly && !endedFromDate && !endedToDate && promoStatusFilter === 'Upcoming',
                       accentBorder: 'border-[#0B63B8]',
                       accentBg: 'bg-[#EEF6FF]',
                       accentText: 'text-[#0B63B8]',
+                      onClick: () => {
+                        setEndedTodayOnly(false);
+                        setEndedFromDate('');
+                        setEndedToDate('');
+                        setPromoStatusFilter('Upcoming');
+                      },
+                    },
+                    {
+                      id: 'price_changed',
+                      label: 'Promo Price Chg',
+                      count: promoHistoryStatusCounts.priceChanged,
+                      selected: promoReasonFilter === 'price_changed' && !endedTodayOnly,
+                      accentBorder: 'border-[#D97706]',
+                      accentBg: 'bg-[#FFF9E6]',
+                      accentText: 'text-[#B45309]',
+                      onClick: () => {
+                        setEndedTodayOnly(false);
+                        setEndedFromDate('');
+                        setEndedToDate('');
+                        setPromoStatusFilter('all');
+                        setPromoReasonFilter('price_changed');
+                      },
+                    },
+                    {
+                      id: 'ended_today',
+                      label: 'Ended Today',
+                      count: promoHistoryStatusCounts.endedToday,
+                      selected: endedTodayOnly,
+                      accentBorder: 'border-[#C8161D]',
+                      accentBg: 'bg-[#FFF5F5]',
+                      accentText: 'text-[#C8161D]',
+                      onClick: () => {
+                        setEndedTodayOnly(true);
+                        setEndedFromDate('');
+                        setEndedToDate('');
+                        setPromoStatusFilter('Ended');
+                        setPromoReasonFilter('all');
+                      },
                     },
                     {
                       id: 'Ended',
                       label: formatPromoStatusDisplay('Ended'),
                       count: promoHistoryStatusCounts.ended,
+                      selected: !endedTodayOnly && (promoStatusFilter === 'Ended' || Boolean(endedFromDate) || Boolean(endedToDate)),
                       accentBorder: 'border-[#C8161D]',
                       accentBg: 'bg-[#FFF5F5]',
                       accentText: 'text-[#C8161D]',
+                      onClick: () => {
+                        setEndedTodayOnly(false);
+                        setPromoStatusFilter('Ended');
+                        setPromoReasonFilter('all');
+                      },
                     },
                   ] as const
-                ).map((item) => {
-                  const selected = promoStatusFilter === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setPromoStatusFilter(item.id)}
-                      className={`flex min-w-[140px] flex-1 basis-[155px] items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors ${
-                        selected
-                          ? `${item.accentBorder} ${item.accentBg}`
-                          : 'border-slate-200 bg-slate-50/70 hover:bg-white'
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={item.onClick}
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors ${
+                      item.selected
+                        ? `${item.accentBorder} ${item.accentBg}`
+                        : 'border-slate-200 bg-slate-50/70 hover:bg-white'
+                    }`}
+                  >
+                    <span
+                      className={`truncate text-[11px] font-extrabold ${
+                        item.selected ? item.accentText : 'text-slate-700'
                       }`}
                     >
-                      <span
-                        className={`text-xs font-extrabold ${
-                          selected ? item.accentText : 'text-slate-700'
-                        }`}
-                      >
-                        {item.label}
-                      </span>
-                      <span className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
-                        {item.count.toLocaleString()}
-                      </span>
-                    </button>
-                  );
-                })}
+                      {item.label}
+                    </span>
+                    <span className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                      {item.count.toLocaleString()}
+                    </span>
+                  </button>
+                ))}
               </div>
             ) : (
               <div
@@ -3206,32 +3412,154 @@ export function StockReportsPanel({
               </div>
             )}
 
-            {/* Horizontal Left-to-Right Wrapping Filters under Promo Heading */}
-            <div className="mt-3 flex flex-wrap items-end gap-2.5">
-              {promoViewMode === 'history' ? (
-                <>
-                  <div className={FILTER_FIELD_CLASS}>
-                    <label
-                      htmlFor="promo-history-date"
-                      className="block text-xs font-bold text-slate-600"
-                    >
-                      Date Recorded
-                    </label>
-                    <select
-                      id="promo-history-date"
-                      value={historyDateFilter}
-                      onChange={(e) => setHistoryDateFilter(e.target.value)}
-                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                    >
-                      <option value="">All Retained Dates</option>
-                      {availableCompareDates.map((dt) => (
-                        <option key={dt} value={dt}>
-                          {dt === today ? `${dt} (Today)` : dt}
-                        </option>
-                      ))}
-                    </select>
+            {/* Organized Promo Filter Panel */}
+            <div className="mt-3 space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/60 p-3">
+              {promoViewMode === 'history' && (
+                <div className="grid grid-cols-1 gap-3 border-b border-slate-200/70 pb-3 lg:grid-cols-2">
+                  {/* Group 1: Promo Price Change Date-to-Date */}
+                  <div className="rounded-xl border border-slate-200/80 bg-white p-2.5">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-extrabold tracking-wide text-slate-700 uppercase">
+                        Promo Price Change (Date to Date)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHistoryDateFilter('');
+                          setEndedTodayOnly(false);
+                          setEndedFromDate('');
+                          setEndedToDate('');
+                          setPromoFromDate(shiftDateStr(6));
+                          setPromoToDate(today);
+                          setPromoReasonFilter('price_changed');
+                        }}
+                        className="rounded-md bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
+                      >
+                        Last 7d Changes
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label htmlFor="promo-from-date" className="block text-[11px] font-bold text-slate-600">
+                          From Date
+                        </label>
+                        <input
+                          id="promo-from-date"
+                          type="date"
+                          value={promoFromDate}
+                          max={promoToDate || undefined}
+                          onChange={(e) => {
+                            setHistoryDateFilter('');
+                            setEndedTodayOnly(false);
+                            setEndedFromDate('');
+                            setEndedToDate('');
+                            setPromoFromDate(e.target.value);
+                          }}
+                          className="mt-1 min-h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="promo-to-date" className="block text-[11px] font-bold text-slate-600">
+                          To Date
+                        </label>
+                        <input
+                          id="promo-to-date"
+                          type="date"
+                          value={promoToDate}
+                          min={promoFromDate || undefined}
+                          onChange={(e) => {
+                            setHistoryDateFilter('');
+                            setEndedTodayOnly(false);
+                            setEndedFromDate('');
+                            setEndedToDate('');
+                            setPromoToDate(e.target.value);
+                          }}
+                          className="mt-1 min-h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                        />
+                      </div>
+                    </div>
                   </div>
 
+                  {/* Group 2: Ended Promo Filters (Today + Date-to-Date) */}
+                  <div className="rounded-xl border border-red-200/70 bg-white p-2.5">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-extrabold tracking-wide text-[#C8161D] uppercase">
+                        Ended Promo Filters
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !endedTodayOnly;
+                          setEndedTodayOnly(next);
+                          if (next) {
+                            setHistoryDateFilter('');
+                            setPromoFromDate('');
+                            setPromoToDate('');
+                            setEndedFromDate('');
+                            setEndedToDate('');
+                            setPromoStatusFilter('Ended');
+                          } else {
+                            setPromoStatusFilter('all');
+                          }
+                        }}
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold transition-colors ${
+                          endedTodayOnly
+                            ? 'bg-[#C8161D] text-white'
+                            : 'bg-red-50 text-[#C8161D] hover:bg-red-100'
+                        }`}
+                      >
+                        {endedTodayOnly ? 'Ended Today ✓' : 'Item Ended Today'}
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label htmlFor="ended-from-date" className="block text-[11px] font-bold text-slate-600">
+                          Ended From
+                        </label>
+                        <input
+                          id="ended-from-date"
+                          type="date"
+                          value={endedFromDate}
+                          max={endedToDate || undefined}
+                          onChange={(e) => {
+                            setHistoryDateFilter('');
+                            setEndedTodayOnly(false);
+                            setPromoFromDate('');
+                            setPromoToDate('');
+                            setEndedFromDate(e.target.value);
+                            if (e.target.value) setPromoStatusFilter('Ended');
+                          }}
+                          className="mt-1 min-h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="ended-to-date" className="block text-[11px] font-bold text-slate-600">
+                          Ended To
+                        </label>
+                        <input
+                          id="ended-to-date"
+                          type="date"
+                          value={endedToDate}
+                          min={endedFromDate || undefined}
+                          onChange={(e) => {
+                            setHistoryDateFilter('');
+                            setEndedTodayOnly(false);
+                            setPromoFromDate('');
+                            setPromoToDate('');
+                            setEndedToDate(e.target.value);
+                            if (e.target.value) setPromoStatusFilter('Ended');
+                          }}
+                          className="mt-1 min-h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-end gap-2.5">
+              {promoViewMode === 'history' ? (
+                <>
                   <div className={FILTER_FIELD_CLASS}>
                     <label
                       htmlFor="promo-status-select"
@@ -3242,13 +3570,14 @@ export function StockReportsPanel({
                     <select
                       id="promo-status-select"
                       value={promoStatusFilter}
-                      onChange={(e) =>
-                        setPromoStatusFilter(e.target.value as 'all' | PromoLifecycleStatus)
-                      }
-                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      onChange={(e) => {
+                        setEndedTodayOnly(false);
+                        setPromoStatusFilter(e.target.value as 'all' | PromoLifecycleStatus);
+                      }}
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
                     >
                       <option value="all">All Statuses</option>
-                      <option value="Active">Active</option>
+                      <option value="Active">Current / Active</option>
                       <option value="Upcoming">Upcoming</option>
                       <option value="Ended">{formatPromoStatusDisplay('Ended')}</option>
                     </select>
@@ -3274,7 +3603,7 @@ export function StockReportsPanel({
                             | 'ended',
                         )
                       }
-                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
                     >
                       <option value="all">All Changes</option>
                       <option value="new_promo">New Promotion</option>
@@ -3354,6 +3683,7 @@ export function StockReportsPanel({
                     ),
                   )}
                 </select>
+              </div>
               </div>
             </div>
           </section>
@@ -3935,6 +4265,7 @@ export function StockReportsPanel({
                         <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
                           <th className="px-3.5 py-3">Store / Zone / Dept</th>
                           <th className="px-3.5 py-3">Group / Sub Group</th>
+                          <th className="px-3.5 py-3">Item Code</th>
                           <th className="px-3.5 py-3">Item Description</th>
                           <th className="px-3.5 py-3">Lot No.</th>
                           <th className="px-3.5 py-3 text-right">Bal. Qty</th>
@@ -3960,6 +4291,9 @@ export function StockReportsPanel({
                               <td className="px-3.5 py-2.5 text-slate-700">
                                 <span className="font-semibold text-slate-800">{rec.group}</span>
                                 <span className="block text-xs text-slate-500">{rec.subGroup}</span>
+                              </td>
+                              <td className="px-3.5 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
+                                {rec.itemCode || '—'}
                               </td>
                               <td className="max-w-xs px-3.5 py-2.5 font-semibold text-slate-900">
                                 <span className="line-clamp-2">{rec.itemName}</span>
@@ -4017,6 +4351,10 @@ export function StockReportsPanel({
                             </span>
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
+                            <span className="font-mono font-extrabold text-[#0B4EA2] tabular-nums">
+                              Code {rec.itemCode || '—'}
+                            </span>
+                            <span aria-hidden="true">·</span>
                             <span className="font-bold text-[#0B1220]">{rec.store}</span>
                             <span aria-hidden="true">·</span>
                             <span className="font-semibold text-slate-800">{rec.zone}</span>

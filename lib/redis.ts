@@ -114,8 +114,8 @@ let resilientRedisProxy: Redis | null = null;
 let upstashCooldownUntil = 0;
 let lastFailoverLogAt = 0;
 
-const UPSTASH_QUOTA_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour when quota/auth exhausted
-const UPSTASH_TRANSIENT_COOLDOWN_MS = 60 * 1000; // 1 minute for network/transient failures
+const UPSTASH_QUOTA_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours after quota/auth limit to avoid repeated errors
+const UPSTASH_TRANSIENT_COOLDOWN_MS = 60 * 1000; // 1 minute for transient network failures
 
 const REDIS_MUTATING_METHODS = new Set([
   'set',
@@ -224,13 +224,13 @@ function tripUpstashFailover(err: unknown, isQuotaOrAuth: boolean): void {
   const now = Date.now();
   const duration = isQuotaOrAuth ? UPSTASH_QUOTA_COOLDOWN_MS : UPSTASH_TRANSIENT_COOLDOWN_MS;
   upstashCooldownUntil = Math.max(upstashCooldownUntil, now + duration);
-  if (now - lastFailoverLogAt > 60_000) {
+  if (now - lastFailoverLogAt > duration) {
     lastFailoverLogAt = now;
-    const reason = err instanceof Error ? err.message : String(err);
-    console.warn(
-      `[Redis] Upstash unavailable (${reason}). Seamlessly using local persistent store (${Math.round(
+    const reason = isQuotaOrAuth ? 'quota limit reached' : 'temporary network issue';
+    console.log(
+      `[Redis] Using local persistent store (${reason}; next remote check in ${Math.round(
         duration / 60_000,
-      )}m cooldown).`,
+      )}m).`,
     );
   }
 }

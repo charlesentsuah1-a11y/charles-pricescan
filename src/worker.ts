@@ -1594,7 +1594,7 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       const id = crypto.randomUUID();
       const nowIso = new Date().toISOString();
       const status = body.status === 'Inactive' ? 'Inactive' : 'Active';
-      const code = typeof body.code === 'string' ? body.code.trim().slice(0, 8000) : '';
+      const code = typeof body.code === 'string' ? body.code.trim().slice(0, 24000) : '';
       const startDate = typeof body.startDate === 'string' ? body.startDate.trim().slice(0, 10) : '';
       const endDate = typeof body.endDate === 'string' ? body.endDate.trim().slice(0, 10) : '';
       await db
@@ -1635,7 +1635,7 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         if (!name) return jsonResponse(request, {ok: false, message: 'Advertisement Name is required.'}, 400);
         if (!linkCheck.valid) return jsonResponse(request, {ok: false, message: 'Invalid URL protocol.'}, 400);
         const status = body.status === 'Inactive' ? 'Inactive' : body.status === 'Active' ? 'Active' : existing.status === 'Inactive' ? 'Inactive' : 'Active';
-        const code = typeof body.code === 'string' ? body.code.trim().slice(0, 8000) : String(existing.code || '');
+        const code = typeof body.code === 'string' ? body.code.trim().slice(0, 24000) : String(existing.code || '');
         const startDate = typeof body.startDate === 'string' ? body.startDate.trim().slice(0, 10) : String(existing.start_date || '');
         const endDate = typeof body.endDate === 'string' ? body.endDate.trim().slice(0, 10) : String(existing.end_date || '');
         const nowIso = new Date().toISOString();

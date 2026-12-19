@@ -17,11 +17,72 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 const DATA_FILE_PATH = path.resolve(ROOT_DIR, 'data/expiry_register.json');
+const CATALOG_FILE_CANDIDATES = [
+  path.resolve(ROOT_DIR, 'public/default-catalog.json'),
+  path.resolve(process.cwd(), 'public/default-catalog.json'),
+];
 const BUNDLED_CSV_CANDIDATES = [
   path.resolve(ROOT_DIR, 'public/assets/aistudio/EXPIRY_c408a222.csv'),
   path.resolve(process.cwd(), 'public/assets/aistudio/EXPIRY_c408a222.csv'),
   path.resolve(ROOT_DIR, 'data/EXPIRY.csv'),
 ];
+
+interface CatalogCodeLookup {
+  exact: Map<string, string>;
+  normalized: Map<string, string>;
+}
+
+let cachedCatalogCodeLookup: CatalogCodeLookup | null = null;
+
+function normalizeItemNameKey(raw: string): string {
+  return raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim();
+}
+
+function getCatalogCodeLookup(): CatalogCodeLookup {
+  if (cachedCatalogCodeLookup) {
+    return cachedCatalogCodeLookup;
+  }
+  const exact = new Map<string, string>();
+  const normalized = new Map<string, string>();
+  for (const candidate of CATALOG_FILE_CANDIDATES) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
+        items?: Array<unknown[]>;
+      };
+      if (!Array.isArray(parsed.items)) continue;
+      for (const row of parsed.items) {
+        if (!Array.isArray(row)) continue;
+        const code = String(row[0] ?? '').trim();
+        const name = String(row[1] ?? '').trim().toUpperCase();
+        if (!code || !name) continue;
+        if (!exact.has(name)) exact.set(name, code);
+        const normKey = normalizeItemNameKey(name);
+        if (normKey && !normalized.has(normKey)) normalized.set(normKey, code);
+      }
+      break;
+    } catch {
+      // Try next candidate
+    }
+  }
+  cachedCatalogCodeLookup = {exact, normalized};
+  return cachedCatalogCodeLookup;
+}
+
+function resolveExpiryItemCode(t: ExpiryRegisterDataset['items'][number]): string {
+  const explicit = typeof t[10] === 'string' ? t[10].trim() : '';
+  if (explicit) return explicit;
+  const rawName = String(t[4] ?? '').trim().toUpperCase();
+  if (!rawName) return '';
+  const lookup = getCatalogCodeLookup();
+  const exactHit = lookup.exact.get(rawName);
+  if (exactHit) return exactHit;
+  const normHit = lookup.normalized.get(normalizeItemNameKey(rawName));
+  return normHit || '';
+}
 
 const REDIS_META_KEY = 'expiry_register:meta';
 const REDIS_CHUNK_PREFIX = 'expiry_register:chunk:';
@@ -504,10 +565,11 @@ function filterTupleIndices(
     if (hasSearch) {
       const nameHit = t[4].toUpperCase().includes(rawSearch);
       const lotHit = t[5].toUpperCase().includes(rawSearch);
+      const codeHit = resolveExpiryItemCode(t).toUpperCase().includes(rawSearch);
       const zoneHit = dataset.zones[zIdx]?.toUpperCase().includes(rawSearch);
       const storeHit = zoneStores[zIdx]?.toUpperCase().includes(rawSearch);
       const subHit = dataset.subGroups[sgIdx]?.toUpperCase().includes(rawSearch);
-      if (!nameHit && !lotHit && !zoneHit && !storeHit && !subHit) continue;
+      if (!nameHit && !lotHit && !codeHit && !zoneHit && !storeHit && !subHit) continue;
     }
 
     matchedIndices.push(i);
@@ -644,6 +706,7 @@ function hydrateRecord(
   const zoneName = dataset.zones[t[0]] ?? 'UNSPECIFIED';
   return {
     id: `exp-${idx}`,
+    itemCode: resolveExpiryItemCode(t) || undefined,
     store: zoneStores[t[0]] ?? deriveStoreFromZone(zoneName),
     zone: zoneName,
     department: dataset.departments[t[1]] ?? 'UNSPECIFIED',

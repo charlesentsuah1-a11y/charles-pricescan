@@ -26,7 +26,7 @@ function getTodayDateString(): string {
   return `${y}-${m}-${d}`;
 }
 
-function sanitizeHttpUrl(rawUrl: string): string {
+export function sanitizeHttpUrl(rawUrl: string): string {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return '';
   try {
@@ -40,7 +40,7 @@ function sanitizeHttpUrl(rawUrl: string): string {
   }
 }
 
-function buildSandboxedAdDoc(code: string): string {
+export function buildSandboxedAdDoc(code: string): string {
   return `<!doctype html>
 <html>
 <head>
@@ -156,7 +156,35 @@ function ensureAdSenseScriptLoaded(): void {
   document.head.appendChild(script);
 }
 
-function DemaadiAdSenseSlot() {
+interface ParsedAdSenseUnit {
+  client: string;
+  slot: string;
+  format: string;
+}
+
+export function parseAdSenseUnit(code: string): ParsedAdSenseUnit | null {
+  const raw = (code || '').trim();
+  if (!raw || !/adsbygoogle/i.test(raw)) return null;
+  const clientMatch = /data-ad-client\s*=\s*["'](ca-pub-\d{10,20})["']/i.exec(raw);
+  const slotMatch = /data-ad-slot\s*=\s*["'](\d{6,20})["']/i.exec(raw);
+  if (!clientMatch || !slotMatch) return null;
+  const formatMatch = /data-ad-format\s*=\s*["'](auto|horizontal|rectangle|vertical|fluid)["']/i.exec(raw);
+  return {
+    client: clientMatch[1],
+    slot: slotMatch[1],
+    format: formatMatch ? formatMatch[1].toLowerCase() : 'auto',
+  };
+}
+
+function DemaadiAdSenseSlot({
+  client = DEMAADI_ADSENSE_CLIENT,
+  slot = DEMAADI_ADSENSE_SLOT,
+  format = 'auto',
+}: {
+  client?: string;
+  slot?: string;
+  format?: string;
+}) {
   const insRef = useRef<HTMLModElement | null>(null);
   const pushedRef = useRef(false);
   const [adState, setAdState] = useState<'loading' | 'filled' | 'unfilled'>('loading');
@@ -255,9 +283,9 @@ function DemaadiAdSenseSlot() {
         ref={insRef}
         className="adsbygoogle"
         style={{display: 'block'}}
-        data-ad-client={DEMAADI_ADSENSE_CLIENT}
-        data-ad-slot={DEMAADI_ADSENSE_SLOT}
-        data-ad-format="auto"
+        data-ad-client={client}
+        data-ad-slot={slot}
+        data-ad-format={format}
         data-full-width-responsive="true"
       />
 
@@ -364,6 +392,10 @@ export function AdBannerBar({maxWidthClass = 'max-w-6xl'}: AdBannerBarProps) {
     eligibleAds.length > 0 ? eligibleAds[activeIndex % eligibleAds.length] : null;
   const safeHref = currentAd ? sanitizeHttpUrl(currentAd.linkUrl) : '';
   const hasCode = Boolean(currentAd && (currentAd.code || '').trim());
+  const parsedAdSense = useMemo(
+    () => (currentAd && hasCode ? parseAdSenseUnit(currentAd.code) : null),
+    [currentAd, hasCode],
+  );
   const adKey = currentAd ? `${currentAd.id || currentAd.name}-${activeIndex % Math.max(1, eligibleAds.length)}` : 'default-banner';
 
   const renderMarqueeItem = (ad: AdRecord, copyKey: string) => {
@@ -410,7 +442,21 @@ export function AdBannerBar({maxWidthClass = 'max-w-6xl'}: AdBannerBarProps) {
     >
       <div className={`mx-auto flex h-full max-h-[1.5cm] w-full min-w-0 ${maxWidthClass} items-center justify-between gap-2 overflow-hidden`}>
         {currentAd ? (
-          hasCode ? (
+          hasCode && parsedAdSense ? (
+            <div
+              key={adKey}
+              className="flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden"
+            >
+              <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-slate-500 uppercase">
+                Ad
+              </span>
+              <DemaadiAdSenseSlot
+                client={parsedAdSense.client}
+                slot={parsedAdSense.slot}
+                format={parsedAdSense.format}
+              />
+            </div>
+          ) : hasCode ? (
             <div
               key={adKey}
               className="animate-ad-slide-in-left flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden"

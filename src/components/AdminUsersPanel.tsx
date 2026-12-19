@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   Clock,
   Copy,
   CreditCard,
@@ -14,7 +15,9 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Lock,
   Megaphone,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -26,6 +29,11 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import {
+  buildSandboxedAdDoc,
+  parseAdSenseUnit,
+  sanitizeHttpUrl,
+} from './AdBannerBar.tsx';
 import {
   deleteAdminAd,
   fetchAdminAds,
@@ -162,6 +170,8 @@ export function AdminUsersPanel({
   const [adStatus, setAdStatus] = useState<AdStatus>('Active');
   const [adStartDate, setAdStartDate] = useState('');
   const [adEndDate, setAdEndDate] = useState('');
+  const [copiedAdsTxt, setCopiedAdsTxt] = useState(false);
+  const [isRestoringAll, setIsRestoringAll] = useState(false);
 
   const loadAds = useCallback(async () => {
     if (currentUser.role !== 'admin') return;
@@ -202,21 +212,74 @@ export function AdminUsersPanel({
     setAdEndDate('');
   };
 
-  const handleSaveAdSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!adName.trim()) {
+  const handlePasteClipboard = async (target: 'link' | 'code') => {
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+        setFeedback({
+          type: 'err',
+          text: 'Clipboard access is unavailable here. Tap the field and paste manually.',
+        });
+        return;
+      }
+      const pasted = (await navigator.clipboard.readText()).trim();
+      if (!pasted) {
+        setFeedback({type: 'err', text: 'Clipboard is empty.'});
+        return;
+      }
+      if (target === 'link') {
+        setAdLinkUrl(pasted);
+        setFeedback({type: 'ok', text: 'Pasted link into Advertising URL / Link.'});
+      } else {
+        setAdCode(pasted.slice(0, 24000));
+        setFeedback({
+          type: 'ok',
+          text:
+            pasted.length > 24000
+              ? 'Pasted ad code (trimmed to 24,000 characters).'
+              : 'Pasted ad code into Advertising Code / Script.',
+        });
+      }
+    } catch {
+      setFeedback({
+        type: 'err',
+        text: 'Browser blocked clipboard read. Long-press or press Ctrl+V inside the box to paste.',
+      });
+    }
+  };
+
+  const saveAd = async (forceActive: boolean) => {
+    const trimmedCode = adCode.trim();
+    const trimmedLink = adLinkUrl.trim();
+    if (!trimmedCode && !trimmedLink) {
+      setFeedback({
+        type: 'err',
+        text: 'Paste an advertising code/script or an advertising URL/link first.',
+      });
+      return;
+    }
+    if (trimmedLink && !sanitizeHttpUrl(trimmedLink)) {
+      setFeedback({
+        type: 'err',
+        text: 'Advertising URL / Link must start with http:// or https://.',
+      });
+      return;
+    }
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const resolvedName = adName.trim() || (forceActive ? `Live Ad ${todayIso}` : '');
+    if (!resolvedName) {
       setFeedback({type: 'err', text: 'Advertisement Name/Identification is required.'});
       return;
     }
+    const targetStatus: AdStatus = forceActive ? 'Active' : adStatus;
     setIsSavingAd(true);
     setFeedback(null);
     try {
       const saved = await saveAdminAd({
         id: editingAdId ?? undefined,
-        name: adName.trim(),
+        name: resolvedName,
         code: adCode,
-        linkUrl: adLinkUrl.trim(),
-        status: adStatus,
+        linkUrl: trimmedLink,
+        status: targetStatus,
         startDate: adStartDate,
         endDate: adEndDate,
       });
@@ -225,9 +288,11 @@ export function AdminUsersPanel({
       );
       setFeedback({
         type: 'ok',
-        text: editingAdId
-          ? `Updated advertisement "${saved.name}".`
-          : `Added advertisement "${saved.name}".`,
+        text: forceActive
+          ? `Saved & running "${saved.name}" live (${adsEnabled ? 'visible now' : 'enable Global Ads toggle to show'}).`
+          : editingAdId
+            ? `Updated advertisement "${saved.name}".`
+            : `Added advertisement "${saved.name}".`,
       });
       resetAdForm();
       notifyAdsChanged();
@@ -239,6 +304,11 @@ export function AdminUsersPanel({
     } finally {
       setIsSavingAd(false);
     }
+  };
+
+  const handleSaveAdSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    await saveAd(false);
   };
 
   const handleToggleAdStatus = async (ad: AdRecord) => {
@@ -475,7 +545,7 @@ export function AdminUsersPanel({
 
   const handleSubscriptionAction = async (
     user: AuthUser,
-    subscriptionAction: 'activate_paid' | 'start_trial',
+    subscriptionAction: 'activate_paid' | 'start_trial' | 'continue_trial',
   ) => {
     setFeedback(null);
     try {
@@ -505,10 +575,46 @@ export function AdminUsersPanel({
         text:
           subscriptionAction === 'activate_paid'
             ? `Restored paid full access for @${data.user.username}.`
-            : `Started fresh Trial Version for @${data.user.username}.`,
+            : subscriptionAction === 'continue_trial'
+              ? `Continued Trial Version by +30 days for @${data.user.username}.`
+              : `Started fresh Trial Version for @${data.user.username}.`,
       });
     } catch {
       setFeedback({type: 'err', text: 'Unable to update subscription right now.'});
+    }
+  };
+
+  const handleRestoreAllAccess = async () => {
+    setIsRestoringAll(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(apiUrl('/api/admin/users/restore-access'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAuthHeaders(true),
+      });
+      const data = await parseJsonSafe<{
+        ok?: boolean;
+        users?: AuthUser[];
+        message?: string;
+      }>(res);
+      if (!res.ok || !data?.users) {
+        setFeedback({
+          type: 'err',
+          text: data?.message || 'Could not restore approved accounts right now.',
+        });
+        return;
+      }
+      setUsers(data.users);
+      onPendingCountChange?.(getAdminActionNeededCount(data.users));
+      setFeedback({
+        type: 'ok',
+        text: data.message || 'Restored approved credentials and continued trial access.',
+      });
+    } catch {
+      setFeedback({type: 'err', text: 'Unable to reach server to restore access.'});
+    } finally {
+      setIsRestoringAll(false);
     }
   };
 
@@ -826,7 +932,7 @@ export function AdminUsersPanel({
                   {id: 'directory', label: `Users (${activeDirectoryCount})`},
                   {id: 'shops', label: 'Shops'},
                   {id: 'add', label: '+ Add User'},
-                  ...(currentUser.role === 'admin' ? [{id: 'ads' as const, label: 'Ads'}] : []),
+                  ...(currentUser.role === 'admin' ? [{id: 'ads' as const, label: 'Ads & Codes'}] : []),
                 ] as const
               ).map((t) => (
                 <button
@@ -1231,42 +1337,53 @@ export function AdminUsersPanel({
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  ['all', `All (${activeDirectoryCount})`],
-                  ...(pendingCount > 0 || filter === 'pending'
-                    ? ([['pending', `Pending (${pendingCount})`]] as Array<[FilterTab, string]>)
-                    : []),
-                  ...(recoveryCount > 0 || filter === 'recovery'
-                    ? ([['recovery', `Recovery (${recoveryCount})`]] as Array<[FilterTab, string]>)
-                    : []),
-                  ...(paymentCount > 0 || filter === 'payment'
-                    ? ([['payment', `Payment (${paymentCount})`]] as Array<[FilterTab, string]>)
-                    : []),
-                  ['approved', `Approved (${approvedCount})`],
-                  ...(rejectedCount > 0 || filter === 'rejected'
-                    ? ([['rejected', `Rejected (${rejectedCount})`]] as Array<[FilterTab, string]>)
-                    : []),
-                  ['suspended', `Suspended (${suspendedCount})`],
-                ] as Array<[FilterTab, string]>
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => {
-                    setFilter(key);
-                    setUserPage(0);
-                  }}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
-                    filter === key
-                      ? 'bg-[#C8161D] text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ['all', `All (${activeDirectoryCount})`],
+                    ...(pendingCount > 0 || filter === 'pending'
+                      ? ([['pending', `Pending (${pendingCount})`]] as Array<[FilterTab, string]>)
+                      : []),
+                    ...(recoveryCount > 0 || filter === 'recovery'
+                      ? ([['recovery', `Recovery (${recoveryCount})`]] as Array<[FilterTab, string]>)
+                      : []),
+                    ...(paymentCount > 0 || filter === 'payment'
+                      ? ([['payment', `Payment (${paymentCount})`]] as Array<[FilterTab, string]>)
+                      : []),
+                    ['approved', `Approved (${approvedCount})`],
+                    ...(rejectedCount > 0 || filter === 'rejected'
+                      ? ([['rejected', `Rejected (${rejectedCount})`]] as Array<[FilterTab, string]>)
+                      : []),
+                    ['suspended', `Suspended (${suspendedCount})`],
+                  ] as Array<[FilterTab, string]>
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => {
+                      setFilter(key);
+                      setUserPage(0);
+                    }}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
+                      filter === key
+                        ? 'bg-[#C8161D] text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={isRestoringAll}
+                onClick={() => void handleRestoreAllAccess()}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-extrabold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
+              >
+                <UserCheck className="h-3.5 w-3.5" />
+                <span>{isRestoringAll ? 'Restoring...' : 'Restore Access & Continue Trials'}</span>
+              </button>
             </div>
           </div>
 
@@ -1444,14 +1561,16 @@ export function AdminUsersPanel({
                         )}
 
                       {u.role !== 'admin' &&
-                        (u.subscriptionStatus === 'expired' || u.isTrialExpired) && (
+                        (u.subscriptionStatus === 'trial' ||
+                          u.subscriptionStatus === 'expired' ||
+                          u.isTrialExpired) && (
                           <button
                             type="button"
-                            onClick={() => void handleSubscriptionAction(u, 'start_trial')}
+                            onClick={() => void handleSubscriptionAction(u, 'continue_trial')}
                             className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100"
                           >
                             <RotateCcw className="h-3.5 w-3.5" />
-                            <span>Trial Version</span>
+                            <span>Continue Trial (+30d)</span>
                           </button>
                         )}
 
@@ -1746,11 +1865,17 @@ export function AdminUsersPanel({
             <div className="flex items-center gap-2">
               <Megaphone className="h-4 w-4 text-[#C8161D]" />
               <div>
-                <h3 className="font-display text-sm font-bold text-slate-900 sm:text-base">
-                  Advertising Management
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-display text-sm font-bold text-slate-900 sm:text-base">
+                    Ads &amp; Codes Manager
+                  </h3>
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#C8161D]/25 bg-[#FDECEC] px-2 py-0.5 text-[11px] font-bold text-[#C8161D]">
+                    <Lock className="h-3 w-3" />
+                    <span>Admin Only</span>
+                  </span>
+                </div>
                 <p className="text-xs text-slate-500">
-                  Manage banner scripts and links shown directly below the top toolbar on all pages.
+                  Paste ad network scripts, HTML banners, or sponsor links below and run them live in the 1.5cm bar.
                 </p>
               </div>
             </div>
@@ -1806,18 +1931,38 @@ export function AdminUsersPanel({
                 </label>
                 <input
                   type="text"
-                  required
                   value={adName}
                   onChange={(e) => setAdName(e.target.value)}
-                  placeholder="e.g. Weekend Supplier Promo"
+                  placeholder="e.g. AdSense Top Banner (auto-named on Run Live)"
                   className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:outline-none"
                 />
               </div>
 
               <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Advertising URL / Link
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-slate-700">
+                    Advertising URL / Link
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteClipboard('link')}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                    >
+                      <ClipboardPaste className="h-3 w-3" />
+                      <span>Paste</span>
+                    </button>
+                    {adLinkUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setAdLinkUrl('')}
+                        className="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <input
                   type="url"
                   value={adLinkUrl}
@@ -1867,39 +2012,212 @@ export function AdminUsersPanel({
               </div>
 
               <div className="sm:col-span-2">
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Advertising Code / Script (Optional HTML / Embed)
-                </label>
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-slate-700">
+                    Advertising Code / Script (AdSense, Media.net, Adsterra, Monetag, HTML Banner)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                      {adCode.length.toLocaleString()} / 24,000
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteClipboard('code')}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                    >
+                      <ClipboardPaste className="h-3 w-3" />
+                      <span>Paste Code</span>
+                    </button>
+                    {adCode && (
+                      <button
+                        type="button"
+                        onClick={() => setAdCode('')}
+                        className="rounded-md px-1.5 py-0.5 text-[11px] font-bold text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <textarea
-                  rows={3}
+                  rows={6}
+                  maxLength={24000}
                   value={adCode}
                   onChange={(e) => setAdCode(e.target.value)}
-                  placeholder="Paste HTML banner markup or embed script (runs inside sandboxed frame)"
+                  placeholder={'Paste Google AdSense <ins class="adsbygoogle" ...> unit or third-party HTML/script banner code (recommended slim heights: 320x50, 468x60, or responsive horizontal).'}
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
                 />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Google AdSense <code className="rounded bg-slate-200/70 px-1">data-ad-client</code> +{' '}
+                  <code className="rounded bg-slate-200/70 px-1">data-ad-slot</code> tags run natively in the main page for full revenue fill; other ad network HTML/scripts run safely in a sandboxed frame.
+                </p>
+
+                {/* Live 1.5cm Preview */}
+                {(() => {
+                  const trimmedCode = adCode.trim();
+                  const parsedAdSense = trimmedCode ? parseAdSenseUnit(trimmedCode) : null;
+                  const safeLink = sanitizeHttpUrl(adLinkUrl);
+                  if (!trimmedCode && !safeLink) return null;
+                  return (
+                    <div className="mt-2.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold tracking-wide text-slate-600 uppercase">
+                          Preview (1.5cm Height)
+                        </span>
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          {parsedAdSense
+                            ? 'Native AdSense Detected'
+                            : trimmedCode
+                              ? 'Sandboxed Frame'
+                              : 'Sponsor Link Banner'}
+                        </span>
+                      </div>
+                      {parsedAdSense ? (
+                        <div className="flex h-[1.5cm] max-h-[1.5cm] items-center justify-between overflow-hidden rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-xs text-emerald-900">
+                          <span className="truncate font-bold">
+                            AdSense Ready: {parsedAdSense.client} / Slot {parsedAdSense.slot}
+                          </span>
+                          <span className="shrink-0 font-mono text-[11px] text-emerald-700">
+                            {parsedAdSense.format}
+                          </span>
+                        </div>
+                      ) : trimmedCode ? (
+                        <div className="h-[1.5cm] max-h-[1.5cm] w-full overflow-hidden rounded-xl border border-slate-300 bg-white">
+                          <iframe
+                            title="Advertisement code preview"
+                            srcDoc={buildSandboxedAdDoc(trimmedCode)}
+                            sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full border-0"
+                          />
+                        </div>
+                      ) : (
+                        <a
+                          href={safeLink}
+                          target="_blank"
+                          rel="noopener noreferrer nofollow sponsored"
+                          className="flex h-[1.5cm] max-h-[1.5cm] w-full items-center justify-between gap-2 overflow-hidden rounded-xl border border-sky-200 bg-sky-50 px-3 text-xs font-bold text-[#0B4A8A] hover:bg-sky-100"
+                        >
+                          <span className="truncate">{adName.trim() || safeLink}</span>
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                        </a>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isSavingAd}
+                onClick={() => void saveAd(true)}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-[#0F8A4B] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#0B6938] disabled:opacity-60"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>{isSavingAd ? 'Saving...' : 'Save & Run Live'}</span>
+              </button>
               <button
                 type="submit"
                 disabled={isSavingAd}
                 className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#a91218] disabled:opacity-60"
               >
                 <Plus className="h-4 w-4" />
-                <span>{isSavingAd ? 'Saving...' : editingAdId ? 'Update Advertisement' : 'Save Advertisement'}</span>
+                <span>{isSavingAd ? 'Saving...' : editingAdId ? 'Update Advertisement' : 'Save Draft / Status'}</span>
               </button>
-              {editingAdId && (
+              {(editingAdId || adCode || adLinkUrl || adName) && (
                 <button
                   type="button"
                   onClick={resetAdForm}
                   className="inline-flex min-h-10 items-center rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
                 >
-                  Cancel
+                  {editingAdId ? 'Cancel' : 'Reset'}
                 </button>
               )}
             </div>
           </form>
+
+          {/* Monetization & Ad Network Resources */}
+          <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 md:grid-cols-2">
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-extrabold tracking-wide text-slate-800 uppercase">
+                  ads.txt Verification &amp; Placement
+                </h4>
+                <a
+                  href="/ads.txt"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0B63B8] hover:underline"
+                >
+                  <span>Open /ads.txt</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5">
+                <code className="truncate font-mono text-[11px] text-slate-700">
+                  google.com, pub-5247538242500655, DIRECT, f08c47fec0942fa0
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText('google.com, pub-5247538242500655, DIRECT, f08c47fec0942fa0')
+                      .then(() => {
+                        setCopiedAdsTxt(true);
+                        window.setTimeout(() => setCopiedAdsTxt(false), 2000);
+                      })
+                      .catch(() => {});
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  {copiedAdsTxt ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                  <span>{copiedAdsTxt ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <ul className="space-y-1 text-[11px] text-slate-600">
+                <li>
+                  <strong className="text-slate-800">Ad space height:</strong> 1.5cm strip below the top toolbar on all screens.
+                </li>
+                <li>
+                  <strong className="text-slate-800">Best banner formats:</strong> 320×50 mobile leaderboard, 468×60 banner, or responsive horizontal AdSense units.
+                </li>
+                <li>
+                  <strong className="text-slate-800">Rotation:</strong> Multiple active ads rotate automatically every 8–10 seconds.
+                </li>
+              </ul>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
+              <h4 className="text-xs font-extrabold tracking-wide text-slate-800 uppercase">
+                Supported Ad Networks (Get Ad Codes)
+              </h4>
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                {[
+                  {name: 'Google AdSense', note: 'Auto/horizontal display', url: 'https://www.google.com/adsense/'},
+                  {name: 'Media.net', note: 'Contextual display tags', url: 'https://www.media.net/'},
+                  {name: 'Ezoic', note: 'Programmatic banners', url: 'https://www.ezoic.com/'},
+                  {name: 'Adsterra', note: '320×50 / 468×60 banners', url: 'https://adsterra.com/'},
+                  {name: 'Monetag', note: 'Lightweight mobile strips', url: 'https://monetag.com/'},
+                ].map((net) => (
+                  <a
+                    key={net.name}
+                    href={net.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-left hover:border-[#0B63B8] hover:bg-[#EEF6FF]"
+                  >
+                    <div className="min-w-0">
+                      <span className="block truncate text-xs font-bold text-slate-900">{net.name}</span>
+                      <span className="block truncate text-[10px] text-slate-500">{net.note}</span>
+                    </div>
+                    <ExternalLink className="h-3 w-3 shrink-0 text-[#0B63B8]" />
+                  </a>
+                ))}
+              </div>
+            </div>
+          </div>
 
           {/* Existing Advertisements */}
           {isLoadingAds && adsList.length === 0 ? (

@@ -82,7 +82,7 @@
   animation: ad-slide-in-left 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-/* Lock assigned ad area height to 1.5cm while allowing AdSense to measure its slot cleanly */
+/* Lock assigned ad strip height to 1.5cm while allowing AdSense to measure its slot cleanly */
 .demaadi-ads-slot {
   height: 1.5cm !important;
   max-height: 1.5cm !important;

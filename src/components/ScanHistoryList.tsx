@@ -54,17 +54,20 @@ function formatTime(iso: string): string {
   }
 }
 
-function formatDateTime(iso: string | null): string {
+function formatGmtDateTime(iso: string | null): string {
   if (!iso) return 'Not synced yet';
   try {
-    return new Date(iso).toLocaleString([], {
+    const formatted = new Date(iso).toLocaleString('en-GB', {
+      timeZone: 'UTC',
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
+      hour12: false,
     });
+    return `${formatted} GMT`;
   } catch {
-    return iso;
+    return `${iso} GMT`;
   }
 }
 
@@ -378,7 +381,7 @@ export function ScanHistoryList({
             <p className="truncate">
               Last daily sync:{' '}
               <span className="font-medium text-slate-700">
-                {formatDateTime(dbStats?.lastDailySyncAt || null)}
+                {formatGmtDateTime(dbStats?.lastDailySyncAt || null)}
               </span>
               {dbStats?.lastSyncSummary ? ` · ${dbStats.lastSyncSummary}` : ''}
             </p>
@@ -394,6 +397,13 @@ export function ScanHistoryList({
                 : dailySyncStatus?.lastSyncAt && processedCount > 0
                   ? 100
                   : 0;
+              const syncedToday = Boolean(dailySyncStatus?.syncedToday);
+              const triggerLabel =
+                dailySyncStatus?.lastTriggerSource === 'manual'
+                  ? `Manual${dailySyncStatus.lastTriggerBy ? ` (${dailySyncStatus.lastTriggerBy})` : ''}`
+                  : dailySyncStatus?.lastTriggerSource === 'scheduled'
+                    ? 'Auto 00:00 GMT'
+                    : null;
               const phaseLabel = isActive
                 ? live?.phase === 'loading'
                   ? 'Preparing catalog items…'
@@ -402,9 +412,11 @@ export function ScanHistoryList({
                     : live?.phase === 'scanning' && live.totalCount > 0
                       ? `Scanning ${live.processedCount.toLocaleString()} / ${live.totalCount.toLocaleString()} (${pct}%)`
                       : 'Running now…'
-                : dailySyncStatus?.schedulerActive
-                  ? `Active (${dailySyncStatus.scheduleTime} GMT)`
-                  : 'Scheduled daily 00:00 GMT';
+                : syncedToday
+                  ? 'Done today (GMT)'
+                  : dailySyncStatus?.schedulerActive
+                    ? 'Due after 00:00 GMT'
+                    : 'Once daily after 00:00 GMT';
               const displayChecked = live?.processedCount ?? dailySyncStatus?.checkedCount ?? 0;
               const displayPrice = live?.priceChangeCount ?? dailySyncStatus?.priceChangeCount ?? 0;
               const displayPromo = live?.promoChangeCount ?? dailySyncStatus?.promoChangeCount ?? 0;
@@ -418,23 +430,25 @@ export function ScanHistoryList({
               return (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-slate-800">
                       <Clock className={`h-3.5 w-3.5 ${isActive ? 'animate-pulse text-[#0B63B8]' : 'text-[#1A73E8]'}`} />
-                      <span>Daily 00:00 Auto-Sync</span>
+                      <span>Daily Sync (Once after 00:00 GMT)</span>
                       <span aria-hidden="true" className="text-slate-300">·</span>
                       <span
                         className={`font-semibold ${
                           isActive
                             ? 'text-[#0B63B8]'
-                            : dailySyncStatus?.schedulerActive
+                            : syncedToday
                               ? 'text-emerald-700'
-                              : 'text-slate-500'
+                              : dailySyncStatus?.schedulerActive
+                                ? 'text-amber-700'
+                                : 'text-slate-500'
                         }`}
                       >
                         {phaseLabel}
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {isActive && live?.currentItemCode && (
                         <span className="font-mono text-[11px] font-semibold text-[#0B63B8] tabular-nums">
                           #{live.currentItemCode}
@@ -442,11 +456,28 @@ export function ScanHistoryList({
                       )}
                       {dailySyncStatus?.nextScheduledSyncAt && (
                         <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-                          Next: {formatDateTime(dailySyncStatus.nextScheduledSyncAt)}
+                          Next: {formatGmtDateTime(dailySyncStatus.nextScheduledSyncAt)}
                         </span>
+                      )}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={isActive || !isOnline}
+                          onClick={onSyncNow}
+                          data-testid="daily-sync-manual-trigger"
+                          className="inline-flex min-h-8 items-center gap-1.5 rounded-xl bg-[#0B63B8] px-3 py-1 text-[11px] font-bold text-white transition-colors hover:bg-[#094e91] disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${isActive ? 'animate-spin' : ''}`} />
+                          <span>{isActive ? 'Syncing…' : 'Run Manual Sync'}</span>
+                        </button>
                       )}
                     </div>
                   </div>
+                  {triggerLabel && !isActive && (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Last run: <span className="font-semibold text-slate-700">{formatGmtDateTime(dailySyncStatus?.lastSyncAt ?? null)}</span> · Source: <span className="font-semibold text-slate-700">{triggerLabel}</span>
+                    </p>
+                  )}
 
                   {/* Real-time progress bar */}
                   <div className="mt-2 space-y-1">
@@ -552,7 +583,7 @@ export function ScanHistoryList({
                   )}
                   {dailySyncStatus?.lastSyncSummary && !isActive && (
                     <p className="mt-1 text-[11px] text-slate-500">
-                      {formatDateTime(dailySyncStatus.lastSyncAt)} · {dailySyncStatus.lastSyncSummary}
+                      {formatGmtDateTime(dailySyncStatus.lastSyncAt)} · {dailySyncStatus.lastSyncSummary}
                     </p>
                   )}
                 </>

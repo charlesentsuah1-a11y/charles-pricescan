@@ -1,15 +1,11 @@
 import {type CSSProperties, type FormEvent, Suspense, lazy, useCallback, useEffect, useRef, useState} from 'react';
 import {
   ArrowLeft,
-  BarChart3,
   Bell,
   CheckCircle2,
   Database,
-  Eye,
-  Folder,
   LogOut,
   Maximize2,
-  MessageSquare,
   Minimize2,
   Minus,
   Plus,
@@ -115,6 +111,7 @@ import {
   triggerServerDailySync,
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
+import {getMonitorDateString} from './utils/pricePromoMonitor.ts';
 import type {
   AppVersionManifest,
   AuthMessageResponse,
@@ -648,7 +645,7 @@ export default function App() {
         return;
       }
 
-      const today = getTodayDateString();
+      const today = getMonitorDateString();
       try {
         const currentStats = await getDatabaseStats();
         if (!force && currentStats.lastDailySyncDate === today) {
@@ -1038,8 +1035,10 @@ export default function App() {
 
     void syncAdminPendingStatus();
     const intervalId = window.setInterval(() => {
-      void syncAdminPendingStatus();
-    }, 30000);
+      if (document.visibilityState === 'visible') {
+        void syncAdminPendingStatus();
+      }
+    }, 120_000);
     return () => {
       active = false;
       window.clearInterval(intervalId);
@@ -1096,7 +1095,7 @@ export default function App() {
         if (
           navigator.onLine &&
           authTokenRef.current &&
-          initialStats.lastDailySyncDate !== getTodayDateString()
+          initialStats.lastDailySyncDate !== getMonitorDateString()
         ) {
           await triggerDailySyncIfDue(false);
         }
@@ -1138,7 +1137,7 @@ export default function App() {
     };
   }, [isApprovedSession, activePanel, isOnline]);
 
-  // Client-side daily 00:00:05 GMT auto-sync scheduler (keeps open devices updated with price/promo changes)
+  // Client-side daily 00:00:05 GMT auto-sync scheduler (strictly once per GMT day, never forces duplicates)
   useEffect(() => {
     if (!isApprovedSession) {
       return;
@@ -1146,27 +1145,42 @@ export default function App() {
     let cancelled = false;
     let timerId: number | null = null;
 
-    const getMsUntilNextMidnightUtc = (): number => {
+    const getNextMidnightUtcTarget = (): {targetMs: number; delayMs: number} => {
       const now = new Date();
-      const next = new Date(
-        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 5, 0),
+      const targetMs = Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate() + 1,
+        0,
+        0,
+        5,
+        0,
       );
-      return Math.max(5000, next.getTime() - now.getTime());
+      return {targetMs, delayMs: Math.max(5000, targetMs - now.getTime())};
+    };
+
+    const runScheduledTick = (targetMs: number) => {
+      if (cancelled) return;
+      const remainingMs = targetMs - Date.now();
+      // Guard against browser timer firing slightly before 00:00:00 GMT
+      if (remainingMs > 1000) {
+        timerId = window.setTimeout(() => runScheduledTick(targetMs), remainingMs + 1000);
+        return;
+      }
+      setTodayDateStr(getLocalDateString());
+      if (navigator.onLine && authTokenRef.current) {
+        void triggerServerDailySync({force: false}).then((status) => {
+          if (!cancelled && status) setDailySyncStatus(status);
+        });
+        void triggerDailySyncIfDue(false);
+      }
+      schedule();
     };
 
     const schedule = () => {
       if (cancelled) return;
-      timerId = window.setTimeout(() => {
-        if (cancelled) return;
-        setTodayDateStr(getLocalDateString());
-        if (navigator.onLine && authTokenRef.current) {
-          void triggerServerDailySync().then((status) => {
-            if (!cancelled && status) setDailySyncStatus(status);
-          });
-          void triggerDailySyncIfDue(true);
-        }
-        schedule();
-      }, getMsUntilNextMidnightUtc());
+      const {targetMs, delayMs} = getNextMidnightUtcTarget();
+      timerId = window.setTimeout(() => runScheduledTick(targetMs), delayMs);
     };
 
     if (isOnline && authTokenRef.current) {
@@ -1258,6 +1272,11 @@ export default function App() {
           void refreshReceiptSummary();
         });
         void syncAppUsageWithServer(true);
+        if (authTokenRef.current) {
+          void fetchDailySyncStatus().then((status) => {
+            if (status) setDailySyncStatus(status);
+          });
+        }
         void triggerDailySyncIfDue(false);
       }
     };
@@ -1413,7 +1432,7 @@ export default function App() {
     }
     setIsSyncing(true);
     try {
-      const serverStatus = await triggerServerDailySync();
+      const serverStatus = await triggerServerDailySync({force: true});
       if (serverStatus) {
         setDailySyncStatus(serverStatus);
       }
@@ -1698,12 +1717,24 @@ export default function App() {
   // Enforce full-screen access gate until signed in
   if (!isApprovedSession || !currentUser) {
     return (
-      <AuthGate
-        authStatus={authStatus}
-        isOnline={isOnline}
-        externalNotice={authNotice}
-        onAuthenticated={handleAuthenticated}
-      />
+      <div className="flex min-h-screen-safe flex-col bg-white">
+        <div className="flex-1">
+          <AuthGate
+            authStatus={authStatus}
+            isOnline={isOnline}
+            externalNotice={authNotice}
+            onAuthenticated={handleAuthenticated}
+          />
+        </div>
+        <footer
+          aria-label="Application creator"
+          className="shrink-0 w-full overflow-hidden border-t border-slate-200/90 bg-white px-2 py-1.5 text-center pb-safe"
+        >
+          <p className="whitespace-nowrap font-sans text-[clamp(11px,3.55vw,22px)] font-bold leading-tight tracking-normal text-slate-700">
+            Created By Mr. CAKE
+          </p>
+        </footer>
+      </div>
     );
   }
 
@@ -1711,44 +1742,56 @@ export default function App() {
   // or show the voluntary Subscription Renewal screen when requested from Dashboard
   if (effectiveMomoUser && momoEvaluation && (momoEvaluation.locked || showSubscriptionPage)) {
     return (
-      <SubscriptionLockScreen
-        user={effectiveMomoUser}
-        evaluation={momoEvaluation}
-        authToken={authToken}
-        accountIdentifier={currentUser.username || currentUser.email || currentUser.phoneNumber}
-        authPassword={lastAuthPasswordRef.current}
-        isVoluntaryRenew={!momoEvaluation.locked && showSubscriptionPage}
-        onBackToDashboard={
-          !momoEvaluation.locked
-            ? () => {
-                setShowSubscriptionPage(false);
-              }
-            : undefined
-        }
-        onSubscriptionActivated={(updatedUser, successMessage) => {
-          const today = getLocalDateString();
-          setTodayDateStr(today);
-          setMomoUser(updatedUser);
-          const updatedAuth: AuthUser = {
-            ...currentUser,
-            subscriptionStatus: 'active',
-            isTrialExpired: false,
-            subscriptionStartDate: updatedUser.subscriptionStartDate,
-            subscriptionEndDate: updatedUser.subscriptionEndDate,
-            subscriptionActivatedAt: updatedUser.subscriptionStartDate || undefined,
-            momoPaymentNumber: updatedUser.momoPaymentNumber,
-            momoNetwork: updatedUser.momoNetwork,
-            paystackReference: updatedUser.paystackReference,
-            updatedAt: updatedUser.updatedAt,
-          };
-          setCurrentUser(updatedAuth);
-          void saveOnlineAuthSession(updatedAuth, lastAuthPasswordRef.current || undefined);
-          setShowSubscriptionPage(false);
-          setSubscriptionNotice(successMessage);
-          setActivePanel('home');
-        }}
-        onSignOut={() => void handleLogout()}
-      />
+      <div className="flex min-h-screen-safe flex-col bg-white">
+        <div className="flex-1">
+          <SubscriptionLockScreen
+            user={effectiveMomoUser}
+            evaluation={momoEvaluation}
+            authToken={authToken}
+            accountIdentifier={currentUser.username || currentUser.email || currentUser.phoneNumber}
+            authPassword={lastAuthPasswordRef.current}
+            isVoluntaryRenew={!momoEvaluation.locked && showSubscriptionPage}
+            onBackToDashboard={
+              !momoEvaluation.locked
+                ? () => {
+                    setShowSubscriptionPage(false);
+                  }
+                : undefined
+            }
+            onSubscriptionActivated={(updatedUser, successMessage) => {
+              const today = getLocalDateString();
+              setTodayDateStr(today);
+              setMomoUser(updatedUser);
+              const updatedAuth: AuthUser = {
+                ...currentUser,
+                subscriptionStatus: 'active',
+                isTrialExpired: false,
+                subscriptionStartDate: updatedUser.subscriptionStartDate,
+                subscriptionEndDate: updatedUser.subscriptionEndDate,
+                subscriptionActivatedAt: updatedUser.subscriptionStartDate || undefined,
+                momoPaymentNumber: updatedUser.momoPaymentNumber,
+                momoNetwork: updatedUser.momoNetwork,
+                paystackReference: updatedUser.paystackReference,
+                updatedAt: updatedUser.updatedAt,
+              };
+              setCurrentUser(updatedAuth);
+              void saveOnlineAuthSession(updatedAuth, lastAuthPasswordRef.current || undefined);
+              setShowSubscriptionPage(false);
+              setSubscriptionNotice(successMessage);
+              setActivePanel('home');
+            }}
+            onSignOut={() => void handleLogout()}
+          />
+        </div>
+        <footer
+          aria-label="Application creator"
+          className="shrink-0 w-full overflow-hidden border-t border-slate-200/90 bg-white px-2 py-1.5 text-center pb-safe"
+        >
+          <p className="whitespace-nowrap font-sans text-[clamp(11px,3.55vw,22px)] font-bold leading-tight tracking-normal text-slate-700">
+            Created By Mr. CAKE
+          </p>
+        </footer>
+      </div>
     );
   }
 
@@ -2190,8 +2233,8 @@ export default function App() {
               />
               <span className="truncate font-semibold text-slate-800">
                 {dailySyncStatus.lastSyncAt
-                  ? `Daily sync: ${dailySyncStatus.checkedCount.toLocaleString()} scanned`
-                  : `Daily 00:00 sync scheduled`}
+                  ? `${dailySyncStatus.syncedToday ? 'Synced today (GMT)' : 'Daily sync'}: ${dailySyncStatus.checkedCount.toLocaleString()} scanned`
+                  : `Daily 00:00 GMT sync scheduled`}
               </span>
               {dailySyncStatus.lastSyncAt && (
                 <span className="hidden truncate font-mono text-[10px] text-slate-500 sm:inline">
@@ -2543,59 +2586,15 @@ export default function App() {
         </Suspense>
       </main>
 
-      {/* Clean White 5-Icon Bottom Navigation Bar */}
-      <nav
-        aria-label="Primary navigation"
-        className="sticky bottom-0 z-30 shrink-0 border-t border-[#E0E2E7] bg-white pb-safe"
+      {/* Static single-line creator signature visible across all views */}
+      <footer
+        aria-label="Application creator"
+        className="shrink-0 w-full overflow-hidden border-t border-slate-200/90 bg-white px-2 py-1.5 text-center pb-safe"
       >
-        <div className="mx-auto grid h-12 max-w-6xl grid-cols-5 items-stretch">
-          {(
-            [
-              {id: 'scanner', label: 'Stock Lookup', Icon: MessageSquare},
-              {id: 'home', label: 'Overview', Icon: Eye},
-              {id: 'receiving', label: 'Receiving', Icon: Folder},
-              {id: 'database', label: 'Database', Icon: Database},
-              {id: 'reports', label: 'Reports', Icon: BarChart3},
-            ] as const
-          ).map(({id, label, Icon}) => {
-            const isActive =
-              activePanel === id ||
-              (id === 'home' && (activePanel === 'profile' || activePanel === 'admin'));
-            return (
-              <button
-                key={id}
-                type="button"
-                aria-label={label}
-                aria-current={isActive ? 'page' : undefined}
-                title={label}
-                onClick={() => {
-                  setIsScanning(false);
-                  if (id === 'reports') {
-                    setReportInitialTab('register');
-                    setReportPreset('all');
-                    setReportPresetNonce((n) => n + 1);
-                  }
-                  setActivePanel(id);
-                }}
-                className="relative flex h-full w-full items-center justify-center transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#1A73E8]"
-              >
-                {isActive && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute top-0 left-1/2 h-[2.5px] w-12 -translate-x-1/2 rounded-full bg-[#1A73E8]"
-                  />
-                )}
-                <Icon
-                  className={`h-[22px] w-[22px] transition-colors ${
-                    isActive ? 'text-[#1A73E8]' : 'text-[#5F6368]'
-                  }`}
-                  strokeWidth={1.7}
-                />
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+        <p className="whitespace-nowrap font-sans text-[clamp(11px,3.55vw,22px)] font-bold leading-tight tracking-normal text-slate-700">
+          Created By Mr. CAKE
+        </p>
+      </footer>
 
       {showUserGuide && (
         <Suspense fallback={null}>

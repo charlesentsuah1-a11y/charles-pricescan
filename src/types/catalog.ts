@@ -202,6 +202,10 @@ export interface DailySyncStatusResponse {
   lastSyncDate: string | null;
   lastSyncAt: string | null;
   lastSyncSummary: string | null;
+  currentGmtDate?: string;
+  syncedToday?: boolean;
+  lastTriggerSource?: 'scheduled' | 'manual' | null;
+  lastTriggerBy?: string | null;
   nextScheduledSyncAt: string;
   checkedCount: number;
   scannedCount?: number;
@@ -417,6 +421,7 @@ export type ExpiryRegisterTuple = [
   balanceQty: number,
   price: number,
   valueOfGoods: number,
+  itemCode?: string,
 ];
 
 export interface ExpiryRegisterDataset {
@@ -434,6 +439,7 @@ export interface ExpiryRegisterDataset {
 
 export interface ExpiryRegisterRecord {
   id: string;
+  itemCode?: string;
   store: string;
   zone: string;
   department: string;
