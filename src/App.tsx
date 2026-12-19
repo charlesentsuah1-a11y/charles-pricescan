@@ -2512,10 +2512,10 @@ export default function App() {
 
       {/* Main Content */}
       <main
-        className={`app-scaled-surface mx-auto flex w-full max-w-6xl flex-1 flex-col px-3 pt-2 sm:px-6 sm:py-4 ${
+        className={`app-scaled-surface mx-auto flex w-full flex-1 flex-col ${
           isViewportLocked
-            ? 'min-h-0 overflow-y-auto pb-4'
-            : 'overflow-visible pb-6'
+            ? 'min-h-0 max-w-none overflow-hidden p-0'
+            : 'max-w-6xl overflow-visible px-2.5 pt-2 pb-6 sm:px-6 sm:py-4'
         }`}
       >
         <Suspense
@@ -2526,7 +2526,7 @@ export default function App() {
           }
         >
           {activePanel === 'home' ? (
-            <div className="mx-auto w-full max-w-6xl">
+            <div className="flex h-full min-h-0 w-full max-w-none flex-1 flex-col">
               <LandingHome
                 user={currentUser}
                 isOnline={effectiveOnline}
