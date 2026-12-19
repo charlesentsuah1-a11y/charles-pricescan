@@ -185,6 +185,7 @@ export class FileBackedRedis {
     }
     let added = 0;
     for (const [fk, fv] of Object.entries(values)) {
+      if (fv === undefined) continue;
       if (!h.has(fk)) added += 1;
       h.set(fk, fv);
     }
@@ -335,6 +336,22 @@ export class FileBackedRedis {
     return removed;
   }
 
+  async ltrim(key: string, start: number, stop: number): Promise<string> {
+    this.pruneIfExpired(key);
+    const list = this.lists.get(key);
+    if (!list || list.length === 0) return 'OK';
+    const len = list.length;
+    const s = start < 0 ? Math.max(0, len + start) : start;
+    const e = stop < 0 ? len + stop : Math.min(len - 1, stop);
+    if (s > e || s >= len) {
+      this.lists.set(key, []);
+    } else {
+      this.lists.set(key, list.slice(s, e + 1));
+    }
+    this.scheduleFlush();
+    return 'OK';
+  }
+
   pipeline() {
     const ops: Array<() => Promise<unknown>> = [];
     const self = this;
@@ -349,6 +366,18 @@ export class FileBackedRedis {
       },
       del: (...k: string[]) => {
         ops.push(() => self.del(...k));
+        return chain;
+      },
+      exists: (...k: string[]) => {
+        ops.push(() => self.exists(...k));
+        return chain;
+      },
+      expire: (k: string, seconds: number) => {
+        ops.push(() => self.expire(k, seconds));
+        return chain;
+      },
+      incr: (k: string) => {
+        ops.push(() => self.incr(k));
         return chain;
       },
       hget: (k: string, f: string) => {
@@ -371,6 +400,10 @@ export class FileBackedRedis {
         ops.push(() => self.hlen(k));
         return chain;
       },
+      hexists: (k: string, f: string) => {
+        ops.push(() => self.hexists(k, f));
+        return chain;
+      },
       hincrby: (k: string, f: string, inc: number) => {
         ops.push(() => self.hincrby(k, f, inc));
         return chain;
@@ -383,6 +416,14 @@ export class FileBackedRedis {
         ops.push(() => self.srem(k, ...m));
         return chain;
       },
+      smembers: (k: string) => {
+        ops.push(() => self.smembers(k));
+        return chain;
+      },
+      scard: (k: string) => {
+        ops.push(() => self.scard(k));
+        return chain;
+      },
       lpush: (k: string, ...e: unknown[]) => {
         ops.push(() => self.lpush(k, ...e));
         return chain;
@@ -391,8 +432,20 @@ export class FileBackedRedis {
         ops.push(() => self.rpush(k, ...e));
         return chain;
       },
+      lpop: (k: string) => {
+        ops.push(() => self.lpop(k));
+        return chain;
+      },
+      lrange: (k: string, start: number, stop: number) => {
+        ops.push(() => self.lrange(k, start, stop));
+        return chain;
+      },
       lrem: (k: string, c: number, e: unknown) => {
         ops.push(() => self.lrem(k, c, e));
+        return chain;
+      },
+      ltrim: (k: string, start: number, stop: number) => {
+        ops.push(() => self.ltrim(k, start, stop));
         return chain;
       },
       exec: async <T extends unknown[] = unknown[]>(): Promise<T> => {

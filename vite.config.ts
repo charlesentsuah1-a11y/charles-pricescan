@@ -7,9 +7,17 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 const rootDir = import.meta.dirname ?? path.dirname(fileURLToPath(import.meta.url));
+const pkgJson = JSON.parse(fs.readFileSync(path.resolve(rootDir, 'package.json'), 'utf8')) as {
+  version?: string;
+};
+const appVersion = String(pkgJson.version || '2.5.0');
 
 export default defineConfig(() => {
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __APP_RELEASED_AT__: JSON.stringify(new Date().toISOString()),
+    },
     build: {
       cssTarget: ['chrome61', 'safari12', 'ios12', 'edge79', 'firefox60'],
       chunkSizeWarningLimit: 900,
@@ -34,7 +42,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [
           'apple-touch-icon.png',
           'demaadi-logo.png',
@@ -43,6 +51,7 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
           'default-catalog.json',
           'demaadi-user-guide.pdf',
+          'ads.txt',
         ],
         manifest: {
           id: '/',
@@ -81,12 +90,12 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json,pdf}'],
-          globIgnores: ['assets/aistudio/**', '**/assets/aistudio/**'],
+          globIgnores: ['assets/aistudio/**', '**/assets/aistudio/**', 'version.json'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          clientsClaim: true,
-          skipWaiting: true,
+          clientsClaim: false,
+          skipWaiting: false,
           cleanupOutdatedCaches: true,
-          navigateFallbackDenylist: [/^\/api\//, /^\/health$/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/health$/, /^\/version\.json$/, /^\/ads\.txt$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

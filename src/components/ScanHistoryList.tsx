@@ -4,6 +4,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Database,
   FileSpreadsheet,
   Plus,
@@ -22,11 +23,18 @@ import {
   uploadExpiryRegisterCsv,
 } from '../db/catalogDb.ts';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
-import type {CatalogItem, DatabaseStats, ScanHistoryEntry} from '../types/catalog.ts';
+import type {
+  CatalogItem,
+  DailySyncStatusResponse,
+  DatabaseStats,
+  ScanHistoryEntry,
+} from '../types/catalog.ts';
 
 interface ScanHistoryListProps {
   entries: ScanHistoryEntry[];
   dbStats: DatabaseStats | null;
+  dailySyncStatus?: DailySyncStatusResponse | null;
+  isAdmin?: boolean;
   isSyncing: boolean;
   isOnline: boolean;
   onSyncNow: () => void;
@@ -63,6 +71,8 @@ function formatDateTime(iso: string | null): string {
 export function ScanHistoryList({
   entries,
   dbStats,
+  dailySyncStatus = null,
+  isAdmin = true,
   isSyncing,
   isOnline,
   onSyncNow,
@@ -241,15 +251,17 @@ export function ScanHistoryList({
           ))}
         </div>
 
-        <button
-          type="button"
-          disabled={isSyncing || !isOnline}
-          onClick={onSyncNow}
-          className="hidden min-h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap sm:inline-flex"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-          <span>{isSyncing ? 'Syncing...' : 'Sync Now'}</span>
-        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            disabled={isSyncing || !isOnline}
+            onClick={onSyncNow}
+            className="hidden min-h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap sm:inline-flex"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>{isSyncing ? 'Syncing...' : 'Sync Now'}</span>
+          </button>
+        )}
       </div>
 
       {activeTab === 'overview' && (
@@ -282,15 +294,17 @@ export function ScanHistoryList({
 
               <div className="flex flex-wrap items-center gap-2">
                 <PWAInstallButton />
-                <button
-                  type="button"
-                  disabled={isSyncing || !isOnline}
-                  onClick={onSyncNow}
-                  className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap sm:hidden"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>Sync</span>
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={isSyncing || !isOnline}
+                    onClick={onSyncNow}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap sm:hidden"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                    <span>Sync</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -369,6 +383,182 @@ export function ScanHistoryList({
               {dbStats?.lastSyncSummary ? ` · ${dbStats.lastSyncSummary}` : ''}
             </p>
           </div>
+          <div className="border-t border-slate-100 pt-3">
+            {(() => {
+              const live = dailySyncStatus?.running ? dailySyncStatus.progress : null;
+              const isActive = Boolean(dailySyncStatus?.running || isSyncing);
+              const totalCount = live?.totalCount ?? (dailySyncStatus?.scannedCount ?? dailySyncStatus?.checkedCount ?? 0);
+              const processedCount = live?.processedCount ?? (dailySyncStatus?.checkedCount ?? 0);
+              const pct = live
+                ? Math.min(100, Math.max(0, live.percent))
+                : dailySyncStatus?.lastSyncAt && processedCount > 0
+                  ? 100
+                  : 0;
+              const phaseLabel = isActive
+                ? live?.phase === 'loading'
+                  ? 'Preparing catalog items…'
+                  : live?.phase === 'saving'
+                    ? 'Saving verified updates…'
+                    : live?.phase === 'scanning' && live.totalCount > 0
+                      ? `Scanning ${live.processedCount.toLocaleString()} / ${live.totalCount.toLocaleString()} (${pct}%)`
+                      : 'Running now…'
+                : dailySyncStatus?.schedulerActive
+                  ? `Active (${dailySyncStatus.scheduleTime} GMT)`
+                  : 'Scheduled daily 00:00 GMT';
+              const displayChecked = live?.processedCount ?? dailySyncStatus?.checkedCount ?? 0;
+              const displayPrice = live?.priceChangeCount ?? dailySyncStatus?.priceChangeCount ?? 0;
+              const displayPromo = live?.promoChangeCount ?? dailySyncStatus?.promoChangeCount ?? 0;
+              const displayNewPromo = live?.newPromoCount ?? dailySyncStatus?.newPromoCount ?? 0;
+              const displayPromoUpd = live?.promoUpdatedCount ?? dailySyncStatus?.promoUpdatedCount ?? 0;
+              const displayEnded = live?.endedPromoCount ?? dailySyncStatus?.endedPromoCount ?? 0;
+              const displayUpdated = live?.updatedProductsCount ?? dailySyncStatus?.updatedProductsCount ?? 0;
+              const displayAttention = live?.attentionCount ?? dailySyncStatus?.attentionCount ?? 0;
+              const displayFailed = live?.failedCount ?? dailySyncStatus?.failedCount ?? 0;
+
+              return (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                      <Clock className={`h-3.5 w-3.5 ${isActive ? 'animate-pulse text-[#0B63B8]' : 'text-[#1A73E8]'}`} />
+                      <span>Daily 00:00 Auto-Sync</span>
+                      <span aria-hidden="true" className="text-slate-300">·</span>
+                      <span
+                        className={`font-semibold ${
+                          isActive
+                            ? 'text-[#0B63B8]'
+                            : dailySyncStatus?.schedulerActive
+                              ? 'text-emerald-700'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        {phaseLabel}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {isActive && live?.currentItemCode && (
+                        <span className="font-mono text-[11px] font-semibold text-[#0B63B8] tabular-nums">
+                          #{live.currentItemCode}
+                        </span>
+                      )}
+                      {dailySyncStatus?.nextScheduledSyncAt && (
+                        <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                          Next: {formatDateTime(dailySyncStatus.nextScheduledSyncAt)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Real-time progress bar */}
+                  <div className="mt-2 space-y-1">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
+                      <span>
+                        {isActive
+                          ? live?.phase === 'scanning' && totalCount > 0
+                            ? `Progress: ${processedCount.toLocaleString()} of ${totalCount.toLocaleString()} items`
+                            : phaseLabel
+                          : dailySyncStatus?.lastSyncAt
+                            ? `Last completed: ${processedCount.toLocaleString()} items scanned`
+                            : 'Waiting for first daily sync'}
+                      </span>
+                      <span className="font-mono font-bold text-slate-800 tabular-nums">
+                        {isActive && (!live || live.phase === 'loading') && totalCount === 0 ? '…' : `${pct}%`}
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label="Daily sync progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={pct}
+                      className="h-2 w-full overflow-hidden rounded-full bg-slate-100"
+                    >
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          displayFailed > 0
+                            ? 'bg-amber-500'
+                            : isActive
+                              ? 'bg-[#1A73E8] animate-pulse'
+                              : dailySyncStatus?.lastSyncAt
+                                ? 'bg-[#0F8A4B]'
+                                : 'bg-slate-300'
+                        }`}
+                        style={{
+                          width: `${isActive && (!live || live.phase === 'loading') && totalCount === 0 ? 15 : pct}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-3 gap-2.5 sm:grid-cols-9">
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">Scanned</p>
+                      <p className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                        {dailySyncStatus || isActive ? displayChecked.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">Price Chg</p>
+                      <p className="font-mono text-sm font-bold text-[#C8161D] tabular-nums">
+                        {dailySyncStatus || isActive ? displayPrice.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">Promo Price</p>
+                      <p className="font-mono text-sm font-bold text-[#B45309] tabular-nums">
+                        {dailySyncStatus || isActive ? displayPromo.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">New Promos</p>
+                      <p className="font-mono text-sm font-bold text-[#0F8A4B] tabular-nums">
+                        {dailySyncStatus || isActive ? displayNewPromo.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">Promo Upd</p>
+                      <p className="font-mono text-sm font-bold text-[#0B63B8] tabular-nums">
+                        {dailySyncStatus || isActive ? displayPromoUpd.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">Ended</p>
+                      <p className="font-mono text-sm font-bold text-slate-700 tabular-nums">
+                        {dailySyncStatus || isActive ? displayEnded.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">DB Updated</p>
+                      <p className="font-mono text-sm font-bold text-[#1A73E8] tabular-nums">
+                        {dailySyncStatus || isActive ? displayUpdated.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">Attention</p>
+                      <p className={`font-mono text-sm font-bold tabular-nums ${displayAttention > 0 ? 'text-amber-600' : 'text-slate-700'}`}>
+                        {dailySyncStatus || isActive ? displayAttention.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">Failed</p>
+                      <p className={`font-mono text-sm font-bold tabular-nums ${displayFailed > 0 ? 'text-[#C8161D]' : 'text-slate-700'}`}>
+                        {dailySyncStatus || isActive ? displayFailed.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                  </div>
+                  {dailySyncStatus?.syncRef && (
+                    <p className="mt-1.5 font-mono text-[10px] text-slate-400">
+                      Ref: {dailySyncStatus.syncRef}
+                    </p>
+                  )}
+                  {dailySyncStatus?.lastSyncSummary && !isActive && (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      {formatDateTime(dailySyncStatus.lastSyncAt)} · {dailySyncStatus.lastSyncSummary}
+                    </p>
+                  )}
+                </>
+              );
+            })()}
+          </div>
         </section>
       )}
 
@@ -388,22 +578,26 @@ export function ScanHistoryList({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <input
-                ref={expiryUploadRef}
-                type="file"
-                accept=".csv,.txt"
-                onChange={(e) => void handleUploadExpiryFile(e)}
-                className="hidden"
-              />
-              <button
-                type="button"
-                disabled={isUploadingExpiry || !isOnline}
-                onClick={() => expiryUploadRef.current?.click()}
-                className="inline-flex min-h-8 items-center gap-1.5 rounded-xl border border-[#C8161D]/30 bg-red-50 px-3 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-100 disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                <span>{isUploadingExpiry ? 'Uploading...' : 'Upload Expiry CSV'}</span>
-              </button>
+              {isAdmin && (
+                <>
+                  <input
+                    ref={expiryUploadRef}
+                    type="file"
+                    accept=".csv,.txt"
+                    onChange={(e) => void handleUploadExpiryFile(e)}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={isUploadingExpiry || !isOnline}
+                    onClick={() => expiryUploadRef.current?.click()}
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-xl border border-[#C8161D]/30 bg-red-50 px-3 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>{isUploadingExpiry ? 'Uploading...' : 'Upload Expiry CSV'}</span>
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"
@@ -467,7 +661,7 @@ export function ScanHistoryList({
               </p>
             </div>
             <div>
-              <p className="text-xs font-medium text-[#D97706]">Close ≤30d</p>
+              <p className="text-xs font-medium text-[#D97706]">Close ≤30 days</p>
               <p className="mt-0.5 font-mono text-lg font-bold text-[#D97706] tabular-nums">
                 {expirySummary ? expirySummary.summary.expiring30DaysCount.toLocaleString() : '—'}
               </p>

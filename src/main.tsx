@@ -97,7 +97,15 @@ try {
       const updateSW = registerSW({
         immediate: true,
         onNeedRefresh() {
-          void updateSW(true);
+          window.dispatchEvent(
+            new CustomEvent('demaadi:sw-update-available', {
+              detail: {
+                applyUpdate: () => {
+                  void updateSW(true);
+                },
+              },
+            }),
+          );
         },
         onRegisteredSW(_swUrl, registration) {
           if (!registration) {

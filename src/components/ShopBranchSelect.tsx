@@ -36,6 +36,9 @@ export function ShopBranchSelect({
   placeholder = 'Enter your store / branch name',
 }: ShopBranchSelectProps) {
   const allBranches = [...DEFAULT_STORE_BRANCHES, ...extraBranches];
+  const uniqueStoreCount = new Set(
+    allBranches.map((b) => b.trim().toLowerCase()).filter(Boolean),
+  ).size;
   const customDbBranches = getCustomBranchesList(extraBranches);
 
   const canonicalMatch =
@@ -65,7 +68,9 @@ export function ShopBranchSelect({
         className={`${selectHeightClass} w-full rounded-xl border border-slate-300 bg-slate-50 px-3 font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none`}
       >
         <option value="">
-          {required ? '-- Select your shop / branch (Required) --' : '-- Select shop / branch --'}
+          {required
+            ? `-- Select your shop / branch (${uniqueStoreCount} stores · Required) --`
+            : `-- Select shop / branch (${uniqueStoreCount} stores) --`}
         </option>
         {GHANA_STORE_BRANCH_GROUPS.map((group) => (
           <optgroup key={group.region} label={group.region}>

@@ -45,8 +45,60 @@
   animation: scan-sweep 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+/* Smooth ad banner scroll & slide-left transitions */
+@keyframes ad-scroll-left {
+  0% {
+    transform: translate3d(0%, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes ad-slide-in-left {
+  0% {
+    transform: translate3d(100%, 0, 0);
+    opacity: 0.2;
+  }
+  100% {
+    transform: translate3d(0%, 0, 0);
+    opacity: 1;
+  }
+}
+
+.animate-ad-scroll-left {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: ad-scroll-left 24s linear infinite;
+}
+
+.ad-marquee-container:hover .animate-ad-scroll-left,
+.ad-marquee-container:focus-within .animate-ad-scroll-left {
+  animation-play-state: paused;
+}
+
+.animate-ad-slide-in-left {
+  animation: ad-slide-in-left 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Lock assigned ad area height to 1.5cm while allowing AdSense to measure its slot cleanly */
+.demaadi-ads-slot {
+  height: 1.5cm !important;
+  max-height: 1.5cm !important;
+  overflow: hidden !important;
+}
+
+.demaadi-ads-slot ins.adsbygoogle {
+  display: block;
+  width: 100%;
+  min-width: 100%;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-scan-sweep {
+  .animate-scan-sweep,
+  .animate-ad-scroll-left,
+  .animate-ad-slide-in-left {
     animation: none;
   }
   html {
@@ -66,10 +118,10 @@
 }
 
 .viewfinder-height {
-  height: 19vh;
-  height: 19dvh;
-  min-height: 120px;
-  max-height: 25dvh;
+  height: 29vh;
+  height: 29dvh;
+  min-height: 195px;
+  max-height: 36dvh;
 }
 
 /* 2x default text scale across the app, dynamically controlled by settings (--app-text-scale) */
@@ -101,10 +153,10 @@
   }
 
   .viewfinder-height {
-    height: 30vh;
-    height: 30dvh;
-    min-height: 220px;
-    max-height: 340px;
+    height: 38vh;
+    height: 38dvh;
+    min-height: 280px;
+    max-height: 440px;
   }
 }
 

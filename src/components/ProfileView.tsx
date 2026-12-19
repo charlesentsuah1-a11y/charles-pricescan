@@ -19,6 +19,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
+import {CURRENT_APP_VERSION, compareSemver} from '../constants/appRelease.ts';
 import {getScopedShopReportsData} from '../db/catalogDb.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
 import {
@@ -29,6 +30,7 @@ import {
 } from '../utils/momoSubscription.ts';
 import {DEFAULT_TEXT_SCALE_INDEX, TEXT_SCALE_STEPS} from '../utils/textScale.ts';
 import type {
+  AppVersionManifest,
   AuthMessageResponse,
   AuthSessionResponse,
   AuthUser,
@@ -44,11 +46,13 @@ interface ProfileViewProps {
   envAdminOverride: boolean;
   defaultAdminUsername?: string;
   dbStats: DatabaseStats | null;
+  latestVersionManifest?: AppVersionManifest | null;
   scaleIndex: number;
   onScaleIndexChange: (nextIndex: number) => void;
   onUserUpdated: (user: AuthUser, nextToken?: string, updatedPassword?: string) => void;
   onSelectCode?: (code: string) => void;
   onOpenSubscription?: () => void;
+  onUpgradeApp?: () => void;
   onLogout: () => void;
 }
 
@@ -62,11 +66,13 @@ export function ProfileView({
   envAdminOverride,
   defaultAdminUsername,
   dbStats,
+  latestVersionManifest,
   scaleIndex,
   onScaleIndexChange,
   onUserUpdated,
   onSelectCode,
   onOpenSubscription,
+  onUpgradeApp,
   onLogout,
 }: ProfileViewProps) {
   const [activeTab, setActiveTab] = useState<ProfileTab>('account');
@@ -480,41 +486,85 @@ export function ProfileView({
           </div>
 
           {/* Subscription / Trial Access Plan */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
-            <div>
-              <p className="text-xs font-extrabold text-slate-500 uppercase">
-                Subscription Plan
-              </p>
-              <p className="mt-0.5 text-xs font-bold text-slate-900">
-                {user.subscriptionStatus === 'active' && user.subscriptionEndDate
-                  ? `Subscribed until ${formatReadableDate(user.subscriptionEndDate)}`
-                  : user.subscriptionStatus === 'trial'
-                    ? `30-Day Free Trial${
-                        typeof user.trialDaysRemaining === 'number'
-                          ? ` · ${user.trialDaysRemaining} ${user.trialDaysRemaining === 1 ? 'day' : 'days'} left`
-                          : ''
-                      }`
-                    : user.subscriptionStatus === 'expired'
-                      ? 'Subscription Payment Required'
-                      : 'Active Account'}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              {user.subscriptionStatus === 'trial' && (user.trialEndDate || user.trialExpiresAt) && (
-                <p className="font-mono text-xs font-semibold text-slate-600">
-                  Ends {formatReadableDate(user.trialEndDate || user.trialExpiresAt || '')}
-                </p>
-              )}
+          {user.subscriptionStatus === 'trial' ? (
+            <div className="flex flex-nowrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-[#FFF9E6] px-3 py-2 text-[#78350F]">
+              <span className="inline-flex h-8 min-w-0 items-center truncate text-xs font-extrabold sm:text-sm">
+                {typeof user.trialDaysRemaining === 'number'
+                  ? `Trial: ${user.trialDaysRemaining} ${
+                      user.trialDaysRemaining === 1 ? 'day' : 'days'
+                    } left`
+                  : 'Trial active'}
+              </span>
               {onOpenSubscription && (
                 <button
                   type="button"
                   onClick={onOpenSubscription}
-                  className="inline-flex min-h-8 items-center rounded-lg bg-[#0F8A4B] px-3 py-1 text-xs font-bold text-white hover:bg-[#0B6938]"
+                  className="inline-flex h-8 shrink-0 items-center justify-center rounded-lg bg-[#0F8A4B] px-3 text-xs font-extrabold text-white transition-colors hover:bg-[#0B6938] whitespace-nowrap"
                 >
-                  {user.subscriptionStatus === 'active' ? 'Renew Subscription' : 'Subscribe (10 GHS)'}
+                  Subscribe Now (10 GHS)
                 </button>
               )}
             </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
+              <div>
+                <p className="text-xs font-extrabold text-slate-500 uppercase">
+                  Subscription Plan
+                </p>
+                <p className="mt-0.5 text-xs font-bold text-slate-900">
+                  {user.subscriptionStatus === 'active' && user.subscriptionEndDate
+                    ? `Subscribed until ${formatReadableDate(user.subscriptionEndDate)}`
+                    : user.subscriptionStatus === 'expired'
+                      ? 'Subscription Payment Required'
+                      : 'Active Account'}
+                </p>
+              </div>
+              {onOpenSubscription && (
+                <button
+                  type="button"
+                  onClick={onOpenSubscription}
+                  className="inline-flex h-8 shrink-0 items-center justify-center rounded-lg bg-[#0F8A4B] px-3 text-xs font-bold text-white hover:bg-[#0B6938] whitespace-nowrap"
+                >
+                  {user.subscriptionStatus === 'active'
+                    ? 'Renew Subscription'
+                    : 'Subscribe Now (10 GHS)'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Application Installed & Latest Version */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-xs font-extrabold text-slate-500 uppercase">
+                Application Version
+              </p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-700">
+                <span>
+                  Installed:{' '}
+                  <strong className="font-mono font-bold text-slate-900">
+                    v{CURRENT_APP_VERSION}
+                  </strong>
+                </span>
+                <span>
+                  Latest:{' '}
+                  <strong className="font-mono font-bold text-slate-900">
+                    v{latestVersionManifest?.version || CURRENT_APP_VERSION}
+                  </strong>
+                </span>
+              </div>
+            </div>
+            {latestVersionManifest?.version &&
+              compareSemver(latestVersionManifest.version, CURRENT_APP_VERSION) > 0 &&
+              onUpgradeApp && (
+                <button
+                  type="button"
+                  onClick={onUpgradeApp}
+                  className="inline-flex min-h-8 items-center rounded-lg bg-[#0B63B8] px-3 py-1 text-xs font-bold text-white hover:bg-[#09529a]"
+                >
+                  Upgrade to v{latestVersionManifest.version}
+                </button>
+              )}
           </div>
 
           {/* Local App Storage + Mobile Sign Out */}

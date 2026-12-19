@@ -10,6 +10,7 @@ import {
   evaluateUserTrialAccess,
   getAppUsageSummary,
   getRedis,
+  getRedisBackendStatus,
   getScopedShopReports,
   getSessionEmail,
   getUserByEmail,
@@ -181,7 +182,7 @@ export function isTrustedOriginUrl(origin: string, req: Request): boolean {
   }
 }
 
-function verifyCookieMutationOrigin(req: Request): boolean {
+export function verifyCookieMutationOrigin(req: Request): boolean {
   const origin = req.headers.origin;
   if (origin) {
     return isTrustedOriginUrl(origin, req);
@@ -296,10 +297,16 @@ function getConfiguredAdminSpec(): {
   };
 }
 
+let adminEnsuredCache: {key: string; spec: ReturnType<typeof getConfiguredAdminSpec>; expiresAt: number} | null = null;
+
 async function ensureConfiguredAdminInRedis(): Promise<ReturnType<typeof getConfiguredAdminSpec>> {
   const spec = getConfiguredAdminSpec();
   if (!spec) {
     return null;
+  }
+  const cacheKey = `${getRedisBackendStatus()}|${spec.email}|${spec.username}`;
+  if (adminEnsuredCache && adminEnsuredCache.key === cacheKey && Date.now() < adminEnsuredCache.expiresAt) {
+    return adminEnsuredCache.spec;
   }
 
   const [existingByEmail, existingByUsername] = await Promise.all([
@@ -345,6 +352,11 @@ async function ensureConfiguredAdminInRedis(): Promise<ReturnType<typeof getConf
     });
   }
 
+  adminEnsuredCache = {
+    key: `${getRedisBackendStatus()}|${spec.email}|${spec.username}`,
+    spec,
+    expiresAt: Date.now() + 5 * 60_000,
+  };
   return spec;
 }
 

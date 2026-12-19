@@ -121,7 +121,7 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
     const rawPromo = body.promoPrice ?? body.promo_price;
     const promoPrice =
       rawPromo !== undefined && rawPromo !== null ? String(rawPromo).trim() : '';
-    const store = String(body.store || '').trim() || 'Melcom';
+    const store = String(body.store || '').trim() || 'Demaadi';
 
     await db
       .prepare(

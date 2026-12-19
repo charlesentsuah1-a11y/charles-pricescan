@@ -68,7 +68,7 @@ const GUIDE_STEPS: GuideStep[] = [
       'The home menu uses three clear colour shades so you can jump straight to the task you need.',
     bullets: [
       'Blue Tile — Stock Details: Check selling prices, promo prices, and shop/warehouse stock.',
-      'Amber Tile — Stock Receipt & Expiry date: Record deliveries and monitor Next 7d / Next 14d alerts.',
+      'Amber Tile — Stock Receipt & Expiry date: Record deliveries and monitor Next 7 days / Next 14 days alerts.',
       'Green Tile — Generate Report: Filter all 83,000+ expiry register lots and export PDF, Excel, or CSV.',
     ],
   },
@@ -110,7 +110,7 @@ const GUIDE_STEPS: GuideStep[] = [
       'Filter the company expiry register using any single filter or a combination of filters, then export to PDF, Excel, or CSV.',
     bullets: [
       'Combine Stores, Zones, Departments, Groups, Sub Groups, and Sort Order in any combination.',
-      'Use quick buttons (Expired, 1 Day, 7d, 14d, 30d, This Month) or exact date filters.',
+      'Use quick buttons (Expired, 1 Day, 7 days, 14 days, 30 days, This Month) or exact date filters.',
       'Tap PDF, Excel, or CSV at the top to save or print the filtered report.',
     ],
   },
@@ -125,7 +125,7 @@ const GUIDE_STEPS: GuideStep[] = [
     bullets: [
       'Switch to Store Expiry or Stock Receipts tabs at the top of Generate Report.',
       'Filter and combine Stores, Zones, Departments, Groups, Sub Groups, and Sort Order.',
-      'Review Total Cartons, Total Qty, Expired Qty, and Close <=30d totals, or export PDF / Excel / CSV.',
+      'Review Total Cartons, Total Qty, Expired Qty, and Close <=30 days totals, or export PDF / Excel / CSV.',
     ],
   },
   {

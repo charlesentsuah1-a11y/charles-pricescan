@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS products (
   department TEXT,
   pack_size TEXT,
   type TEXT,
-  store_branch TEXT DEFAULT 'Melcom',
+  store_branch TEXT DEFAULT 'Demaadi',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -66,8 +66,10 @@ CREATE TABLE IF NOT EXISTS prices (
   barcode TEXT,
   selling_price TEXT NOT NULL DEFAULT '',
   promo_price TEXT DEFAULT '',
+  promo_start_date TEXT DEFAULT '',
+  promo_end_date TEXT DEFAULT '',
   currency TEXT NOT NULL DEFAULT 'GHS',
-  store TEXT NOT NULL DEFAULT 'Melcom',
+  store TEXT NOT NULL DEFAULT 'Demaadi',
   wh_qty TEXT DEFAULT '0',
   shop_qty TEXT DEFAULT '0',
   sales_qty TEXT DEFAULT '0',
@@ -85,7 +87,7 @@ CREATE TABLE IF NOT EXISTS scans (
   item_code TEXT,
   product_name TEXT NOT NULL,
   price TEXT NOT NULL DEFAULT '',
-  store TEXT NOT NULL DEFAULT 'Melcom',
+  store TEXT NOT NULL DEFAULT 'Demaadi',
   department TEXT,
   cartons REAL DEFAULT 0,
   quantity REAL DEFAULT 0,
@@ -127,3 +129,62 @@ CREATE TABLE IF NOT EXISTS price_comparisons (
 
 CREATE INDEX IF NOT EXISTS idx_price_cmp_date ON price_comparisons(report_date);
 CREATE INDEX IF NOT EXISTS idx_price_cmp_code ON price_comparisons(item_code);
+
+CREATE TABLE IF NOT EXISTS price_history (
+  id TEXT PRIMARY KEY,
+  date_recorded TEXT NOT NULL,
+  item_code TEXT NOT NULL,
+  barcode TEXT DEFAULT '',
+  item_name TEXT NOT NULL,
+  department TEXT DEFAULT '',
+  previous_price REAL NOT NULL DEFAULT 0,
+  new_price REAL NOT NULL DEFAULT 0,
+  price_diff REAL NOT NULL DEFAULT 0,
+  price_diff_pct REAL,
+  change_type TEXT NOT NULL,
+  detected_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_price_hist_date ON price_history(date_recorded);
+CREATE INDEX IF NOT EXISTS idx_price_hist_code ON price_history(item_code);
+
+CREATE TABLE IF NOT EXISTS promo_history (
+  id TEXT PRIMARY KEY,
+  date_recorded TEXT NOT NULL,
+  item_code TEXT NOT NULL,
+  barcode TEXT DEFAULT '',
+  item_name TEXT NOT NULL,
+  department TEXT DEFAULT '',
+  normal_price REAL NOT NULL DEFAULT 0,
+  promo_price REAL NOT NULL DEFAULT 0,
+  promo_start_date TEXT DEFAULT '',
+  promo_end_date TEXT DEFAULT '',
+  promo_status TEXT NOT NULL DEFAULT 'Active',
+  change_reason TEXT NOT NULL DEFAULT 'new_promo',
+  ended_date TEXT DEFAULT '',
+  detected_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_promo_hist_date ON promo_history(date_recorded);
+CREATE INDEX IF NOT EXISTS idx_promo_hist_status ON promo_history(promo_status);
+
+CREATE TABLE IF NOT EXISTS app_ads (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  code TEXT DEFAULT '',
+  link_url TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Active',
+  start_date TEXT DEFAULT '',
+  end_date TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  updated_by TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+

@@ -14,8 +14,9 @@ import {
   User as UserIcon,
   UserCheck,
   UserPlus,
-  WifiOff,
+  X,
 } from 'lucide-react';
+import {AdBannerBar} from './AdBannerBar.tsx';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {ShopBranchSelect, resolveSelectedShopBranch} from './ShopBranchSelect.tsx';
 import {apiUrl} from '../utils/apiUrl.ts';
@@ -29,12 +30,9 @@ import {
 } from '../utils/momoSubscription.ts';
 import {
   type RememberedCredentialRecord,
-  createOrResumeOfflineStaffSession,
   forgetRememberedAccount,
-  getLastUsedAuthIdentifier,
   getRememberedCredentials,
   getRememberedOfflineAccounts,
-  getSavedPasswordForIdentifier,
   normalizeAuthIdentifier,
   saveLastUsedAuthIdentifier,
   saveOnlineAuthSession,
@@ -68,7 +66,6 @@ interface MergedRememberedAccount {
   fullName: string;
   storeBranch?: string;
   phoneNumber?: string;
-  savedPassword?: string;
   lastSignedInAt: string;
   source: 'credential' | 'offline' | 'momo';
 }
@@ -111,7 +108,6 @@ function buildMergedRememberedList(): MergedRememberedAccount[] {
       fullName: c.fullName,
       storeBranch: c.storeBranch,
       phoneNumber: c.phoneNumber,
-      savedPassword: c.password,
       lastSignedInAt: c.lastSignedInAt,
       source: 'credential',
     });
@@ -129,7 +125,6 @@ function buildMergedRememberedList(): MergedRememberedAccount[] {
         email: off.email,
         fullName: off.fullName,
         storeBranch: off.storeBranch,
-        savedPassword: getSavedPasswordForIdentifier(off.username) || getSavedPasswordForIdentifier(off.email) || undefined,
         lastSignedInAt: off.lastSignedInAt,
         source: 'offline',
       });
@@ -148,7 +143,6 @@ function buildMergedRememberedList(): MergedRememberedAccount[] {
         fullName: m.fullName,
         storeBranch: m.storeBranch,
         phoneNumber: m.phoneNumber,
-        savedPassword: m.password || undefined,
         lastSignedInAt: m.lastLoginAt || m.updatedAt,
         source: 'momo',
       });
@@ -175,19 +169,17 @@ export function AuthGate({
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
   const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
 
-  // Remembered users state
+  // Remembered users state (kept off the sign-in page; shown only via popup reminder)
   const [rememberedTick, setRememberedTick] = useState(0);
+  const [showReminderModal, setShowReminderModal] = useState(false);
   const rememberedAccounts = useMemo(() => {
     void rememberedTick;
     return buildMergedRememberedList();
   }, [rememberedTick]);
 
-  // Sign In fields (prefilled with last remembered user if available)
-  const [loginIdentifier, setLoginIdentifier] = useState(() => getLastUsedAuthIdentifier());
-  const [loginPassword, setLoginPassword] = useState(() =>
-    getSavedPasswordForIdentifier(getLastUsedAuthIdentifier()),
-  );
-  const [rememberCredentials, setRememberCredentials] = useState(true);
+  // Sign In fields always start blank — never keep credentials visible on the sign-in page
+  const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
 
   // Sign Up fields (Username & Password)
   const [signupFullName, setSignupFullName] = useState('');
@@ -201,31 +193,17 @@ export function AuthGate({
 
   // Account Recovery / Reset fields
   const [recoverStep, setRecoverStep] = useState<'request' | 'complete'>('request');
-  const [recoverIdentifier, setRecoverIdentifier] = useState(() => getLastUsedAuthIdentifier());
+  const [recoverIdentifier, setRecoverIdentifier] = useState('');
   const [recoverNote, setRecoverNote] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
   const [recoverNewPassword, setRecoverNewPassword] = useState('');
   const [recoverConfirmPassword, setRecoverConfirmPassword] = useState('');
-
-  // Offline mode staff access toggle
-  const [showOfflineMode, setShowOfflineMode] = useState(!isOnline);
-  const [offlineIdentifier, setOfflineIdentifier] = useState(() => getLastUsedAuthIdentifier());
-  const [offlineFullName, setOfflineFullName] = useState('');
-  const [offlineBranchSelection, setOfflineBranchSelection] = useState('');
-  const [offlineCustomBranch, setOfflineCustomBranch] = useState('');
-  const [offlinePassword, setOfflinePassword] = useState('');
 
   useEffect(() => {
     if (externalNotice) {
       setInfoMsg(externalNotice);
     }
   }, [externalNotice]);
-
-  useEffect(() => {
-    if (!isOnline) {
-      setShowOfflineMode(true);
-    }
-  }, [isOnline]);
 
   const updateScaleIndex = (next: number) => {
     const safe = Math.max(0, Math.min(TEXT_SCALE_STEPS.length - 1, next));
@@ -249,21 +227,17 @@ export function AuthGate({
   const persistRememberIfEnabled = (
     user: AuthUser,
     identifierUsed: string,
-    passwordUsed?: string,
   ) => {
     saveLastUsedAuthIdentifier(identifierUsed || user.username || user.email);
-    if (rememberCredentials) {
-      saveRememberedCredential({
-        identifier: identifierUsed || user.username,
-        username: user.username,
-        email: user.email,
-        fullName: user.fullName || user.username,
-        storeBranch: user.storeBranch,
-        phoneNumber: user.phoneNumber,
-        password: passwordUsed,
-      });
-      setRememberedTick((t) => t + 1);
-    }
+    saveRememberedCredential({
+      identifier: identifierUsed || user.username,
+      username: user.username,
+      email: user.email,
+      fullName: user.fullName || user.username,
+      storeBranch: user.storeBranch,
+      phoneNumber: user.phoneNumber,
+    });
+    setRememberedTick((t) => t + 1);
   };
 
   const handleSelectRemembered = (acc: MergedRememberedAccount) => {
@@ -272,15 +246,29 @@ export function AuthGate({
     setNotFoundPrompt(false);
     const chosenId = acc.username || acc.identifier || acc.email;
     setLoginIdentifier(chosenId);
-    setLoginPassword(acc.savedPassword || '');
-    if (!acc.savedPassword) {
-      setInfoMsg(`Selected ${acc.fullName || chosenId}. Enter your password to sign in.`);
-    }
+    setLoginPassword('');
+    setShowReminderModal(false);
   };
 
   const handleForgetRemembered = (acc: MergedRememberedAccount) => {
     forgetRememberedAccount(acc.identifier || acc.username || acc.email);
     setRememberedTick((t) => t + 1);
+  };
+
+  const authFetchWithTimeout = async (
+    url: string,
+    init: RequestInit,
+    timeoutMs = 8000,
+  ): Promise<Response> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      return await fetch(url, {...init, signal: controller?.signal});
+    } finally {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    }
   };
 
   const tryLocalLoginFallback = async (
@@ -290,7 +278,7 @@ export function AuthGate({
     const offlineResult = await verifyOfflineLogin(identifier, password);
     if (offlineResult.ok) {
       const momoCandidate = authUserToMomoStoredUser(offlineResult.user) ?? undefined;
-      persistRememberIfEnabled(offlineResult.user, identifier, password);
+      persistRememberIfEnabled(offlineResult.user, identifier);
       onAuthenticated(null, offlineResult.user, {
         isOfflineSession: true,
         plainPassword: password,
@@ -309,8 +297,9 @@ export function AuthGate({
     });
     if (momoRes.ok) {
       const authU = momoUserToAuthUser(momoRes.user);
-      persistRememberIfEnabled(authU, identifier, password);
+      persistRememberIfEnabled(authU, identifier);
       onAuthenticated(null, authU, {
+        isOfflineSession: true,
         momoUser: momoRes.user,
         momoEvaluation: momoRes.evaluation,
         plainPassword: password,
@@ -343,66 +332,66 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      if (isOnline) {
-        try {
-          const res = await fetch(apiUrl('/api/auth/login'), {
-            method: 'POST',
-            credentials: 'include',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({identifier: cleanId, password: pwd}),
+      // ALWAYS try online authentication first; adapt to offline only if connection is lost or server is unreachable
+      let serverUnreachable = false;
+      try {
+        const res = await authFetchWithTimeout(apiUrl('/api/auth/login'), {
+          method: 'POST',
+          credentials: 'include',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({identifier: cleanId, password: pwd}),
+        });
+        const data = (await res.json().catch(() => ({}))) as Partial<
+          AuthSessionResponse & AuthMessageResponse
+        >;
+
+        if (res.ok && data.token && data.user) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('demaadi:network-check'));
+          }
+          persistRememberIfEnabled(data.user, cleanId);
+          onAuthenticated(data.token, data.user, {
+            isOfflineSession: false,
+            plainPassword: pwd,
           });
-          const data = (await res.json().catch(() => ({}))) as Partial<
-            AuthSessionResponse & AuthMessageResponse
-          >;
+          return;
+        }
 
-          if (res.ok && data.token && data.user) {
-            persistRememberIfEnabled(data.user, cleanId, pwd);
-            onAuthenticated(data.token, data.user, {
-              plainPassword: pwd,
-            });
-            return;
-          }
+        if (res.status === 403 && data.code === 'TRIAL_EXPIRED' && data.user) {
+          persistRememberIfEnabled(data.user, cleanId);
+          const bridgedMomo = authUserToMomoStoredUser(data.user) ?? undefined;
+          onAuthenticated(null, data.user, {
+            isOfflineSession: false,
+            plainPassword: pwd,
+            momoUser: bridgedMomo,
+          });
+          return;
+        }
 
-          if (res.status === 403 && data.code === 'TRIAL_EXPIRED' && data.user) {
-            persistRememberIfEnabled(data.user, cleanId, pwd);
-            const bridgedMomo = authUserToMomoStoredUser(data.user) ?? undefined;
-            onAuthenticated(null, data.user, {
-              plainPassword: pwd,
-              momoUser: bridgedMomo,
-            });
-            return;
-          }
-
-          // Check local/remembered device store for legacy or local accounts before failing
-          const fallback = await tryLocalLoginFallback(cleanId, pwd);
-          if (fallback.handled) {
-            return;
-          }
-
-          if (fallback.error && !data.message) {
-            setErrorMsg(fallback.error);
-            return;
-          }
-
+        if (res.status >= 500) {
+          serverUnreachable = true;
+        } else {
           setErrorMsg(data.message || 'Invalid username/email or password.');
-          if (res.status === 401 || fallback.notFound) {
+          if (res.status === 401 || res.status === 404) {
             setNotFoundPrompt(true);
           }
           return;
-        } catch {
-          // Server unreachable -> fall through to offline/local authentication
         }
+      } catch {
+        serverUnreachable = true;
       }
 
-      const offlineFallback = await tryLocalLoginFallback(cleanId, pwd);
-      if (offlineFallback.handled) {
-        return;
-      }
-      if (offlineFallback.error) {
-        setErrorMsg(offlineFallback.error);
-      } else {
-        setErrorMsg('No account found, please Sign Up');
-        setNotFoundPrompt(true);
+      if (serverUnreachable) {
+        const offlineFallback = await tryLocalLoginFallback(cleanId, pwd);
+        if (offlineFallback.handled) {
+          return;
+        }
+        if (offlineFallback.error) {
+          setErrorMsg(offlineFallback.error);
+        } else {
+          setErrorMsg('No internet connection and no saved offline account matched. Connect online to sign in or sign up.');
+          setNotFoundPrompt(true);
+        }
       }
     } finally {
       setIsSubmitting(false);
@@ -448,44 +437,58 @@ export function AuthGate({
 
     setIsSubmitting(true);
     try {
-      if (isOnline) {
-        try {
-          const res = await fetch(apiUrl('/api/auth/signup'), {
-            method: 'POST',
-            credentials: 'include',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              fullName: cleanName,
-              username: cleanUsername,
-              email: derivedEmail,
-              storeBranch: resolvedSignupBranch,
-              password: signupPassword,
-              acceptedTrialTerms: true,
-            }),
+      // ALWAYS try online sign-up first; adapt to offline only when connection is lost or server is unreachable
+      let serverUnreachable = false;
+      try {
+        const res = await authFetchWithTimeout(apiUrl('/api/auth/signup'), {
+          method: 'POST',
+          credentials: 'include',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            fullName: cleanName,
+            username: cleanUsername,
+            email: derivedEmail,
+            storeBranch: resolvedSignupBranch,
+            password: signupPassword,
+            acceptedTrialTerms: true,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as Partial<
+          AuthSessionResponse & AuthMessageResponse
+        >;
+
+        if (res.ok && data.token && data.user) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('demaadi:network-check'));
+          }
+          persistRememberIfEnabled(data.user, cleanUsername);
+          onAuthenticated(data.token, data.user, {
+            isOfflineSession: false,
+            plainPassword: signupPassword,
           });
-          const data = (await res.json().catch(() => ({}))) as Partial<
-            AuthSessionResponse & AuthMessageResponse
-          >;
-
-          if (res.ok && data.token && data.user) {
-            persistRememberIfEnabled(data.user, cleanUsername, signupPassword);
-            onAuthenticated(data.token, data.user, {
-              plainPassword: signupPassword,
-            });
-            return;
-          }
-
-          if (res.status === 409) {
-            setErrorMsg(data.message || 'Account already exists. Please Sign In.');
-            return;
-          }
-          if (res.status >= 400 && res.status < 500 && data.message) {
-            setErrorMsg(data.message);
-            return;
-          }
-        } catch {
-          // Offline / server unavailable -> fall back cleanly to local signup
+          return;
         }
+
+        if (res.status === 409) {
+          setErrorMsg(data.message || 'Account already exists. Please Sign In.');
+          return;
+        }
+        if (res.status >= 400 && res.status < 500 && data.message) {
+          setErrorMsg(data.message);
+          return;
+        }
+        if (res.status >= 500) {
+          serverUnreachable = true;
+        } else {
+          setErrorMsg(data.message || 'Unable to create account right now.');
+          return;
+        }
+      } catch {
+        serverUnreachable = true;
+      }
+
+      if (!serverUnreachable) {
+        return;
       }
 
       // Offline / local fallback: avoid duplicate username/email on same device
@@ -524,7 +527,7 @@ export function AuthGate({
         isTrialExpired: false,
       };
       await saveOnlineAuthSession(localUser, signupPassword);
-      persistRememberIfEnabled(localUser, cleanUsername, signupPassword);
+      persistRememberIfEnabled(localUser, cleanUsername);
       onAuthenticated(null, localUser, {
         isOfflineSession: true,
         plainPassword: signupPassword,
@@ -617,7 +620,7 @@ export function AuthGate({
         setErrorMsg(data.message || 'Invalid or expired recovery code.');
         return;
       }
-      persistRememberIfEnabled(data.user, cleanId, recoverNewPassword);
+      persistRememberIfEnabled(data.user, cleanId);
       onAuthenticated(data.token, data.user, {
         plainPassword: recoverNewPassword,
       });
@@ -626,29 +629,6 @@ export function AuthGate({
     } finally {
       setIsSubmitting(false);
     }
-  };
-
-  const handleOfflineModeSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    setInfoMsg(null);
-    const branch =
-      resolveSelectedShopBranch(offlineBranchSelection, offlineCustomBranch) || 'Main Store';
-    const result = await createOrResumeOfflineStaffSession({
-      identifier: offlineIdentifier,
-      fullName: offlineFullName,
-      storeBranch: branch,
-      password: offlinePassword,
-    });
-    if (!result.ok) {
-      setErrorMsg(result.message);
-      return;
-    }
-    persistRememberIfEnabled(result.user, offlineIdentifier, offlinePassword || undefined);
-    onAuthenticated(null, result.user, {
-      isOfflineSession: true,
-      plainPassword: offlinePassword || undefined,
-    });
   };
 
   return (
@@ -676,13 +656,6 @@ export function AuthGate({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {!isOnline && (
-              <span className="inline-flex items-center gap-1 rounded-lg bg-[#040D1E]/40 px-2 py-1 text-xs font-semibold text-[#FCD223]">
-                <WifiOff className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Offline</span>
-              </span>
-            )}
-
             {/* Text Scale Adjuster (- T 0.5x..20x +) */}
             <div
               role="group"
@@ -733,6 +706,18 @@ export function AuthGate({
           </div>
         </div>
       </header>
+
+      <AdBannerBar maxWidthClass="max-w-md" />
+
+      {!isOnline && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-center text-xs font-semibold text-amber-900"
+        >
+          Internet connection lost — waiting to reconnect automatically
+        </div>
+      )}
 
       <main className="app-scaled-surface flex flex-1 items-start justify-center overflow-y-auto px-3 py-4 sm:items-center sm:px-4 sm:py-6">
         <div className="mx-auto flex w-full max-w-md flex-col">
@@ -812,76 +797,25 @@ export function AuthGate({
 
             {mode === 'login' ? (
               <div className="space-y-4">
-                {/* Remembered Users Quick Access */}
-                {rememberedAccounts.length > 0 && (
-                  <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
-                    <p className="mb-2 text-[11px] font-extrabold tracking-wide text-slate-600 uppercase">
-                      Remembered Users
-                    </p>
-                    <div className="space-y-1.5">
-                      {rememberedAccounts.slice(0, 5).map((acc) => (
-                        <div
-                          key={acc.key}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-2.5 py-2"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleSelectRemembered(acc)}
-                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                          >
-                            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#EAF5FF] text-[#0B63B8]">
-                              <UserIcon className="h-4 w-4" />
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate text-xs font-bold text-slate-900">
-                                {acc.fullName || acc.username}
-                              </span>
-                              <span className="block truncate font-mono text-[11px] text-slate-500">
-                                {acc.username || acc.identifier}
-                                {acc.storeBranch ? ` · ${acc.storeBranch}` : ''}
-                              </span>
-                            </span>
-                          </button>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {acc.savedPassword && (
-                              <button
-                                type="button"
-                                disabled={isSubmitting}
-                                onClick={() => {
-                                  const id = acc.username || acc.identifier || acc.email;
-                                  setLoginIdentifier(id);
-                                  setLoginPassword(acc.savedPassword || '');
-                                  void executeLogin(id, acc.savedPassword || '');
-                                }}
-                                className="rounded-lg bg-[#0F8A4B] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#0B6938] disabled:opacity-50"
-                              >
-                                Log In
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => handleForgetRemembered(acc)}
-                              aria-label={`Remove ${acc.username} from remembered users`}
-                              title="Forget saved account"
-                              className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-[#C8161D]"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                <form onSubmit={handleLoginSubmit} autoComplete="off" className="space-y-3.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h2 className="font-display text-xl leading-tight font-extrabold text-slate-900">
+                        Sign In
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-600">
+                        Access Demaadi online or offline with the same account.
+                      </p>
                     </div>
-                  </div>
-                )}
-
-                <form onSubmit={handleLoginSubmit} className="space-y-3.5">
-                  <div>
-                    <h2 className="font-display text-xl leading-tight font-extrabold text-slate-900">
-                      Sign In
-                    </h2>
-                    <p className="mt-0.5 text-xs text-slate-600">
-                      Enter your username (or previous email/phone) and password. Works online and offline.
-                    </p>
+                    {rememberedAccounts.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowReminderModal(true)}
+                        className="shrink-0 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-[#0B63B8] transition-colors hover:bg-sky-50 whitespace-nowrap"
+                      >
+                        Saved login reminder
+                      </button>
+                    )}
                   </div>
 
                   <div>
@@ -889,7 +823,7 @@ export function AuthGate({
                       htmlFor="signin-identifier"
                       className="mb-1 block text-xs font-bold text-slate-700"
                     >
-                      Username (or Email / Previous Phone)
+                      Username
                     </label>
                     <div className="relative">
                       <UserIcon className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -897,16 +831,9 @@ export function AuthGate({
                         id="signin-identifier"
                         type="text"
                         required
-                        autoComplete="username"
+                        autoComplete="off"
                         value={loginIdentifier}
-                        onChange={(e) => {
-                          const nextVal = e.target.value;
-                          setLoginIdentifier(nextVal);
-                          const savedPwd = getSavedPasswordForIdentifier(nextVal);
-                          if (savedPwd) {
-                            setLoginPassword(savedPwd);
-                          }
-                        }}
+                        onChange={(e) => setLoginIdentifier(e.target.value)}
                         placeholder="username, email, or phone"
                         className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 py-2 pr-3.5 pl-10 text-base text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                       />
@@ -934,7 +861,7 @@ export function AuthGate({
                         id="signin-password"
                         type={showPassword ? 'text' : 'password'}
                         required
-                        autoComplete="current-password"
+                        autoComplete="off"
                         value={loginPassword}
                         onChange={(e) => setLoginPassword(e.target.value)}
                         placeholder="Enter your password"
@@ -951,16 +878,6 @@ export function AuthGate({
                       </button>
                     </div>
                   </div>
-
-                  <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={rememberCredentials}
-                      onChange={(e) => setRememberCredentials(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 accent-[#C8161D]"
-                    />
-                    <span>Remember my credentials on this device</span>
-                  </label>
 
                   <button
                     type="submit"
@@ -982,73 +899,6 @@ export function AuthGate({
                     </button>
                   </p>
                 </form>
-
-                {/* Offline Mode Quick Access (Available to All Users) */}
-                <div className="border-t border-slate-200 pt-3">
-                  <button
-                    type="button"
-                    onClick={() => setShowOfflineMode((prev) => !prev)}
-                    className="flex w-full items-center justify-between rounded-xl border border-amber-300 bg-amber-50/70 px-3 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100/70"
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <WifiOff className="h-3.5 w-3.5 text-[#B45309]" />
-                      <span>Offline Mode Access</span>
-                    </span>
-                    <span className="text-[11px] font-semibold text-[#B45309]">
-                      {showOfflineMode ? 'Hide' : 'Log in Offline'}
-                    </span>
-                  </button>
-
-                  {showOfflineMode && (
-                    <form
-                      onSubmit={(e) => void handleOfflineModeSubmit(e)}
-                      className="mt-2.5 space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-3"
-                    >
-                      <p className="text-[11px] text-slate-600">
-                        Use Demaadi without internet using your local catalog &amp; expiry database.
-                      </p>
-                      <input
-                        type="text"
-                        required
-                        value={offlineIdentifier}
-                        onChange={(e) => setOfflineIdentifier(e.target.value)}
-                        placeholder="Username, name, or email"
-                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={offlineFullName}
-                        onChange={(e) => setOfflineFullName(e.target.value)}
-                        placeholder="Full name (optional)"
-                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:outline-none"
-                      />
-                      <ShopBranchSelect
-                        compact
-                        selection={offlineBranchSelection}
-                        customValue={offlineCustomBranch}
-                        extraBranches={authStatus?.availableBranches}
-                        required={false}
-                        onSelectionChange={(val) => setOfflineBranchSelection(val)}
-                        onCustomValueChange={(val) => setOfflineCustomBranch(val)}
-                        placeholder="Shop / Branch (defaults to Main Store)"
-                      />
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        value={offlinePassword}
-                        onChange={(e) => setOfflinePassword(e.target.value)}
-                        placeholder="Password (required if saved account uses password)"
-                        className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#C8161D] focus:outline-none"
-                      />
-                      <button
-                        type="submit"
-                        className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#040D1E] px-3 py-2 text-xs font-bold text-white hover:bg-slate-800"
-                      >
-                        <WifiOff className="h-3.5 w-3.5" />
-                        <span>Enter Offline Mode</span>
-                      </button>
-                    </form>
-                  )}
-                </div>
               </div>
             ) : mode === 'signup' ? (
               <form onSubmit={(e) => void handleSignupSubmit(e)} className="space-y-3">
@@ -1181,16 +1031,6 @@ export function AuthGate({
                     </button>
                   </div>
                 </div>
-
-                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={rememberCredentials}
-                    onChange={(e) => setRememberCredentials(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 accent-[#C8161D]"
-                  />
-                  <span>Remember my credentials on this device</span>
-                </label>
 
                 <button
                   type="submit"
@@ -1389,6 +1229,97 @@ export function AuthGate({
           </div>
         </div>
       </main>
+
+      {showReminderModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="login-reminder-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          onClick={() => setShowReminderModal(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h3
+                  id="login-reminder-title"
+                  className="font-display text-base font-extrabold text-slate-900"
+                >
+                  Login Reminder
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Select a previously used username to fill the sign-in field. Passwords are never
+                  displayed or stored here.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowReminderModal(false)}
+                aria-label="Close login reminder"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {rememberedAccounts.length === 0 ? (
+              <p className="py-6 text-center text-xs text-slate-500">
+                No saved usernames on this device.
+              </p>
+            ) : (
+              <div className="mt-3 max-h-64 space-y-2 overflow-y-auto">
+                {rememberedAccounts.slice(0, 8).map((acc) => (
+                  <div
+                    key={acc.key}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSelectRemembered(acc)}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                    >
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#EAF5FF] text-[#0B63B8]">
+                        <UserIcon className="h-4 w-4" />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-xs font-bold text-slate-900">
+                          {acc.fullName || acc.username}
+                        </span>
+                        <span className="block truncate font-mono text-[11px] text-slate-500">
+                          {acc.username || acc.identifier}
+                          {acc.storeBranch ? ` · ${acc.storeBranch}` : ''}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleForgetRemembered(acc)}
+                      aria-label={`Remove ${acc.username} from login reminders`}
+                      title="Remove reminder"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-[#C8161D]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowReminderModal(false)}
+                className="min-h-9 rounded-xl border border-slate-200 bg-white px-4 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

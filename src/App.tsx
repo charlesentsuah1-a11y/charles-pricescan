@@ -1,11 +1,15 @@
 import {type CSSProperties, type FormEvent, Suspense, lazy, useCallback, useEffect, useRef, useState} from 'react';
 import {
   ArrowLeft,
+  BarChart3,
   Bell,
   CheckCircle2,
   Database,
+  Eye,
+  Folder,
   LogOut,
   Maximize2,
+  MessageSquare,
   Minimize2,
   Minus,
   Plus,
@@ -15,12 +19,18 @@ import {
   ShieldCheck,
   Square,
   User as UserIcon,
-  WifiOff,
   X,
 } from 'lucide-react';
+import {AdBannerBar} from './components/AdBannerBar.tsx';
 import {AuthGate, type AuthSuccessOptions} from './components/AuthGate.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {SubscriptionLockScreen} from './components/SubscriptionLockScreen.tsx';
+import {
+  CURRENT_APP_VERSION,
+  DEFAULT_UPGRADE_RECOMMENDATION,
+  DEFAULT_WHATS_NEW,
+  compareSemver,
+} from './constants/appRelease.ts';
 import {apiUrl} from './utils/apiUrl.ts';
 import {
   type MomoAccessEvaluation,
@@ -82,7 +92,9 @@ import type {ExpiryPreset, ReportTab} from './components/StockReportsPanel.tsx';
 import {
   clearScanHistoryInRedis,
   ensureCatalogSeeded,
+  fetchDailySyncStatus,
   fetchExpiryRegisterSummary,
+  fetchPublicAppVersion,
   fetchScanHistoryFromRedis,
   fetchStockReceipts,
   getDatabaseStats,
@@ -100,13 +112,16 @@ import {
   syncExpiryRegisterSnapshot,
   syncPendingD1Scans,
   syncPendingStockReceipts,
+  triggerServerDailySync,
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
 import type {
+  AppVersionManifest,
   AuthMessageResponse,
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
+  DailySyncStatusResponse,
   DatabaseStats,
   LookupResponse,
   ScanHistoryEntry,
@@ -227,10 +242,38 @@ export default function App() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [pendingAdminCount, setPendingAdminCount] = useState(0);
 
-  // Scanner & panel state
-  const [activePanel, setActivePanel] = useState<ActivePanel>('home');
-  const [reportInitialTab, setReportInitialTab] = useState<ReportTab>('register');
-  const [reportPreset, setReportPreset] = useState<ExpiryPreset>('all');
+  // Scanner & panel state — restored from last session so user continues right where they ended
+  const WORKSPACE_STATE_KEY = 'demaadi_last_workspace_state_v1';
+  const loadSavedWorkspaceState = () => {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return null;
+      const raw = window.localStorage.getItem(WORKSPACE_STATE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as {
+        activePanel?: ActivePanel;
+        reportInitialTab?: ReportTab;
+        reportPreset?: ExpiryPreset;
+        barcode?: string;
+      };
+    } catch {
+      return null;
+    }
+  };
+  const savedWorkspaceRef = useRef<ReturnType<typeof loadSavedWorkspaceState> | undefined>(undefined);
+  if (savedWorkspaceRef.current === undefined) {
+    savedWorkspaceRef.current = loadSavedWorkspaceState();
+  }
+  const initialPanel = savedWorkspaceRef.current?.activePanel;
+  const validPanels: ActivePanel[] = ['home', 'scanner', 'receiving', 'reports', 'database', 'profile', 'admin'];
+  const [activePanel, setActivePanel] = useState<ActivePanel>(
+    initialPanel && validPanels.includes(initialPanel) ? initialPanel : 'home',
+  );
+  const [reportInitialTab, setReportInitialTab] = useState<ReportTab>(
+    savedWorkspaceRef.current?.reportInitialTab || 'register',
+  );
+  const [reportPreset, setReportPreset] = useState<ExpiryPreset>(
+    savedWorkspaceRef.current?.reportPreset || 'all',
+  );
   const [reportPresetNonce, setReportPresetNonce] = useState(0);
   const [expiryRegisterCount, setExpiryRegisterCount] = useState(0);
   const [receiptSummary, setReceiptSummary] = useState<{
@@ -244,7 +287,7 @@ export default function App() {
     expiring7Days: 0,
     expiring14Days: 0,
   });
-  const [barcode, setBarcode] = useState('');
+  const [barcode, setBarcode] = useState(() => savedWorkspaceRef.current?.barcode || '');
   const [isScanning, setIsScanning] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -252,6 +295,8 @@ export default function App() {
   const [lookupResult, setLookupResult] = useState<LookupResponse | null>(null);
   const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
   const [dbStats, setDbStats] = useState<DatabaseStats | null>(null);
+  const [dailySyncStatus, setDailySyncStatus] = useState<DailySyncStatusResponse | null>(null);
+  const [reportSyncActive, setReportSyncActive] = useState(false);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [canFullscreen] = useState(() => isFullscreenSupported());
@@ -259,9 +304,12 @@ export default function App() {
     loadScanFeedbackMode(),
   );
   const [adminApprovalAlert, setAdminApprovalAlert] = useState<string | null>(null);
-  const [appUpdateBanner, setAppUpdateBanner] = useState(false);
+  const [latestVersionManifest, setLatestVersionManifest] = useState<AppVersionManifest | null>(null);
+  const [swHasPendingUpdate, setSwHasPendingUpdate] = useState(false);
+  const [updateBannerDismissedKey, setUpdateBannerDismissedKey] = useState<string | null>(null);
   const [pendingScannedBarcode, setPendingScannedBarcode] = useState<string | null>(null);
   const [showUserGuide, setShowUserGuide] = useState(false);
+  const swApplyUpdateRef = useRef<(() => void) | null>(null);
 
   const authTokenRef = useRef<string | null>(null);
   const lastAuthPasswordRef = useRef<string>('');
@@ -345,25 +393,69 @@ export default function App() {
     };
   }, []);
 
-  // Automatically reload links and installed PWAs smoothly when a pushed update activates
+  // Non-interrupting application version check & Service Worker update listener
   useEffect(() => {
-    let reloadTimer: number | null = null;
+    let active = true;
+
+    const checkAppVersion = async () => {
+      const manifest = await fetchPublicAppVersion().catch(() => null);
+      if (active && manifest) {
+        setLatestVersionManifest(manifest);
+      }
+    };
+
+    const handleSwUpdateAvailable = (event: Event) => {
+      const custom = event as CustomEvent<{applyUpdate?: () => void}>;
+      if (typeof custom.detail?.applyUpdate === 'function') {
+        swApplyUpdateRef.current = custom.detail.applyUpdate;
+      }
+      setSwHasPendingUpdate(true);
+      void checkAppVersion();
+    };
+
     const handleAppUpdated = () => {
-      setAppUpdateBanner(true);
-      if (reloadTimer !== null) {
-        window.clearTimeout(reloadTimer);
-      }
-      reloadTimer = window.setTimeout(() => {
-        window.location.reload();
-      }, 1500);
+      window.location.reload();
     };
+
+    const onOnlineOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkAppVersion();
+      }
+    };
+
+    void checkAppVersion();
+    const pollId = window.setInterval(() => {
+      void checkAppVersion();
+    }, 5 * 60_000);
+
+    window.addEventListener('demaadi:sw-update-available', handleSwUpdateAvailable);
     window.addEventListener('demaadi:app-updated', handleAppUpdated);
+    window.addEventListener('online', onOnlineOrVisible);
+    document.addEventListener('visibilitychange', onOnlineOrVisible);
+
     return () => {
-      if (reloadTimer !== null) {
-        window.clearTimeout(reloadTimer);
-      }
+      active = false;
+      window.clearInterval(pollId);
+      window.removeEventListener('demaadi:sw-update-available', handleSwUpdateAvailable);
       window.removeEventListener('demaadi:app-updated', handleAppUpdated);
+      window.removeEventListener('online', onOnlineOrVisible);
+      document.removeEventListener('visibilitychange', onOnlineOrVisible);
     };
+  }, []);
+
+  const handleUpgradeApp = useCallback(() => {
+    if (swApplyUpdateRef.current) {
+      try {
+        swApplyUpdateRef.current();
+      } catch {
+        window.location.reload();
+      }
+      window.setTimeout(() => {
+        window.location.reload();
+      }, 600);
+      return;
+    }
+    window.location.reload();
   }, []);
 
   const refreshAuthStatus = useCallback(async () => {
@@ -378,21 +470,30 @@ export default function App() {
     }
   }, []);
 
+  // Persist active screen & filters so reopening or reloading resumes where the user ended
+  useEffect(() => {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      window.localStorage.setItem(
+        WORKSPACE_STATE_KEY,
+        JSON.stringify({
+          activePanel,
+          reportInitialTab,
+          reportPreset,
+          barcode,
+        }),
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activePanel, reportInitialTab, reportPreset, barcode]);
+
   const handleUnauthorized = useCallback(
-    (reason?: string) => {
-      authEpochRef.current += 1;
-      activeRequestIdRef.current += 1;
+    (_reason?: string) => {
+      // Never expire the user's session or reset their active screen; preserve local session and quietly re-verify online
       authTokenRef.current = null;
-      lastAuthPasswordRef.current = '';
-      setOnlineSessionFlag(false);
-      clearCachedActiveSession();
-      setIsOfflineSession(false);
       setAuthToken(null);
-      setCurrentUser(null);
-      setIsScanning(false);
-      setActivePanel('home');
-      setPendingAdminCount(0);
-      setAuthNotice(reason || 'Your session expired. Please sign in again.');
+      setIsOfflineSession(true);
       void refreshAuthStatus();
     },
     [refreshAuthStatus],
@@ -458,9 +559,13 @@ export default function App() {
         return;
       }
 
-      if (navigator.onLine && hasOnlineSessionFlag()) {
+      if (navigator.onLine) {
         try {
-          const res = await fetchWithTimeout('/api/auth/session', {method: 'GET'}, 4000);
+          const res = await fetchWithTimeout(
+            '/api/auth/session',
+            {method: 'GET', credentials: 'include'},
+            5000,
+          );
           if (res.ok && active && bootstrapEpoch === authEpochRef.current) {
             const data = (await res.json()) as Partial<AuthSessionResponse>;
             if (data.token && data.user && data.user.status === 'approved') {
@@ -468,6 +573,7 @@ export default function App() {
               authTokenRef.current = data.token;
               setAuthToken(data.token);
               setIsOfflineSession(false);
+              setOnlineSessionFlag(true);
               setMomoUser(null);
               setCurrentUser(data.user);
               setAuthNotice(null);
@@ -491,11 +597,8 @@ export default function App() {
               return;
             }
           }
-          if (res.status === 401) {
-            setOnlineSessionFlag(false);
-          }
         } catch {
-          // Server unreachable -> fall through to cached offline session
+          // Server unreachable -> fall through to cached session seamlessly
         }
       }
 
@@ -618,9 +721,11 @@ export default function App() {
     if (wentOnline && !isApprovedSession) {
       void refreshAuthStatus();
     }
-    if (wentOnline && isApprovedSession) {
+    const needsOfflineUpgrade = isOnline && isApprovedSession && isOfflineSession;
+    if ((wentOnline || needsOfflineUpgrade) && isApprovedSession) {
       const runReconnectSync = async () => {
         if (isOfflineSession && !authTokenRef.current) {
+          let upgradedOnline = false;
           try {
             const sessionRes = await fetchWithTimeout(
               '/api/auth/session',
@@ -634,15 +739,56 @@ export default function App() {
                 setAuthToken(data.token);
                 setCurrentUser(data.user);
                 setIsOfflineSession(false);
+                setOnlineSessionFlag(true);
                 void saveOnlineAuthSession(data.user);
+                upgradedOnline = true;
               }
             }
           } catch {
-            // Remain safely in offline session if server is still unreachable
+            // Fall through to cached credential login attempt
+          }
+
+          if (
+            !upgradedOnline &&
+            currentUser &&
+            lastAuthPasswordRef.current &&
+            (currentUser.username || currentUser.email)
+          ) {
+            try {
+              const loginRes = await fetchWithTimeout(
+                '/api/auth/login',
+                {
+                  method: 'POST',
+                  headers: {'Content-Type': 'application/json'},
+                  credentials: 'include',
+                  body: JSON.stringify({
+                    identifier: currentUser.username || currentUser.email,
+                    password: lastAuthPasswordRef.current,
+                  }),
+                },
+                6000,
+              );
+              if (loginRes.ok) {
+                const data = (await loginRes.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
+                if (data.token && data.user && data.user.status === 'approved') {
+                  authTokenRef.current = data.token;
+                  setAuthToken(data.token);
+                  setCurrentUser(data.user);
+                  setIsOfflineSession(false);
+                  setOnlineSessionFlag(true);
+                  void saveOnlineAuthSession(data.user, lastAuthPasswordRef.current);
+                }
+              }
+            } catch {
+              // Remain safely in offline session if server is still unreachable
+            }
           }
         }
         void syncPendingD1Scans();
         if (authTokenRef.current) {
+          void fetchDailySyncStatus().then((status) => {
+            if (status) setDailySyncStatus(status);
+          });
           void triggerDailySyncIfDue(false);
           void syncBarcodesSnapshot();
           void syncPendingStockReceipts().then(() => {
@@ -664,6 +810,7 @@ export default function App() {
     isOnline,
     isApprovedSession,
     isOfflineSession,
+    currentUser,
     refreshAuthStatus,
     triggerDailySyncIfDue,
     refreshReceiptSummary,
@@ -767,6 +914,11 @@ export default function App() {
     setHistory([]);
     setReceiptSummary({total: 0, expiringSoon: 0, expiring7Days: 0, expiring14Days: 0});
     setActivePanel('home');
+    try {
+      window.localStorage.removeItem(WORKSPACE_STATE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     setPendingAdminCount(0);
     setAdminApprovalAlert(null);
     lastPendingCountRef.current = null;
@@ -960,7 +1112,7 @@ export default function App() {
     };
   }, [isApprovedSession, authToken, triggerDailySyncIfDue]);
 
-  // Refresh app usage stats whenever opening the Database view
+  // Refresh app usage & daily 00:00 sync status whenever opening the Database view
   useEffect(() => {
     if (!isApprovedSession || activePanel !== 'database') {
       return;
@@ -968,7 +1120,12 @@ export default function App() {
     let active = true;
     async function refreshDbAndUsage() {
       if (isOnline && authTokenRef.current) {
-        await syncAppUsageWithServer(true);
+        await Promise.all([
+          syncAppUsageWithServer(true),
+          fetchDailySyncStatus().then((status) => {
+            if (active && status) setDailySyncStatus(status);
+          }),
+        ]);
       }
       const stats = await getDatabaseStats().catch(() => null);
       if (active && stats) {
@@ -980,6 +1137,103 @@ export default function App() {
       active = false;
     };
   }, [isApprovedSession, activePanel, isOnline]);
+
+  // Client-side daily 00:00:05 GMT auto-sync scheduler (keeps open devices updated with price/promo changes)
+  useEffect(() => {
+    if (!isApprovedSession) {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const getMsUntilNextMidnightUtc = (): number => {
+      const now = new Date();
+      const next = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 5, 0),
+      );
+      return Math.max(5000, next.getTime() - now.getTime());
+    };
+
+    const schedule = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        setTodayDateStr(getLocalDateString());
+        if (navigator.onLine && authTokenRef.current) {
+          void triggerServerDailySync().then((status) => {
+            if (!cancelled && status) setDailySyncStatus(status);
+          });
+          void triggerDailySyncIfDue(true);
+        }
+        schedule();
+      }, getMsUntilNextMidnightUtc());
+    };
+
+    if (isOnline && authTokenRef.current) {
+      void fetchDailySyncStatus().then((status) => {
+        if (!cancelled && status) setDailySyncStatus(status);
+      });
+    }
+    schedule();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isApprovedSession, isOnline, triggerDailySyncIfDue]);
+
+  // Listen for sync events dispatched from Reports Refresh button
+  useEffect(() => {
+    const handleSyncStarted = () => {
+      setReportSyncActive(true);
+      if (navigator.onLine && authTokenRef.current) {
+        void fetchDailySyncStatus().then((status) => {
+          if (status) setDailySyncStatus(status);
+        });
+      }
+    };
+    const handleSyncUpdated = (ev: Event) => {
+      setReportSyncActive(false);
+      const customEv = ev as CustomEvent<DailySyncStatusResponse | undefined>;
+      if (customEv.detail) {
+        setDailySyncStatus(customEv.detail);
+      } else if (navigator.onLine && authTokenRef.current) {
+        void fetchDailySyncStatus().then((status) => {
+          if (status) setDailySyncStatus(status);
+        });
+      }
+    };
+    window.addEventListener('demaadi:daily-sync-started', handleSyncStarted);
+    window.addEventListener('demaadi:daily-sync-updated', handleSyncUpdated);
+    return () => {
+      window.removeEventListener('demaadi:daily-sync-started', handleSyncStarted);
+      window.removeEventListener('demaadi:daily-sync-updated', handleSyncUpdated);
+    };
+  }, []);
+
+  // Poll live server daily sync progress every 1.5s while any sync is actively running
+  useEffect(() => {
+    if (!isApprovedSession || !isOnline) return;
+    const shouldPoll = Boolean(dailySyncStatus?.running || isSyncing || reportSyncActive);
+    if (!shouldPoll) return;
+    let active = true;
+    const poll = () => {
+      if (!active || !authTokenRef.current) return;
+      void fetchDailySyncStatus().then((status) => {
+        if (!active || !status) return;
+        setDailySyncStatus(status);
+        if (!status.running && reportSyncActive) {
+          setReportSyncActive(false);
+        }
+      });
+    };
+    poll();
+    const intervalId = window.setInterval(poll, 1500);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [isApprovedSession, isOnline, dailySyncStatus?.running, isSyncing, reportSyncActive]);
 
   // Load receipt metrics for landing tiles when authenticated or returning home
   useEffect(() => {
@@ -1089,7 +1343,7 @@ export default function App() {
               itemCode: data.item.itemCode,
               productName: data.item.itemName || data.item.itemCode,
               price: data.item.promoPrice || data.item.sellingPrice || '',
-              store: 'Melcom',
+              store: 'Demaadi',
               department: data.item.department,
               expiryDate: '',
               receiptDate: '',
@@ -1156,6 +1410,15 @@ export default function App() {
   const handleManualSync = useCallback(async () => {
     if (!isApprovedSession || currentUser?.role !== 'admin' || isSyncing || !isOnline) {
       return;
+    }
+    setIsSyncing(true);
+    try {
+      const serverStatus = await triggerServerDailySync();
+      if (serverStatus) {
+        setDailySyncStatus(serverStatus);
+      }
+    } finally {
+      setIsSyncing(false);
     }
     await triggerDailySyncIfDue(true);
   }, [isApprovedSession, currentUser?.role, isOnline, isSyncing, triggerDailySyncIfDue]);
@@ -1495,8 +1758,21 @@ export default function App() {
       ? Math.min(100, Math.round((syncProgress.processed / syncProgress.total) * 100))
       : 0;
 
-  // Keep Sign In, Landing Page, and Stock Details fixed-screen without scrolling; allow scrolling on all other pages
-  const isViewportLocked = activePanel === 'home' || activePanel === 'scanner';
+  // Keep Home landing screen fixed without vertical overflow; allow responsive scroll on scanner & sub-pages so enlarged scanner + buttons + 6 cards remain reachable on all screens
+  const isViewportLocked = activePanel === 'home';
+
+  const hasNewerManifestVersion = Boolean(
+    latestVersionManifest?.version &&
+      compareSemver(latestVersionManifest.version, CURRENT_APP_VERSION) > 0,
+  );
+  const updateKey = latestVersionManifest?.version || (swHasPendingUpdate ? 'sw-pending' : '');
+  const isBusyOperation = isScanning || isLoading || isSyncing;
+  const showAppUpdateBanner = Boolean(
+    (hasNewerManifestVersion || swHasPendingUpdate) &&
+      !isBusyOperation &&
+      updateKey &&
+      updateBannerDismissedKey !== updateKey,
+  );
 
   return (
     <div
@@ -1545,34 +1821,9 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-            {/* Offline Mode Indicator (Available to ALL users) + Database Icon (Admin) */}
+            {/* Database Icon (Admin) / Background Sync Spinner */}
             {(() => {
               const isAdmin = currentUser.role === 'admin';
-              if (!effectiveOnline) {
-                return (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsScanning(false);
-                      setActivePanel((prev) =>
-                        isAdmin
-                          ? prev === 'database'
-                            ? 'home'
-                            : 'database'
-                          : prev === 'profile'
-                            ? 'home'
-                            : 'profile',
-                      );
-                    }}
-                    aria-label="Offline mode active — view offline database status"
-                    title="Offline mode active — local database & offline reports ready"
-                    className="flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#040D1E]/45 px-2.5 text-[#FCD223] transition-colors hover:bg-[#040D1E]/65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3"
-                  >
-                    <WifiOff className="h-4 w-4 shrink-0" />
-                    <span className="text-xs font-bold whitespace-nowrap">Offline</span>
-                  </button>
-                );
-              }
               return isAdmin ? (
                 <button
                   type="button"
@@ -1606,7 +1857,7 @@ export default function App() {
                 </button>
               ) : isSyncing ? (
                 <span
-                  title="Syncing offline catalog in background"
+                  title="Syncing catalog in background"
                   className="flex h-8 shrink-0 items-center justify-center rounded-full bg-white/15 px-2 text-white sm:h-10 sm:px-3"
                 >
                   <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
@@ -1737,27 +1988,71 @@ export default function App() {
         </div>
       </header>
 
-      {/* Automatic App Update Banner */}
-      {appUpdateBanner && (
+      {/* Dedicated Advertising Space immediately below top navigation toolbar on every page */}
+      <AdBannerBar maxWidthClass="max-w-6xl" />
+
+      {/* Connection-lost notice — shown ONLY when internet connection is actually lost */}
+      {!isOnline && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          data-testid="connection-lost-banner"
+          className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-center text-xs font-semibold text-amber-900 sm:px-6"
+        >
+          Internet connection lost — waiting to reconnect automatically
+        </div>
+      )}
+
+      {/* Non-Interrupting Application Update Notification Banner */}
+      {showAppUpdateBanner && (
         <div
           role="status"
           aria-live="polite"
-          className="shrink-0 border-b border-emerald-300 bg-emerald-50 px-3 py-1.5 text-emerald-950 sm:px-6"
+          data-testid="app-update-banner"
+          className="shrink-0 border-b border-[#8FCBFF] bg-[#EAF5FF] px-3 py-2 text-[#0B1220] sm:px-6"
         >
-          <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-xs font-semibold">
-            <div className="flex min-w-0 items-center gap-2">
-              <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-700" />
-              <span className="truncate">
-                New app update pushed — applying automatically...
-              </span>
+          <div className="mx-auto flex max-w-6xl flex-wrap items-start justify-between gap-2 text-xs">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded bg-[#0B63B8] px-1.5 py-0.5 text-[10px] font-extrabold tracking-wide text-white uppercase">
+                  NEW UPDATE AVAILABLE
+                </span>
+                <span className="font-mono font-bold text-[#0B4A8A]">
+                  Installed: v{CURRENT_APP_VERSION}
+                </span>
+                <span className="font-mono font-extrabold text-[#0B1220]">
+                  Latest: v{latestVersionManifest?.version || CURRENT_APP_VERSION}
+                </span>
+              </div>
+              <div className="text-[11px] leading-snug text-slate-700">
+                <span className="font-bold text-slate-900">What&apos;s New: </span>
+                {(latestVersionManifest?.whatsNew && latestVersionManifest.whatsNew.length > 0
+                  ? latestVersionManifest.whatsNew
+                  : DEFAULT_WHATS_NEW
+                ).join(' · ')}{' '}
+                <span className="font-semibold text-[#0B4A8A]">
+                  {latestVersionManifest?.recommendedAction || DEFAULT_UPGRADE_RECOMMENDATION}
+                </span>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="shrink-0 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-800 whitespace-nowrap"
-            >
-              Reload Now
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleUpgradeApp}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#0B63B8] px-3 text-xs font-extrabold text-white transition-colors hover:bg-[#09529a] whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Upgrade Now</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setUpdateBannerDismissedKey(updateKey)}
+                aria-label="Remind me later about app update"
+                className="inline-flex h-8 items-center rounded-lg border border-sky-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-sky-100 whitespace-nowrap"
+              >
+                Later
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1798,39 +2093,134 @@ export default function App() {
         </div>
       )}
 
-      {/* Live Daily Sync Alert Banner */}
-      {isSyncing && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="shrink-0 border-b border-[#8FCBFF] bg-[#EAF5FF] px-3 py-1.5 text-[#0B4A8A] sm:px-6"
-        >
-          <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-xs font-semibold">
-            <div className="flex min-w-0 items-center gap-2">
-              <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0B63B8]" />
-              <span className="truncate">
-                Daily database sync running — updating prices &amp; barcodes from live catalog server
-              </span>
+      {/* Live Daily Sync Progress Bar (shown across every screen whenever local or server daily sync is running) */}
+      {(isSyncing || dailySyncStatus?.running || reportSyncActive) && (() => {
+        const live = dailySyncStatus?.progress;
+        const usingServerLive = Boolean(live && (dailySyncStatus?.running || reportSyncActive));
+        const processed = usingServerLive
+          ? live!.processedCount
+          : syncProgress?.processed ?? 0;
+        const total = usingServerLive
+          ? live!.totalCount
+          : syncProgress?.total ?? 0;
+        const pct = usingServerLive
+          ? Math.min(100, Math.max(0, live!.percent))
+          : syncPct;
+        const phaseText = usingServerLive
+          ? live!.phase === 'loading'
+            ? 'Preparing daily sync items…'
+            : live!.phase === 'saving'
+              ? 'Saving verified price & promo updates…'
+              : total > 0
+                ? `Daily sync: ${processed.toLocaleString()}/${total.toLocaleString()} items`
+                : 'Daily sync running…'
+          : total > 0
+            ? `Daily sync: ${processed.toLocaleString()}/${total.toLocaleString()} items`
+            : 'Daily database sync running…';
+        const showIndeterminate = total === 0;
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="daily-sync-progress-banner"
+            className="shrink-0 border-b border-[#8FCBFF] bg-[#EAF5FF] px-3 py-1.5 text-[#0B4A8A] sm:px-6"
+          >
+            <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-xs font-semibold">
+              <div className="flex min-w-0 items-center gap-2">
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0B63B8]" />
+                <span className="truncate">{phaseText}</span>
+                {usingServerLive && live?.currentItemCode && (
+                  <span className="hidden shrink-0 font-mono text-[11px] font-bold text-[#0B63B8] sm:inline">
+                    #{live.currentItemCode}
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {usingServerLive && (
+                  <span className="hidden font-mono text-[10px] font-bold text-slate-600 md:inline">
+                    P:{live!.priceChangeCount} · Pr:{live!.promoChangeCount} · N:{live!.newPromoCount} · E:{live!.endedPromoCount} · DB:{live!.updatedProductsCount}
+                    {live!.failedCount > 0 ? ` · F:${live!.failedCount}` : ''}
+                  </span>
+                )}
+                <span className="font-mono text-[11px] font-bold tabular-nums">
+                  {showIndeterminate ? '…' : `${pct}%`}
+                </span>
+              </div>
             </div>
-            {syncProgress && syncProgress.total > 0 && (
-              <span className="shrink-0 font-mono text-[11px] font-bold">
-                {syncProgress.processed.toLocaleString()}/{syncProgress.total.toLocaleString()} (
-                {syncPct}%)
-              </span>
-            )}
-          </div>
-          {syncProgress && syncProgress.total > 0 && (
-            <div className="mx-auto mt-1 h-1 max-w-6xl overflow-hidden rounded-full bg-sky-200">
+            <div
+              role="progressbar"
+              aria-label="Daily sync progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={showIndeterminate ? 25 : pct}
+              className="mx-auto mt-1 h-1.5 max-w-6xl overflow-hidden rounded-full bg-sky-200"
+            >
               <div
-                className="h-full rounded-full bg-[#0B63B8] transition-all duration-300"
-                style={{width: `${syncPct}%`}}
+                className={`h-full rounded-full bg-[#0B63B8] transition-all duration-300 ${
+                  showIndeterminate ? 'w-1/3 animate-pulse' : ''
+                }`}
+                style={showIndeterminate ? undefined : {width: `${pct}%`}}
               />
             </div>
-          )}
-        </div>
+          </div>
+        );
+      })()}
+
+      {/* Compact Daily Sync Progress & Status Strip on Home when idle */}
+      {!isSyncing && !dailySyncStatus?.running && !reportSyncActive && !syncDoneBanner && activePanel === 'home' && dailySyncStatus && (
+        <button
+          type="button"
+          onClick={() => {
+            setIsScanning(false);
+            setActivePanel('database');
+          }}
+          data-testid="daily-sync-summary-strip"
+          className="shrink-0 border-b border-slate-200 bg-white px-3 py-1.5 text-left transition-colors hover:bg-slate-50 sm:px-6"
+        >
+          <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-[11px]">
+            <div className="flex min-w-0 items-center gap-2">
+              <CheckCircle2
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  (dailySyncStatus.failedCount ?? 0) > 0
+                    ? 'text-amber-600'
+                    : dailySyncStatus.lastSyncAt
+                      ? 'text-[#0F8A4B]'
+                      : 'text-slate-400'
+                }`}
+              />
+              <span className="truncate font-semibold text-slate-800">
+                {dailySyncStatus.lastSyncAt
+                  ? `Daily sync: ${dailySyncStatus.checkedCount.toLocaleString()} scanned`
+                  : `Daily 00:00 sync scheduled`}
+              </span>
+              {dailySyncStatus.lastSyncAt && (
+                <span className="hidden truncate font-mono text-[10px] text-slate-500 sm:inline">
+                  Price {dailySyncStatus.priceChangeCount} · Promo {dailySyncStatus.promoChangeCount} · New {dailySyncStatus.newPromoCount} · Ended {dailySyncStatus.endedPromoCount} · DB {dailySyncStatus.updatedProductsCount}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <div className="hidden h-1.5 w-20 overflow-hidden rounded-full bg-slate-100 sm:block">
+                <div
+                  className={`h-full rounded-full ${
+                    (dailySyncStatus.failedCount ?? 0) > 0
+                      ? 'bg-amber-500'
+                      : dailySyncStatus.lastSyncAt
+                        ? 'bg-[#0F8A4B]'
+                        : 'bg-slate-300'
+                  }`}
+                  style={{width: dailySyncStatus.lastSyncAt ? '100%' : '0%'}}
+                />
+              </div>
+              <span className="font-mono text-[10px] font-bold text-slate-700 tabular-nums">
+                {dailySyncStatus.lastSyncAt ? '100%' : '0%'}
+              </span>
+            </div>
+          </div>
+        </button>
       )}
 
-      {!isSyncing && syncDoneBanner && (
+      {!isSyncing && !dailySyncStatus?.running && !reportSyncActive && syncDoneBanner && (
         <div
           role="status"
           aria-live="polite"
@@ -1859,17 +2249,19 @@ export default function App() {
           <div
             role="status"
             data-testid="trial-top-banner"
-            className="shrink-0 border-b border-amber-300 bg-[#FFF9E6] px-3 py-2 text-[#78350F] sm:px-6"
+            className="shrink-0 border-b border-amber-300 bg-[#FFF9E6] px-3 py-1 text-[#78350F] sm:px-6"
           >
-            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
-              <span>{momoEvaluation.bannerText}</span>
+            <div className="mx-auto flex h-8 max-w-6xl flex-nowrap items-center justify-between gap-2 text-xs font-bold sm:text-sm">
+              <span className="inline-flex h-7 min-w-0 items-center truncate leading-none">
+                {momoEvaluation.bannerText}
+              </span>
               <button
                 type="button"
                 onClick={() => {
                   setIsScanning(false);
                   setShowSubscriptionPage(true);
                 }}
-                className="rounded-lg bg-[#0F8A4B] px-3 py-1 text-xs font-extrabold text-white shadow-2xs transition-colors hover:bg-[#0B6938] whitespace-nowrap"
+                className="inline-flex h-7 shrink-0 items-center justify-center rounded-lg bg-[#0F8A4B] px-3 text-xs font-extrabold text-white shadow-2xs transition-colors hover:bg-[#0B6938] whitespace-nowrap"
               >
                 Subscribe Now (10 GHS)
               </button>
@@ -1879,17 +2271,19 @@ export default function App() {
           <div
             role="status"
             data-testid="subscription-top-banner"
-            className="shrink-0 border-b border-emerald-200 bg-[#EEFAF2] px-3 py-1.5 text-[#065F46] sm:px-6"
+            className="shrink-0 border-b border-emerald-200 bg-[#EEFAF2] px-3 py-1 text-[#065F46] sm:px-6"
           >
-            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs font-bold">
-              <span>{momoEvaluation.bannerText}</span>
+            <div className="mx-auto flex h-8 max-w-6xl flex-nowrap items-center justify-between gap-2 text-xs font-bold">
+              <span className="inline-flex h-7 min-w-0 items-center truncate leading-none">
+                {momoEvaluation.bannerText}
+              </span>
               <button
                 type="button"
                 onClick={() => {
                   setIsScanning(false);
                   setShowSubscriptionPage(true);
                 }}
-                className="rounded-lg bg-[#0F8A4B] px-3 py-1 text-xs font-extrabold text-white shadow-2xs transition-colors hover:bg-[#0B6938] whitespace-nowrap"
+                className="inline-flex h-7 shrink-0 items-center justify-center rounded-lg bg-[#0F8A4B] px-3 text-xs font-extrabold text-white shadow-2xs transition-colors hover:bg-[#0B6938] whitespace-nowrap"
               >
                 Renew Subscription
               </button>
@@ -1922,9 +2316,9 @@ export default function App() {
 
       {/* Main Content */}
       <main
-        className={`app-scaled-surface mx-auto flex w-full max-w-6xl flex-1 flex-col px-2.5 pt-1.5 sm:px-6 sm:py-4 ${
+        className={`app-scaled-surface mx-auto flex w-full max-w-6xl flex-1 flex-col px-3 pt-2 sm:px-6 sm:py-4 ${
           isViewportLocked
-            ? 'min-h-0 overflow-hidden pb-1.5'
+            ? 'min-h-0 overflow-y-auto pb-4'
             : 'overflow-visible pb-6'
         }`}
       >
@@ -1936,7 +2330,7 @@ export default function App() {
           }
         >
           {activePanel === 'home' ? (
-            <div className="mx-auto h-full w-full max-w-6xl overflow-hidden">
+            <div className="mx-auto w-full max-w-6xl">
               <LandingHome
                 user={currentUser}
                 isOnline={effectiveOnline}
@@ -2008,11 +2402,13 @@ export default function App() {
                 initialPresetNonce={reportPresetNonce}
               />
             </div>
-          ) : activePanel === 'database' && currentUser.role === 'admin' ? (
+          ) : activePanel === 'database' ? (
             <div className="mx-auto w-full max-w-4xl overflow-visible">
               <ScanHistoryList
                 entries={history}
                 dbStats={dbStats}
+                dailySyncStatus={dailySyncStatus}
+                isAdmin={currentUser.role === 'admin'}
                 isSyncing={isSyncing}
                 isOnline={effectiveOnline}
                 onSyncNow={() => void handleManualSync()}
@@ -2044,6 +2440,7 @@ export default function App() {
                 envAdminOverride={Boolean(authStatus?.envAdminOverride)}
                 defaultAdminUsername={authStatus?.defaultAdminUsername}
                 dbStats={dbStats}
+                latestVersionManifest={latestVersionManifest}
                 scaleIndex={scaleIndex}
                 onScaleIndexChange={setScaleIndex}
                 onUserUpdated={handleUserUpdated}
@@ -2060,6 +2457,7 @@ export default function App() {
                       }
                     : undefined
                 }
+                onUpgradeApp={handleUpgradeApp}
                 onLogout={() => void handleLogout()}
               />
             </div>
@@ -2073,9 +2471,9 @@ export default function App() {
               />
             </div>
           ) : (
-            <div className="flex h-full min-h-0 flex-1 flex-col justify-between gap-1.5 overflow-hidden sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
-              {/* Scanner + Query Box + Desktop Action Buttons */}
-              <div className="flex shrink-0 flex-col lg:col-span-5 lg:space-y-3">
+            <div className="flex flex-1 flex-col gap-2 sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
+              {/* Scanner + Compact Manual Query + Clear & Scan Buttons immediately below scanner */}
+              <div className="flex shrink-0 flex-col gap-2 sm:gap-3 lg:col-span-5">
                 <BarcodeScannerViewport
                   barcode={barcode}
                   isScanning={isScanning}
@@ -2091,37 +2489,37 @@ export default function App() {
                   onBarcodeDetected={handleBarcodeDetected}
                 />
 
-                {/* Desktop Action Bar (Clear & Scan) */}
-                <div className="hidden grid-cols-2 gap-3 lg:grid">
+                {/* Clear (LEFT) & Scan (RIGHT) immediately below the barcode scanner */}
+                <div className="grid shrink-0 grid-cols-2 gap-2.5 sm:gap-3">
                   <button
                     type="button"
                     onClick={handleClear}
-                    className="inline-flex min-h-[54px] items-center justify-center gap-2 rounded-2xl bg-[#FCD223] px-5 py-3 text-base font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 whitespace-nowrap shrink-0"
+                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-[#FCD223] px-4 py-2 text-base font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 whitespace-nowrap shrink-0 sm:min-h-[52px] sm:px-5"
                   >
-                    <RotateCcw className="h-5 w-5" />
+                    <RotateCcw className="h-4 w-4 sm:h-5 sm:w-5" />
                     <span>Clear</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={isScanning ? handleStopScan : handleStartScan}
-                    className={`inline-flex min-h-[54px] items-center justify-center gap-2 rounded-2xl px-5 py-3 text-base font-bold text-white shadow-xs transition-colors active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 ${
+                    className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl px-4 py-2 text-base font-bold text-white shadow-xs transition-colors active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 sm:min-h-[52px] sm:px-5 ${
                       isScanning
                         ? 'bg-slate-800 hover:bg-slate-900 focus-visible:outline-slate-900'
                         : 'bg-[#EA3829] hover:bg-[#D52C1E] focus-visible:outline-[#EA3829]'
                     }`}
                   >
                     {isScanning ? (
-                      <Square className="h-5 w-5" />
+                      <Square className="h-4 w-4 sm:h-5 sm:w-5" />
                     ) : (
-                      <ScanBarcode className="h-5 w-5" />
+                      <ScanBarcode className="h-4 w-4 sm:h-5 sm:w-5" />
                     )}
                     <span>{isScanning ? 'Stop Scan' : 'Scan'}</span>
                   </button>
                 </div>
               </div>
 
-              {/* Color-Coded Item Price Display Cards + Mobile Action Buttons */}
+              {/* Color-Coded Item Information Cards below Clear and Scan */}
               <div className="flex shrink-0 flex-col gap-1.5 sm:gap-3 lg:col-span-7">
                 <PriceDisplayCard
                   barcode={barcode}
@@ -2139,40 +2537,65 @@ export default function App() {
                   onAssignBarcodeToItem={handleAssignBarcodeToItem}
                   onDismissPendingBarcode={() => setPendingScannedBarcode(null)}
                 />
-
-                {/* Mobile Action Bar (Clear & Scan) matching reference bottom placement */}
-                <div className="grid shrink-0 grid-cols-2 gap-2.5 lg:hidden">
-                  <button
-                    type="button"
-                    onClick={handleClear}
-                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-[#FCD223] px-4 py-1.5 text-base font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 whitespace-nowrap shrink-0 sm:min-h-13"
-                  >
-                    <RotateCcw className="h-4 w-4 sm:h-5 sm:w-5" />
-                    <span>Clear</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={isScanning ? handleStopScan : handleStartScan}
-                    className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl px-4 py-1.5 text-base font-bold text-white shadow-xs transition-colors active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 sm:min-h-13 ${
-                      isScanning
-                        ? 'bg-slate-800 hover:bg-slate-900 focus-visible:outline-slate-900'
-                        : 'bg-[#EA3829] hover:bg-[#D52C1E] focus-visible:outline-[#EA3829]'
-                    }`}
-                  >
-                    {isScanning ? (
-                      <Square className="h-4 w-4 sm:h-5 sm:w-5" />
-                    ) : (
-                      <ScanBarcode className="h-4 w-4 sm:h-5 sm:w-5" />
-                    )}
-                    <span>{isScanning ? 'Stop Scan' : 'Scan'}</span>
-                  </button>
-                </div>
               </div>
             </div>
           )}
         </Suspense>
       </main>
+
+      {/* Clean White 5-Icon Bottom Navigation Bar */}
+      <nav
+        aria-label="Primary navigation"
+        className="sticky bottom-0 z-30 shrink-0 border-t border-[#E0E2E7] bg-white pb-safe"
+      >
+        <div className="mx-auto grid h-12 max-w-6xl grid-cols-5 items-stretch">
+          {(
+            [
+              {id: 'scanner', label: 'Stock Lookup', Icon: MessageSquare},
+              {id: 'home', label: 'Overview', Icon: Eye},
+              {id: 'receiving', label: 'Receiving', Icon: Folder},
+              {id: 'database', label: 'Database', Icon: Database},
+              {id: 'reports', label: 'Reports', Icon: BarChart3},
+            ] as const
+          ).map(({id, label, Icon}) => {
+            const isActive =
+              activePanel === id ||
+              (id === 'home' && (activePanel === 'profile' || activePanel === 'admin'));
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-label={label}
+                aria-current={isActive ? 'page' : undefined}
+                title={label}
+                onClick={() => {
+                  setIsScanning(false);
+                  if (id === 'reports') {
+                    setReportInitialTab('register');
+                    setReportPreset('all');
+                    setReportPresetNonce((n) => n + 1);
+                  }
+                  setActivePanel(id);
+                }}
+                className="relative flex h-full w-full items-center justify-center transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#1A73E8]"
+              >
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 left-1/2 h-[2.5px] w-12 -translate-x-1/2 rounded-full bg-[#1A73E8]"
+                  />
+                )}
+                <Icon
+                  className={`h-[22px] w-[22px] transition-colors ${
+                    isActive ? 'text-[#1A73E8]' : 'text-[#5F6368]'
+                  }`}
+                  strokeWidth={1.7}
+                />
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       {showUserGuide && (
         <Suspense fallback={null}>

@@ -866,8 +866,11 @@ export function BarcodeScannerViewport({
         )}
       </div>
 
-      {/* Catalog Query Input + Lookup Button */}
-      <form onSubmit={onSubmitLookup} className="mt-1.5 flex shrink-0 items-center gap-2 sm:mt-3 sm:gap-2.5">
+      {/* Compact Catalog Query Input + Lookup Button on one horizontal line */}
+      <form
+        onSubmit={onSubmitLookup}
+        className="mx-auto mt-1.5 flex w-full max-w-sm shrink-0 items-center gap-1.5 sm:mt-2.5 sm:max-w-md sm:gap-2"
+      >
         <input
           ref={inputRef}
           id="catalog-item-query"
@@ -890,18 +893,18 @@ export function BarcodeScannerViewport({
           autoCapitalize="characters"
           spellCheck={false}
           aria-label="Item code or barcode query box"
-          className="min-h-11 min-w-0 flex-1 rounded-xl border border-[#1F2C44] bg-[#050E20] px-3 py-1.5 font-mono text-sm font-semibold text-white placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:min-h-[48px] sm:px-3.5"
+          className="h-9 min-h-9 min-w-0 flex-1 rounded-lg border border-[#1F2C44] bg-[#050E20] px-2.5 py-1 font-mono text-xs font-semibold text-white placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:h-10 sm:min-h-10 sm:px-3 sm:text-sm"
         />
 
         <button
           type="submit"
           disabled={isLoading}
-          className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#1B263B] px-3.5 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-[#25334F] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0 sm:min-h-[48px] sm:gap-2 sm:px-4"
+          className="inline-flex h-9 min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#1B263B] px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-[#25334F] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:h-10 sm:min-h-10 sm:px-3.5 sm:text-sm"
         >
           {isLoading ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
+            <Loader2 className="h-3.5 w-3.5 animate-spin sm:h-4 sm:w-4" />
           ) : (
-            <Search className="h-4 w-4" />
+            <Search className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
           )}
           <span>{isLoading ? 'Checking' : 'Lookup'}</span>
         </button>

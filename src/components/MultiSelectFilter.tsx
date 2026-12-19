@@ -9,6 +9,7 @@ interface MultiSelectFilterProps {
   selected: string[];
   onChange: (next: string[]) => void;
   disabled?: boolean;
+  className?: string;
 }
 
 export function MultiSelectFilter({
@@ -19,6 +20,7 @@ export function MultiSelectFilter({
   selected,
   onChange,
   disabled = false,
+  className = '',
 }: MultiSelectFilterProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -106,7 +108,7 @@ export function MultiSelectFilter({
         : `${selected.length} selected (${selected[0]} +${selected.length - 1})`;
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className={`relative ${className}`.trim()}>
       <div className="flex items-center justify-between gap-1">
         <label htmlFor={id} className="block text-xs font-bold text-slate-600">
           {label}
@@ -147,7 +149,7 @@ export function MultiSelectFilter({
       </button>
 
       {open && !disabled && (
-        <div className="absolute top-full right-0 left-0 z-40 mt-1 min-w-[230px] rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
+        <div className="absolute top-full left-0 z-40 mt-1 w-full min-w-[220px] max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input

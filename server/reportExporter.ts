@@ -10,7 +10,7 @@ export interface ExpiryExportMeta {
   summary: ExpiryRegisterSummary;
 }
 
-const MAX_PDF_ROWS = 5000;
+const MAX_PDF_ROWS = Number.POSITIVE_INFINITY;
 
 function diffDaysIso(targetIso: string, baseIso: string): number {
   const tp = targetIso.split('-').map(Number);
@@ -27,11 +27,11 @@ export function formatExpiryStatusLabel(expiryDate: string, todayStr: string): s
   if (daysLeft === 999999) return 'Unknown';
   if (daysLeft < 0) {
     const d = Math.abs(daysLeft);
-    return `Expired (${d}d ago)`;
+    return `Expired (${d} ${d === 1 ? 'day' : 'days'} ago)`;
   }
   if (daysLeft === 0) return 'Expires Today';
   if (daysLeft === 1) return '1 day left';
-  if (daysLeft <= 30) return `Close (${daysLeft}d left)`;
+  if (daysLeft <= 30) return `Close (${daysLeft} days left)`;
   return `${daysLeft} days left`;
 }
 
@@ -48,8 +48,30 @@ function escapeCsvCell(val: unknown): string {
 export function buildExpiryCsvBuffer(
   records: ExpiryRegisterRecord[],
   todayStr: string,
+  meta?: ExpiryExportMeta,
 ): Buffer {
-  const lines: string[] = [
+  const totalQty =
+    meta?.summary.totalQty ?? records.reduce((acc, r) => acc + (r.balanceQty || 0), 0);
+  const totalValue =
+    meta?.summary.totalValue ?? records.reduce((acc, r) => acc + (r.valueOfGoods || 0), 0);
+  const lines: string[] = [];
+
+  if (meta) {
+    lines.push(escapeCsvCell(`DEMAADI - ${meta.title}`));
+    lines.push(
+      escapeCsvCell(
+        `Generated: ${meta.todayStr} | Report Date: ${meta.reportDate || meta.todayStr} | Filters: ${meta.filtersSummary} | Sort: ${meta.sortLabel}`,
+      ),
+    );
+    lines.push(
+      escapeCsvCell(
+        `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}`,
+      ),
+    );
+    lines.push('');
+  }
+
+  lines.push(
     [
       'Store',
       'Zone',
@@ -59,12 +81,12 @@ export function buildExpiryCsvBuffer(
       'Item Description',
       'Lot No.',
       'Expiry Date',
-      'Balance Quantity',
+      'Balance Qty',
       'Price (GHS)',
       'Value of Goods (GHS)',
       'Expiry Status',
     ].join(','),
-  ];
+  );
 
   for (let i = 0; i < records.length; i += 1) {
     const r = records[i];
@@ -87,6 +109,25 @@ export function buildExpiryCsvBuffer(
         .join(','),
     );
   }
+
+  lines.push(
+    [
+      'TOTAL',
+      `${records.length.toLocaleString()} lots`,
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      totalQty,
+      '',
+      totalValue,
+      '',
+    ]
+      .map(escapeCsvCell)
+      .join(','),
+  );
 
   return Buffer.from(`\uFEFF${lines.join('\n')}`, 'utf8');
 }
@@ -113,7 +154,9 @@ function crc32(buf: Buffer): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function buildZipFromEntries(entries: Array<{name: string; data: Buffer}>): Buffer {
+function buildZipFromEntries(
+  entries: Array<{name: string; data: Buffer; storeOnly?: boolean}>,
+): Buffer {
   const localChunks: Buffer[] = [];
   const centralChunks: Buffer[] = [];
   let offset = 0;
@@ -121,14 +164,15 @@ function buildZipFromEntries(entries: Array<{name: string; data: Buffer}>): Buff
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, 'utf8');
     const uncompressed = entry.data;
-    const compressed = zlib.deflateRawSync(uncompressed, {level: 6});
+    const method = entry.storeOnly ? 0 : 8;
+    const compressed = entry.storeOnly ? uncompressed : zlib.deflateRawSync(uncompressed, {level: 6});
     const crc = crc32(uncompressed);
 
     const localHeader = Buffer.alloc(30 + nameBuf.length);
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4); // version needed
     localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
-    localHeader.writeUInt16LE(8, 8); // DEFLATE
+    localHeader.writeUInt16LE(method, 8);
     localHeader.writeUInt16LE(0, 10);
     localHeader.writeUInt16LE(0, 12);
     localHeader.writeUInt32LE(crc, 14);
@@ -145,7 +189,7 @@ function buildZipFromEntries(entries: Array<{name: string; data: Buffer}>): Buff
     centralHeader.writeUInt16LE(20, 4);
     centralHeader.writeUInt16LE(20, 6);
     centralHeader.writeUInt16LE(0x0800, 8);
-    centralHeader.writeUInt16LE(8, 10);
+    centralHeader.writeUInt16LE(method, 10);
     centralHeader.writeUInt16LE(0, 12);
     centralHeader.writeUInt16LE(0, 14);
     centralHeader.writeUInt32LE(crc, 16);
@@ -216,7 +260,7 @@ export function buildExpiryXlsxBuffer(
 
   // Row 1: Title
   rows.push(
-    `<row r="1" ht="22" customHeight="1">${xmlStrCell(0, 1, `MELCOM LIMITED - ${meta.title}`, 3)}</row>`,
+    `<row r="1" ht="22" customHeight="1">${xmlStrCell(0, 1, `DEMAADI - ${meta.title}`, 3)}</row>`,
   );
   // Row 2: Filters & Sort Info
   rows.push(
@@ -232,7 +276,7 @@ export function buildExpiryXlsxBuffer(
     `<row r="3">${xmlStrCell(
       0,
       3,
-      `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30d: ${meta.summary.expiring30DaysCount.toLocaleString()}`,
+      `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}`,
       4,
     )}</row>`,
   );
@@ -392,13 +436,251 @@ export function buildExpiryXlsxBuffer(
   ]);
 }
 
+// --- Excel 97-2003 (.xls SpreadsheetML) Generator ---
+
+export function buildExpiryXlsBuffer(
+  records: ExpiryRegisterRecord[],
+  meta: ExpiryExportMeta,
+): Buffer {
+  const rows: string[] = [];
+  const metaLine = `Generated: ${meta.todayStr} | Report Date: ${meta.reportDate || meta.todayStr} | Filters: ${meta.filtersSummary} | Sort: ${meta.sortLabel}`;
+  const summaryLine = `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}`;
+
+  rows.push(`<Row><Cell ss:StyleID="Title"><Data ss:Type="String">${escapeXml(`DEMAADI - ${meta.title}`)}</Data></Cell></Row>`);
+  rows.push(`<Row><Cell ss:StyleID="Meta"><Data ss:Type="String">${escapeXml(metaLine)}</Data></Cell></Row>`);
+  rows.push(`<Row><Cell ss:StyleID="Meta"><Data ss:Type="String">${escapeXml(summaryLine)}</Data></Cell></Row>`);
+  rows.push('<Row/>');
+
+  const headers = [
+    'Store',
+    'Zone',
+    'Department',
+    'Group',
+    'Sub Group',
+    'Item Description',
+    'Lot No.',
+    'Expiry Date',
+    'Balance Qty',
+    'Price (GHS)',
+    'Value of Goods (GHS)',
+    'Expiry Status',
+  ];
+  rows.push(
+    `<Row ss:Height="20">${headers
+      .map((h) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escapeXml(h)}</Data></Cell>`)
+      .join('')}</Row>`,
+  );
+
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
+    const status = formatExpiryStatusLabel(r.expiryDate, meta.todayStr);
+    rows.push(
+      `<Row>${[
+        `<Cell><Data ss:Type="String">${escapeXml(r.store)}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(r.zone)}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(r.department)}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(r.group)}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(r.subGroup)}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(r.itemName)}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(r.lotNo)}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(r.expiryDate)}</Data></Cell>`,
+        `<Cell ss:StyleID="Num"><Data ss:Type="Number">${Number.isFinite(r.balanceQty) ? r.balanceQty : 0}</Data></Cell>`,
+        `<Cell ss:StyleID="Num"><Data ss:Type="Number">${Number.isFinite(r.price) ? r.price : 0}</Data></Cell>`,
+        `<Cell ss:StyleID="Num"><Data ss:Type="Number">${Number.isFinite(r.valueOfGoods) ? r.valueOfGoods : 0}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(status)}</Data></Cell>`,
+      ].join('')}</Row>`,
+    );
+  }
+
+  rows.push(
+    `<Row>${[
+      '<Cell ss:Index="1" ss:StyleID="TotalLabel"><Data ss:Type="String">TOTAL</Data></Cell>',
+      `<Cell ss:Index="2" ss:StyleID="TotalLabel"><Data ss:Type="String">${escapeXml(`${records.length.toLocaleString()} lots`)}</Data></Cell>`,
+      `<Cell ss:Index="9" ss:StyleID="TotalNum"><Data ss:Type="Number">${Number.isFinite(meta.summary.totalQty) ? meta.summary.totalQty : 0}</Data></Cell>`,
+      `<Cell ss:Index="11" ss:StyleID="TotalNum"><Data ss:Type="Number">${Number.isFinite(meta.summary.totalValue) ? meta.summary.totalValue : 0}</Data></Cell>`,
+    ].join('')}</Row>`,
+  );
+
+  const widths = [116, 162, 116, 128, 128, 255, 81, 81, 81, 81, 104, 116];
+  const colsXml = widths.map((w) => `<Column ss:Width="${w}"/>`).join('');
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:x="urn:schemas-microsoft-com:office:excel"
+  xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+  <Styles>
+    <Style ss:ID="Default" ss:Name="Normal"><Alignment ss:Vertical="Center"/><Font ss:FontName="Calibri" ss:Size="10" ss:Color="#0B1220"/></Style>
+    <Style ss:ID="Title"><Font ss:FontName="Calibri" ss:Size="12" ss:Bold="1" ss:Color="#0B1220"/></Style>
+    <Style ss:ID="Meta"><Font ss:FontName="Calibri" ss:Size="9" ss:Color="#334155"/></Style>
+    <Style ss:ID="Header"><Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#0B1220" ss:Pattern="Solid"/></Style>
+    <Style ss:ID="Num"><NumberFormat ss:Format="#,##0.00"/></Style>
+    <Style ss:ID="TotalLabel"><Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#0B1220"/><Borders><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Bottom" ss:LineStyle="Double" ss:Weight="3" ss:Color="#0B1220"/></Borders></Style>
+    <Style ss:ID="TotalNum"><Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#0B1220"/><NumberFormat ss:Format="#,##0.00"/><Borders><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Bottom" ss:LineStyle="Double" ss:Weight="3" ss:Color="#0B1220"/></Borders></Style>
+  </Styles>
+  <Worksheet ss:Name="Expiry Report">
+    <Table>
+      ${colsXml}
+      ${rows.join('')}
+    </Table>
+  </Worksheet>
+</Workbook>`;
+
+  return Buffer.from(`\uFEFF${xml}`, 'utf8');
+}
+
+// --- OpenDocument Spreadsheet (.ods) Generator ---
+
+function odsStrCell(val: string, styleName?: string): string {
+  const styleAttr = styleName ? ` table:style-name="${styleName}"` : '';
+  return `<table:table-cell${styleAttr} office:value-type="string"><text:p>${escapeXml(val)}</text:p></table:table-cell>`;
+}
+
+function odsNumCell(val: number, styleName?: string): string {
+  const safe = Number.isFinite(val) ? val : 0;
+  const styleAttr = styleName ? ` table:style-name="${styleName}"` : '';
+  return `<table:table-cell${styleAttr} office:value-type="float" office:value="${safe}"><text:p>${safe}</text:p></table:table-cell>`;
+}
+
+export function buildExpiryOdsBuffer(
+  records: ExpiryRegisterRecord[],
+  meta: ExpiryExportMeta,
+): Buffer {
+  const rows: string[] = [];
+  const metaLine = `Generated: ${meta.todayStr} | Report Date: ${meta.reportDate || meta.todayStr} | Filters: ${meta.filtersSummary} | Sort: ${meta.sortLabel}`;
+  const summaryLine = `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}`;
+
+  rows.push(`<table:table-row>${odsStrCell(`DEMAADI - ${meta.title}`, 'ceTitle')}</table:table-row>`);
+  rows.push(`<table:table-row>${odsStrCell(metaLine, 'ceMeta')}</table:table-row>`);
+  rows.push(`<table:table-row>${odsStrCell(summaryLine, 'ceMeta')}</table:table-row>`);
+  rows.push('<table:table-row><table:table-cell/></table:table-row>');
+
+  const headers = [
+    'Store',
+    'Zone',
+    'Department',
+    'Group',
+    'Sub Group',
+    'Item Description',
+    'Lot No.',
+    'Expiry Date',
+    'Balance Qty',
+    'Price (GHS)',
+    'Value of Goods (GHS)',
+    'Expiry Status',
+  ];
+  rows.push(
+    `<table:table-row>${headers.map((h) => odsStrCell(h, 'ceHeader')).join('')}</table:table-row>`,
+  );
+
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
+    const status = formatExpiryStatusLabel(r.expiryDate, meta.todayStr);
+    rows.push(
+      `<table:table-row>${[
+        odsStrCell(r.store),
+        odsStrCell(r.zone),
+        odsStrCell(r.department),
+        odsStrCell(r.group),
+        odsStrCell(r.subGroup),
+        odsStrCell(r.itemName),
+        odsStrCell(r.lotNo),
+        odsStrCell(r.expiryDate),
+        odsNumCell(r.balanceQty),
+        odsNumCell(r.price),
+        odsNumCell(r.valueOfGoods),
+        odsStrCell(status),
+      ].join('')}</table:table-row>`,
+    );
+  }
+
+  rows.push(
+    `<table:table-row>${[
+      odsStrCell('TOTAL', 'ceTotal'),
+      odsStrCell(`${records.length.toLocaleString()} lots`, 'ceTotal'),
+      '<table:table-cell/>',
+      '<table:table-cell/>',
+      '<table:table-cell/>',
+      '<table:table-cell/>',
+      '<table:table-cell/>',
+      '<table:table-cell/>',
+      odsNumCell(meta.summary.totalQty, 'ceTotal'),
+      '<table:table-cell/>',
+      odsNumCell(meta.summary.totalValue, 'ceTotal'),
+      '<table:table-cell/>',
+    ].join('')}</table:table-row>`,
+  );
+
+  const colWidthsCm = [4.4, 6.1, 4.4, 4.8, 4.8, 9.6, 3.0, 3.0, 3.0, 3.0, 3.9, 4.4];
+  const colAutoStyles = colWidthsCm
+    .map(
+      (w, idx) =>
+        `<style:style style:name="co${idx}" style:family="table-column"><style:table-column-properties style:column-width="${w.toFixed(2)}cm"/></style:style>`,
+    )
+    .join('');
+  const colDecls = colWidthsCm
+    .map((_, idx) => `<table:table-column table:style-name="co${idx}"/>`)
+    .join('');
+
+  const contentXml = `<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+  office:version="1.2">
+  <office:automatic-styles>
+    ${colAutoStyles}
+    <style:style style:name="ceTitle" style:family="table-cell"><style:text-properties fo:font-weight="bold" fo:font-size="12pt" fo:color="#0B1220"/></style:style>
+    <style:style style:name="ceMeta" style:family="table-cell"><style:text-properties fo:font-size="9pt" fo:color="#334155"/></style:style>
+    <style:style style:name="ceHeader" style:family="table-cell"><style:table-cell-properties fo:background-color="#0B1220"/><style:text-properties fo:font-weight="bold" fo:font-size="10pt" fo:color="#FFFFFF"/></style:style>
+    <style:style style:name="ceTotal" style:family="table-cell"><style:table-cell-properties fo:border-top="0.5pt solid #CBD5E1" fo:border-bottom="1.5pt double #0B1220"/><style:text-properties fo:font-weight="bold" fo:font-size="10pt" fo:color="#0B1220"/></style:style>
+  </office:automatic-styles>
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="Expiry Report">
+        ${colDecls}
+        ${rows.join('')}
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>`;
+
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8"?>
+<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:version="1.2"/>`;
+  const metaXml = `<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:version="1.2"/>`;
+  const manifestXml = `<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
+  <manifest:file-entry manifest:full-path="/" manifest:version="1.2" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
+  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+  <manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>
+  <manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>`;
+
+  return buildZipFromEntries([
+    {
+      name: 'mimetype',
+      data: Buffer.from('application/vnd.oasis.opendocument.spreadsheet', 'utf8'),
+      storeOnly: true,
+    },
+    {name: 'META-INF/manifest.xml', data: Buffer.from(manifestXml, 'utf8')},
+    {name: 'styles.xml', data: Buffer.from(stylesXml, 'utf8')},
+    {name: 'meta.xml', data: Buffer.from(metaXml, 'utf8')},
+    {name: 'content.xml', data: Buffer.from(contentXml, 'utf8')},
+  ]);
+}
+
 // --- Real Landscape A4 PDF 1.4 Generator ---
 
 function pdfSafeText(raw: string, maxChars: number): string {
   const clean = (raw || '')
     .replace(/GH₵/g, 'GHS')
     .replace(/₵/g, 'GHS')
-    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\u2020/g, '\x86')
+    .replace(/[^\x20-\x7E\x86]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const sliced = clean.length > maxChars ? `${clean.slice(0, Math.max(1, maxChars - 2))}..` : clean;
@@ -450,7 +732,7 @@ export function buildExpiryPdfBuffer(
     // Top crimson banner
     cmds.push(`0.784 0.086 0.114 rg ${marginX} ${pageHeight - 54} ${tableWidth} 32 re f`);
     cmds.push(
-      pdfTextOp('F2', 13, marginX + 10, pageHeight - 36, '1 1 1', pdfSafeText(`MELCOM LIMITED - ${meta.title}`, 85)),
+      pdfTextOp('F2', 13, marginX + 10, pageHeight - 36, '1 1 1', pdfSafeText(`DEMAADI - ${meta.title}`, 85)),
     );
     cmds.push(
       pdfTextOp(
@@ -478,7 +760,7 @@ export function buildExpiryPdfBuffer(
       );
       cursorY -= 14;
 
-      const kpiText = `Lots: ${meta.summary.matchingRecords.toLocaleString()}   Qty: ${meta.summary.totalQty.toLocaleString()}   Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}   Expired: ${meta.summary.expiredCount.toLocaleString()}   Close <=30d: ${meta.summary.expiring30DaysCount.toLocaleString()}${
+      const kpiText = `Lots: ${meta.summary.matchingRecords.toLocaleString()}   Qty: ${meta.summary.totalQty.toLocaleString()}   Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}   Expired: ${meta.summary.expiredCount.toLocaleString()}   Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}${
         truncated ? `   (PDF shows top ${MAX_PDF_ROWS.toLocaleString()} rows; use Excel/CSV for full export)` : ''
       }`;
       cmds.push(`0.95 0.96 0.97 rg ${marginX} ${cursorY - 6} ${tableWidth} 18 re f`);
@@ -554,6 +836,17 @@ export function buildExpiryPdfBuffer(
         }
         cursorY -= 16;
       }
+    }
+
+    // Totals Row on last page matching Excel/ODS/CSV
+    if (p === totalPages - 1) {
+      const totalY = Math.max(40, cursorY - 2);
+      cmds.push(`0.94 0.96 0.98 rg ${marginX} ${totalY - 4} ${tableWidth} 16 re f`);
+      cmds.push(`0.043 0.071 0.125 RG 0.8 w ${marginX} ${totalY + 12} m ${pageWidth - marginX} ${totalY + 12} l S`);
+      cmds.push(pdfTextOp('F2', 7.2, cols[0].x, totalY, '0.043 0.071 0.125', 'TOTAL'));
+      cmds.push(pdfTextOp('F2', 7.2, cols[1].x, totalY, '0.043 0.071 0.125', pdfSafeText(`${records.length.toLocaleString()} lots`, cols[1].max)));
+      cmds.push(pdfTextOp('F2', 7.2, cols[6].x, totalY, '0.043 0.071 0.125', pdfSafeText(meta.summary.totalQty.toFixed(2), cols[6].max)));
+      cmds.push(pdfTextOp('F2', 7.2, cols[7].x, totalY, '0.043 0.071 0.125', pdfSafeText(meta.summary.totalValue.toFixed(2), cols[7].max)));
     }
 
     // Footer

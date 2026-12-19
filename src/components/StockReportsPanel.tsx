@@ -21,6 +21,10 @@ import {
 } from 'lucide-react';
 import {mergeDepartmentOptions, normalizeDepartmentLabel} from '../constants/departments.ts';
 import {
+  DEFAULT_STORE_BRANCHES,
+  resolveKnownOrCustomBranch,
+} from '../constants/storeBranches.ts';
+import {
   EXPIRY_SORT_OPTION_LABELS,
   type ExpiryRegisterSortBy,
   type PriceComparisonScope,
@@ -32,7 +36,10 @@ import {
   getPriceComparisonRunSummary,
   getTodayDateString,
   listPriceComparisonRecords,
+  listPriceHistoryRecords,
+  listPromoHistoryRecords,
   runDailyPriceComparison,
+  triggerServerDailySync,
   uploadExpiryRegisterCsv,
 } from '../db/catalogDb.ts';
 import type {
@@ -41,9 +48,13 @@ import type {
   PriceComparisonCategory,
   PriceComparisonRecord,
   PriceComparisonRunSummary,
+  PriceHistoryRecord,
+  PromoHistoryRecord,
+  PromoLifecycleStatus,
   StockReceiptRecord,
   StoreDepartmentActivity,
 } from '../types/catalog.ts';
+import {formatPromoStatusDisplay} from '../utils/pricePromoMonitor.ts';
 import {exportTabularReport, type ReportColumn, type ReportExportFormat} from '../utils/reportExporters.ts';
 import {MultiSelectFilter} from './MultiSelectFilter.tsx';
 
@@ -55,7 +66,15 @@ interface StockReportsPanelProps {
   initialTab?: ReportTab;
 }
 
-export type ReportTab = 'price_promo' | 'expiry' | 'register' | 'receipts';
+export type ReportTab =
+  | 'receipts'
+  | 'expiry'
+  | 'register'
+  | 'price'
+  | 'promo'
+  | 'price_promo';
+export type ReportCategory = 'receipts' | 'expiry' | 'price' | 'promo';
+export type ExpirySource = 'register' | 'store';
 export type ExpiryPreset = 'all' | 'expired' | '1day' | '7days' | '14days' | '30days' | 'thisMonth';
 type PriceCompareSortBy =
   | 'diffDesc'
@@ -66,6 +85,18 @@ type PriceCompareSortBy =
   | 'deptAsc'
   | 'checkedDesc';
 
+function resolveCategoryFromTab(tab: ReportTab): ReportCategory {
+  if (tab === 'receipts') return 'receipts';
+  if (tab === 'price' || tab === 'price_promo') return 'price';
+  if (tab === 'promo') return 'promo';
+  return 'expiry';
+}
+
+const FILTER_FIELD_CLASS =
+  'min-w-[140px] flex-1 basis-[155px] sm:basis-[165px] lg:max-w-[215px]';
+const FILTER_SEARCH_CLASS =
+  'min-w-[180px] flex-[1.3] basis-[210px] lg:max-w-[280px]';
+
 const PRICE_REPORT_META: Record<
   PriceComparisonCategory,
   {title: string; shortLabel: string; description: string; filenamePrefix: string}
@@ -73,19 +104,19 @@ const PRICE_REPORT_META: Record<
   price_change: {
     title: 'Daily Price Change Report',
     shortLabel: 'Daily Price Change',
-    description: 'DB selling price vs live item.melcom.com price',
+    description: 'DB selling price vs Demaadi Live Catalog price',
     filenamePrefix: 'daily-price-change-report',
   },
   promo_change: {
     title: 'Daily Promo Price Change Report',
     shortLabel: 'Daily Promo Price Change',
-    description: 'DB promo price vs live item.melcom.com promo price',
+    description: 'DB promo price vs Demaadi Live Catalog promo price',
     filenamePrefix: 'daily-promo-price-change-report',
   },
   new_promo: {
     title: 'New Promo Report',
     shortLabel: 'New Promo Report',
-    description: 'Items newly added to promotion on item.melcom.com',
+    description: 'Items newly added to promotion in Demaadi Live Catalog',
     filenamePrefix: 'new-promo-report',
   },
   ended_promo: {
@@ -160,7 +191,7 @@ function formatExpiryStatus(daysLeft: number | null): {
     return {label: 'Expires in 1 day', toneClass: 'text-[#D97706]'};
   }
   if (daysLeft <= 30) {
-    return {label: `Close to expiry (${daysLeft}d left)`, toneClass: 'text-[#D97706]'};
+    return {label: `Close to expiry (${daysLeft} days left)`, toneClass: 'text-[#D97706]'};
   }
   return {label: `${daysLeft} days left`, toneClass: 'text-[#0F8A4B]'};
 }
@@ -203,6 +234,9 @@ export function StockReportsPanel({
 
   const today = useMemo(() => getTodayDateString(), []);
   const [activeTab, setActiveTab] = useState<ReportTab>(initialTab);
+  const [expirySource, setExpirySource] = useState<ExpirySource>(() =>
+    initialTab === 'expiry' ? 'store' : 'register',
+  );
   const [receipts, setReceipts] = useState<StockReceiptRecord[]>([]);
   const [branches, setBranches] = useState<string[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
@@ -254,8 +288,20 @@ export function StockReportsPanel({
   const [regNotice, setRegNotice] = useState<{ok: boolean; text: string} | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Daily DB vs item.melcom.com Price & Promo comparison state
-  const [priceReportKind, setPriceReportKind] = useState<PriceComparisonCategory>('price_change');
+  // Daily DB vs Demaadi Live Catalog Price & Promo comparison + History monitoring state
+  const [priceViewMode, setPriceViewMode] = useState<'history' | 'compare'>('history');
+  const [promoViewMode, setPromoViewMode] = useState<'history' | 'compare'>('history');
+  const [priceHistoryRecords, setPriceHistoryRecords] = useState<PriceHistoryRecord[]>([]);
+  const [promoHistoryRecords, setPromoHistoryRecords] = useState<PromoHistoryRecord[]>([]);
+  const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
+  const [priceChangeFilter, setPriceChangeFilter] = useState<'all' | 'increase' | 'reduction'>('all');
+  const [promoStatusFilter, setPromoStatusFilter] = useState<'all' | PromoLifecycleStatus>('all');
+  const [promoReasonFilter, setPromoReasonFilter] = useState<
+    'all' | 'new_promo' | 'price_changed' | 'period_changed' | 'ended'
+  >('all');
+  const [promoReportKind, setPromoReportKind] = useState<
+    Exclude<PriceComparisonCategory, 'price_change'>
+  >('promo_change');
   const [compareDate, setCompareDate] = useState<string>(() => getTodayDateString());
   const [availableCompareDates, setAvailableCompareDates] = useState<string[]>([]);
   const [compareRecords, setCompareRecords] = useState<PriceComparisonRecord[]>([]);
@@ -304,16 +350,25 @@ export function StockReportsPanel({
       setCompareLoading(true);
       try {
         const targetDate = explicitDate ?? compareDate;
-        const [dates, depts, records, summary] = await Promise.all([
+        const [dates, depts, records, summary, priceHist, promoHist] = await Promise.all([
           getPriceComparisonDates(),
           getKnownCatalogDepartments(),
-          listPriceComparisonRecords(targetDate, {syncFromServer: isOnline}),
+          listPriceComparisonRecords(targetDate, {syncFromServer: true}),
           getPriceComparisonRunSummary(targetDate),
+          listPriceHistoryRecords(undefined, {syncFromServer: true}),
+          listPromoHistoryRecords(undefined, {syncFromServer: true}),
         ]);
+        setPriceHistoryRecords(priceHist);
+        setPromoHistoryRecords(promoHist);
+
         const updatedDates = await getPriceComparisonDates();
-        const mergedDates = Array.from(new Set([today, ...dates, ...updatedDates])).sort((a, b) =>
-          b.localeCompare(a),
-        );
+        const historyDates = [
+          ...priceHist.map((r) => r.dateRecorded),
+          ...promoHist.map((r) => r.dateRecorded),
+        ].filter(Boolean);
+        const mergedDates = Array.from(
+          new Set([today, ...dates, ...updatedDates, ...historyDates]),
+        ).sort((a, b) => b.localeCompare(a));
         setAvailableCompareDates(mergedDates);
         setCatalogDepts(depts);
 
@@ -404,6 +459,16 @@ export function StockReportsPanel({
   }, [loadComparisonData]);
 
   useEffect(() => {
+    const onSyncUpdated = () => {
+      void loadComparisonData();
+    };
+    window.addEventListener('demaadi:daily-sync-updated', onSyncUpdated);
+    return () => {
+      window.removeEventListener('demaadi:daily-sync-updated', onSyncUpdated);
+    };
+  }, [loadComparisonData]);
+
+  useEffect(() => {
     return () => {
       compareAbortRef.current?.abort();
     };
@@ -450,20 +515,38 @@ export function StockReportsPanel({
 
   useEffect(() => {
     setActiveTab(initialTab);
+    if (initialTab === 'register') {
+      setExpirySource('register');
+    } else if (initialTab === 'expiry') {
+      setExpirySource('store');
+    }
     applyExpiryPreset(initialExpiryPreset);
   }, [initialTab, initialExpiryPreset, initialPresetNonce, applyExpiryPreset]);
 
+  const activeCategory = resolveCategoryFromTab(activeTab);
+  const priceReportKind: PriceComparisonCategory =
+    activeCategory === 'promo' ? promoReportKind : 'price_change';
+
   const receiptFacetOptions = useMemo(() => {
-    const storeSet = new Set<string>(branches);
+    const storeMap = new Map<string, string>();
+    const addStore = (raw: string) => {
+      const resolved = resolveKnownOrCustomBranch(raw);
+      if (resolved && !storeMap.has(resolved.toLowerCase())) {
+        storeMap.set(resolved.toLowerCase(), resolved);
+      }
+    };
+    for (const def of DEFAULT_STORE_BRANCHES) addStore(def);
+    for (const b of branches) addStore(b);
+
     const zoneSet = new Set<string>();
     const deptSet = new Set<string>(departments);
     const groupSet = new Set<string>();
     const subGroupSet = new Set<string>();
 
     for (const r of receipts) {
-      const storeVal = r.storeBranch || assignedStore || 'Unassigned';
+      const storeVal = resolveKnownOrCustomBranch(r.storeBranch || assignedStore || '') || 'Unassigned';
       const deptVal = normalizeDepartmentLabel(r.department || 'GENERAL') || 'GENERAL';
-      storeSet.add(storeVal);
+      if (storeVal !== 'Unassigned') addStore(storeVal);
       zoneSet.add(storeVal);
       deptSet.add(deptVal);
       groupSet.add(deptVal);
@@ -472,13 +555,27 @@ export function StockReportsPanel({
 
     const toSorted = (s: Set<string>) => Array.from(s).filter(Boolean).sort((a, b) => a.localeCompare(b));
     return {
-      stores: toSorted(storeSet),
+      stores: Array.from(storeMap.values()).sort((a, b) => a.localeCompare(b)),
       zones: toSorted(zoneSet),
       departments: toSorted(deptSet),
       groups: toSorted(groupSet),
       subGroups: toSorted(subGroupSet),
     };
   }, [branches, departments, receipts, assignedStore]);
+
+  const registerStoreOptions = useMemo(() => {
+    const storeMap = new Map<string, string>();
+    for (const def of DEFAULT_STORE_BRANCHES) {
+      storeMap.set(def.toLowerCase(), def);
+    }
+    for (const raw of regData?.facets.stores ?? []) {
+      const resolved = resolveKnownOrCustomBranch(raw);
+      if (resolved && !storeMap.has(resolved.toLowerCase())) {
+        storeMap.set(resolved.toLowerCase(), resolved);
+      }
+    }
+    return Array.from(storeMap.values()).sort((a, b) => a.localeCompare(b));
+  }, [regData?.facets.stores]);
 
   const scopedReceipts = useMemo(() => {
     const storeFilterSet = new Set(selectedStores.map((s) => s.toLowerCase()));
@@ -630,6 +727,18 @@ export function StockReportsPanel({
     };
   }, [expiryFiltered, today]);
 
+  const expiryAlertTotals = useMemo(() => {
+    let expired = 0;
+    let due30 = 0;
+    for (const r of scopedReceipts) {
+      const d = diffDaysFromToday(r.expiryDate, today);
+      if (d === null) continue;
+      if (d < 0) expired += 1;
+      else if (d <= 30) due30 += 1;
+    }
+    return {expired, due30, total: expired + due30};
+  }, [scopedReceipts, today]);
+
   const receiptFiltered = useMemo(() => {
     const q = receiptSearch.trim().toUpperCase();
     const filtered = scopedReceipts.filter((rec) => {
@@ -649,7 +758,8 @@ export function StockReportsPanel({
     return sortReceiptRows(filtered, storeSortBy);
   }, [scopedReceipts, receivedFrom, receivedTo, receiptSearch, sortReceiptRows, storeSortBy]);
 
-  const activeRows = activeTab === 'expiry' ? expiryFiltered : receiptFiltered;
+  const activeRows =
+    activeCategory === 'expiry' && expirySource === 'store' ? expiryFiltered : receiptFiltered;
 
   const storeDepartmentActivities = useMemo(() => {
     const map = new Map<string, StoreDepartmentActivity>();
@@ -779,9 +889,158 @@ export function StockReportsPanel({
   }, [compareRecords]);
 
   const compareDepartmentOptions = useMemo(() => {
-    const depts = compareRecords.map((r) => r.department || 'GENERAL');
+    const depts = [
+      ...compareRecords.map((r) => r.department || 'GENERAL'),
+      ...priceHistoryRecords.map((r) => r.department || 'GENERAL'),
+      ...promoHistoryRecords.map((r) => r.department || 'GENERAL'),
+    ];
     return mergeDepartmentOptions(catalogDepts, depts);
-  }, [catalogDepts, compareRecords]);
+  }, [catalogDepts, compareRecords, priceHistoryRecords, promoHistoryRecords]);
+
+  const filteredPriceHistoryRows = useMemo(() => {
+    const q = compareSearch.trim().toUpperCase();
+    const deptSet = new Set(compareDepts.map((d) => normalizeDepartmentLabel(d).toLowerCase()));
+
+    const filtered = priceHistoryRecords.filter((rec) => {
+      if (historyDateFilter && rec.dateRecorded !== historyDateFilter) return false;
+      if (priceChangeFilter !== 'all' && rec.changeType !== priceChangeFilter) return false;
+      if (deptSet.size > 0) {
+        const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
+        if (!deptSet.has(recDept)) return false;
+      }
+      if (q) {
+        const hit =
+          rec.itemCode.toUpperCase().includes(q) ||
+          rec.itemName.toUpperCase().includes(q) ||
+          (rec.barcode || '').toUpperCase().includes(q) ||
+          (rec.department || '').toUpperCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+
+    const sorted = [...filtered];
+    if (compareSortBy === 'diffDesc') {
+      sorted.sort((a, b) => Math.abs(b.priceDiff) - Math.abs(a.priceDiff));
+    } else if (compareSortBy === 'increaseDesc') {
+      sorted.sort((a, b) => b.priceDiff - a.priceDiff);
+    } else if (compareSortBy === 'dropDesc') {
+      sorted.sort((a, b) => a.priceDiff - b.priceDiff);
+    } else if (compareSortBy === 'codeAsc') {
+      sorted.sort((a, b) => a.itemCode.localeCompare(b.itemCode));
+    } else if (compareSortBy === 'nameAsc') {
+      sorted.sort((a, b) => a.itemName.localeCompare(b.itemName));
+    } else if (compareSortBy === 'deptAsc') {
+      sorted.sort(
+        (a, b) =>
+          (a.department || 'GENERAL').localeCompare(b.department || 'GENERAL') ||
+          a.itemName.localeCompare(b.itemName),
+      );
+    } else {
+      sorted.sort(
+        (a, b) =>
+          b.dateRecorded.localeCompare(a.dateRecorded) ||
+          b.detectedAt.localeCompare(a.detectedAt),
+      );
+    }
+    return sorted;
+  }, [
+    priceHistoryRecords,
+    historyDateFilter,
+    priceChangeFilter,
+    compareDepts,
+    compareSearch,
+    compareSortBy,
+  ]);
+
+  const priceHistorySummary = useMemo(() => {
+    let increases = 0;
+    let reductions = 0;
+    let netDiff = 0;
+    for (const r of priceHistoryRecords) {
+      if (historyDateFilter && r.dateRecorded !== historyDateFilter) continue;
+      if (r.changeType === 'increase') increases += 1;
+      else if (r.changeType === 'reduction') reductions += 1;
+      netDiff += Number.isFinite(r.priceDiff) ? r.priceDiff : 0;
+    }
+    return {
+      total: increases + reductions,
+      increases,
+      reductions,
+      netDiff: Math.round(netDiff * 100) / 100,
+    };
+  }, [priceHistoryRecords, historyDateFilter]);
+
+  const promoHistoryStatusCounts = useMemo(() => {
+    let active = 0;
+    let upcoming = 0;
+    let ended = 0;
+    for (const r of promoHistoryRecords) {
+      if (historyDateFilter && r.dateRecorded !== historyDateFilter) continue;
+      if (r.promoStatus === 'Active') active += 1;
+      else if (r.promoStatus === 'Upcoming') upcoming += 1;
+      else ended += 1;
+    }
+    return {active, upcoming, ended, total: active + upcoming + ended};
+  }, [promoHistoryRecords, historyDateFilter]);
+
+  const filteredPromoHistoryRows = useMemo(() => {
+    const q = compareSearch.trim().toUpperCase();
+    const deptSet = new Set(compareDepts.map((d) => normalizeDepartmentLabel(d).toLowerCase()));
+
+    const filtered = promoHistoryRecords.filter((rec) => {
+      if (historyDateFilter && rec.dateRecorded !== historyDateFilter) return false;
+      if (promoStatusFilter !== 'all' && rec.promoStatus !== promoStatusFilter) return false;
+      if (promoReasonFilter !== 'all' && rec.changeReason !== promoReasonFilter) return false;
+      if (deptSet.size > 0) {
+        const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
+        if (!deptSet.has(recDept)) return false;
+      }
+      if (q) {
+        const hit =
+          rec.itemCode.toUpperCase().includes(q) ||
+          rec.itemName.toUpperCase().includes(q) ||
+          (rec.barcode || '').toUpperCase().includes(q) ||
+          (rec.department || '').toUpperCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+
+    const sorted = [...filtered];
+    if (compareSortBy === 'diffDesc') {
+      sorted.sort((a, b) => (b.normalPrice - b.promoPrice) - (a.normalPrice - a.promoPrice));
+    } else if (compareSortBy === 'increaseDesc') {
+      sorted.sort((a, b) => b.promoPrice - a.promoPrice);
+    } else if (compareSortBy === 'dropDesc') {
+      sorted.sort((a, b) => a.promoPrice - b.promoPrice);
+    } else if (compareSortBy === 'codeAsc') {
+      sorted.sort((a, b) => a.itemCode.localeCompare(b.itemCode));
+    } else if (compareSortBy === 'nameAsc') {
+      sorted.sort((a, b) => a.itemName.localeCompare(b.itemName));
+    } else if (compareSortBy === 'deptAsc') {
+      sorted.sort(
+        (a, b) =>
+          (a.department || 'GENERAL').localeCompare(b.department || 'GENERAL') ||
+          a.itemName.localeCompare(b.itemName),
+      );
+    } else {
+      sorted.sort(
+        (a, b) =>
+          b.dateRecorded.localeCompare(a.dateRecorded) ||
+          b.detectedAt.localeCompare(a.detectedAt),
+      );
+    }
+    return sorted;
+  }, [
+    promoHistoryRecords,
+    historyDateFilter,
+    promoStatusFilter,
+    promoReasonFilter,
+    compareDepts,
+    compareSearch,
+    compareSortBy,
+  ]);
 
   const activePriceReportRows = useMemo(() => {
     const q = compareSearch.trim().toUpperCase();
@@ -838,7 +1097,7 @@ export function StockReportsPanel({
   }, [compareRecords, priceReportKind, compareDepts, compareSearch, compareSortBy]);
 
   const handleRunPriceComparison = async () => {
-    if (!isOnline || compareRunning) return;
+    if (compareRunning) return;
     if (compareScope === 'department' && compareDepts.length === 0) {
       setRegNotice({
         ok: false,
@@ -853,6 +1112,10 @@ export function StockReportsPanel({
     hasPickedCompareDateRef.current = true;
     setCompareDate(today);
     try {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('demaadi:daily-sync-started'));
+      }
+      const serverSyncPromise = triggerServerDailySync().catch(() => null);
       const result = await runDailyPriceComparison({
         scope: compareScope,
         departments: compareDepts,
@@ -863,16 +1126,62 @@ export function StockReportsPanel({
           void listPriceComparisonRecords(today).then(setCompareRecords);
         },
       });
-      setCompareSummary(result);
+      const serverStatus = await serverSyncPromise;
+      if (typeof window !== 'undefined' && serverStatus) {
+        window.dispatchEvent(
+          new CustomEvent('demaadi:daily-sync-updated', {detail: serverStatus}),
+        );
+      }
+      const mergedSummary: PriceComparisonRunSummary = serverStatus
+        ? {
+            ...result,
+            syncRef: result.syncRef || serverStatus.syncRef || undefined,
+            updatedProductsCount: Math.max(
+              result.updatedProductsCount ?? 0,
+              serverStatus.updatedProductsCount ?? 0,
+            ),
+            promoUpdatedCount: Math.max(
+              result.promoUpdatedCount ?? 0,
+              serverStatus.promoUpdatedCount ?? 0,
+            ),
+            attentionCount: Math.max(
+              result.attentionCount ?? 0,
+              serverStatus.attentionCount ?? 0,
+            ),
+            failedCount: Math.max(
+              result.failedCount ?? 0,
+              serverStatus.failedCount ?? 0,
+            ),
+            attentionItems:
+              (result.attentionItems?.length ?? 0) > 0
+                ? result.attentionItems
+                : serverStatus.attentionItems ?? [],
+          }
+        : result;
+      setCompareSummary(mergedSummary);
       await loadComparisonData(today);
+
+      const failedCount = mergedSummary.failedCount ?? 0;
+      const attentionCount = mergedSummary.attentionCount ?? 0;
+      const updatedDb = mergedSummary.updatedProductsCount ?? 0;
+      const promoUpdated = mergedSummary.promoUpdatedCount ?? 0;
+      const noChanges =
+        mergedSummary.priceChangeCount === 0 &&
+        mergedSummary.promoChangeCount === 0 &&
+        mergedSummary.newPromoCount === 0 &&
+        promoUpdated === 0 &&
+        mergedSummary.endedPromoCount === 0;
+
       setRegNotice({
-        ok: result.errorCount === 0 || result.comparedCount > 0,
-        text: `Compared ${result.comparedCount.toLocaleString()} item(s) against item.melcom.com — ${result.priceChangeCount} price change(s), ${result.promoChangeCount} promo change(s), ${result.newPromoCount} new promo(s), ${result.endedPromoCount} ended promo(s).`,
+        ok: failedCount === 0,
+        text: noChanges
+          ? `Refreshed ${mergedSummary.comparedCount.toLocaleString()} item(s) against latest baseline — NO CHANGE detected (${failedCount} failed, ${attentionCount} attention).`
+          : `Sync ${mergedSummary.syncRef || ''} complete — scanned ${mergedSummary.comparedCount.toLocaleString()}, ${mergedSummary.priceChangeCount} price change(s), ${mergedSummary.promoChangeCount} promo change(s), ${mergedSummary.newPromoCount} new promo(s), ${promoUpdated} promo(s) updated, ${mergedSummary.endedPromoCount} ended, ${updatedDb} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`,
       });
     } catch (err) {
       setRegNotice({
         ok: false,
-        text: err instanceof Error ? err.message : 'Unable to complete daily Melcom comparison.',
+        text: err instanceof Error ? err.message : 'Unable to complete daily Demaadi sync & update.',
       });
     } finally {
       compareAbortRef.current = null;
@@ -888,7 +1197,229 @@ export function StockReportsPanel({
     setExportingFormat(format);
     setRegNotice(null);
     try {
-      if (activeTab === 'price_promo') {
+      if (activeCategory === 'price' && priceViewMode === 'history') {
+        const rows = filteredPriceHistoryRows;
+        const filterParts: string[] = [
+          `Date: ${historyDateFilter || 'All Retained (40 days)'}`,
+        ];
+        if (priceChangeFilter !== 'all') {
+          filterParts.push(
+            `Change: ${priceChangeFilter === 'increase' ? 'Price Increases' : 'Price Reductions'}`,
+          );
+        }
+        if (compareDepts.length > 0) filterParts.push(`Dept: ${compareDepts.join(', ')}`);
+        if (compareSearch.trim()) filterParts.push(`Search: "${compareSearch.trim()}"`);
+
+        const columns: ReportColumn<PriceHistoryRecord>[] = [
+          {
+            header: 'Date Recorded',
+            excelWidth: 14,
+            pdfMaxChars: 10,
+            pdfRatio: 9,
+            getValue: (r) => r.dateRecorded,
+          },
+          {
+            header: 'Item Code',
+            excelWidth: 14,
+            pdfMaxChars: 12,
+            pdfRatio: 9,
+            getValue: (r) => r.itemCode,
+          },
+          {
+            header: 'Item Description',
+            excelWidth: 40,
+            pdfMaxChars: 30,
+            pdfRatio: 22,
+            getValue: (r) => r.itemName,
+          },
+          {
+            header: 'Department',
+            excelWidth: 20,
+            pdfMaxChars: 15,
+            pdfRatio: 11,
+            getValue: (r) => r.department || 'GENERAL',
+          },
+          {
+            header: 'Previous Price (GHS)',
+            excelWidth: 16,
+            pdfMaxChars: 11,
+            pdfRatio: 9,
+            type: 'number',
+            getValue: (r) => r.previousPrice,
+          },
+          {
+            header: 'New Price (GHS)',
+            excelWidth: 16,
+            pdfMaxChars: 11,
+            pdfRatio: 9,
+            type: 'number',
+            getValue: (r) => r.newPrice,
+          },
+          {
+            header: 'Price Difference (GHS)',
+            excelWidth: 18,
+            pdfMaxChars: 12,
+            pdfRatio: 9,
+            type: 'number',
+            getValue: (r) => r.priceDiff,
+            getPdfTextColor: (r) =>
+              r.priceDiff > 0 ? '0.784 0.086 0.114' : '0.06 0.54 0.29',
+          },
+          {
+            header: 'Change Type',
+            excelWidth: 14,
+            pdfMaxChars: 11,
+            pdfRatio: 8,
+            getValue: (r) => (r.changeType === 'increase' ? 'Increase' : 'Reduction'),
+            getPdfTextColor: (r) =>
+              r.changeType === 'increase' ? '0.784 0.086 0.114' : '0.06 0.54 0.29',
+          },
+          {
+            header: 'Detected At',
+            excelWidth: 20,
+            pdfMaxChars: 16,
+            pdfRatio: 11,
+            getValue: (r) => (r.detectedAt || '').slice(0, 19).replace('T', ' '),
+          },
+        ];
+
+        const totalDiff = Math.round(rows.reduce((acc, r) => acc + r.priceDiff, 0) * 100) / 100;
+        const incCount = rows.filter((r) => r.changeType === 'increase').length;
+        const decCount = rows.filter((r) => r.changeType === 'reduction').length;
+
+        await exportTabularReport(format, {
+          title: 'Daily Price Monitoring Report',
+          reportDate: historyDateFilter || today,
+          todayStr: today,
+          filtersSummary: filterParts.join(' | '),
+          sortLabel: PRICE_COMPARE_SORT_LABELS[compareSortBy],
+          summaryLine: `Records: ${rows.length.toLocaleString()} | Increases: ${incCount.toLocaleString()} | Reductions: ${decCount.toLocaleString()} | Net Price Diff: ${formatDiff(totalDiff)}`,
+          filenameBase: `daily-price-monitoring-${historyDateFilter || today}`,
+          sheetName: 'Price Monitoring',
+          columns,
+          rows,
+          totalsRow: {
+            0: 'TOTAL',
+            2: `${rows.length.toLocaleString()} change(s)`,
+            6: totalDiff,
+          },
+        });
+        return;
+      }
+
+      if (activeCategory === 'promo' && promoViewMode === 'history') {
+        const rows = filteredPromoHistoryRows;
+        const filterParts: string[] = [
+          `Date: ${historyDateFilter || 'All Active & Retained'}`,
+        ];
+        if (promoStatusFilter !== 'all') {
+          filterParts.push(`Status: ${formatPromoStatusDisplay(promoStatusFilter)}`);
+        }
+        if (promoReasonFilter !== 'all') {
+          filterParts.push(`Change: ${promoReasonFilter.replace(/_/g, ' ')}`);
+        }
+        if (compareDepts.length > 0) filterParts.push(`Dept: ${compareDepts.join(', ')}`);
+        if (compareSearch.trim()) filterParts.push(`Search: "${compareSearch.trim()}"`);
+
+        const columns: ReportColumn<PromoHistoryRecord>[] = [
+          {
+            header: 'Item Code',
+            excelWidth: 14,
+            pdfMaxChars: 12,
+            pdfRatio: 8,
+            getValue: (r) => r.itemCode,
+          },
+          {
+            header: 'Item Description',
+            excelWidth: 36,
+            pdfMaxChars: 26,
+            pdfRatio: 19,
+            getValue: (r) => r.itemName,
+          },
+          {
+            header: 'Department',
+            excelWidth: 18,
+            pdfMaxChars: 14,
+            pdfRatio: 10,
+            getValue: (r) => r.department || 'GENERAL',
+          },
+          {
+            header: 'Normal Price (GHS)',
+            excelWidth: 15,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            type: 'number',
+            getValue: (r) => r.normalPrice,
+          },
+          {
+            header: 'Promo Price (GHS)',
+            excelWidth: 15,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            type: 'number',
+            getValue: (r) => r.promoPrice,
+          },
+          {
+            header: 'Promo Start Date',
+            excelWidth: 15,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            getValue: (r) => r.promoStartDate || '—',
+          },
+          {
+            header: 'Promo End Date',
+            excelWidth: 15,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            getValue: (r) => r.promoEndDate || '—',
+          },
+          {
+            header: 'Date Recorded',
+            excelWidth: 14,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            getValue: (r) => r.dateRecorded,
+          },
+          {
+            header: 'Promo Status',
+            excelWidth: 14,
+            pdfMaxChars: 12,
+            pdfRatio: 9,
+            getValue: (r) => formatPromoStatusDisplay(r.promoStatus),
+            getPdfTextColor: (r) =>
+              r.promoStatus === 'Ended'
+                ? '0.784 0.086 0.114'
+                : r.promoStatus === 'Upcoming'
+                  ? '0.043 0.388 0.722'
+                  : '0.06 0.54 0.29',
+          },
+        ];
+
+        const activeC = rows.filter((r) => r.promoStatus === 'Active').length;
+        const upcomingC = rows.filter((r) => r.promoStatus === 'Upcoming').length;
+        const endedC = rows.filter((r) => r.promoStatus === 'Ended').length;
+
+        await exportTabularReport(format, {
+          title: 'Daily Promo Monitoring Report',
+          reportDate: historyDateFilter || today,
+          todayStr: today,
+          filtersSummary: filterParts.join(' | '),
+          sortLabel: PRICE_COMPARE_SORT_LABELS[compareSortBy],
+          summaryLine: `Promos: ${rows.length.toLocaleString()} | Active: ${activeC} | Upcoming: ${upcomingC} | ${formatPromoStatusDisplay('Ended')}: ${endedC}`,
+          filenameBase: `daily-promo-monitoring-${historyDateFilter || today}`,
+          sheetName: 'Promo Monitoring',
+          columns,
+          rows,
+          totalsRow: {
+            0: 'TOTAL',
+            1: `${rows.length.toLocaleString()} promo record(s)`,
+            8: `${activeC} Active / ${endedC} ${formatPromoStatusDisplay('Ended')}`,
+          },
+        });
+        return;
+      }
+
+      if (activeCategory === 'price' || activeCategory === 'promo') {
         const meta = PRICE_REPORT_META[priceReportKind];
         const rows = activePriceReportRows;
         const filterParts: string[] = [`Report Date: ${compareDate}`];
@@ -933,8 +1464,8 @@ export function StockReportsPanel({
             getValue: (r) => r.dbSellingPrice,
           },
           {
-            header: 'Live Melcom Price',
-            excelWidth: 17,
+            header: 'Demaadi Live Price',
+            excelWidth: 18,
             pdfMaxChars: 11,
             pdfRatio: 9,
             type: 'number',
@@ -977,7 +1508,9 @@ export function StockReportsPanel({
             pdfRatio: 12,
             getValue: (r) => {
               if (r.isNewPromo) return `NEW (${r.livePromoPrice.toFixed(2)})`;
-              if (r.isEndedPromo) return `ENDED (was ${r.dbPromoPrice.toFixed(2)})`;
+              if (r.isEndedPromo) {
+                return `${formatPromoStatusDisplay('Ended')} (was ${r.dbPromoPrice.toFixed(2)})`;
+              }
               if (r.hasPromoChange) return formatDiff(r.promoDiff);
               return '—';
             },
@@ -1008,7 +1541,7 @@ export function StockReportsPanel({
           todayStr: today,
           filtersSummary: filterParts.join(' | '),
           sortLabel: PRICE_COMPARE_SORT_LABELS[compareSortBy],
-          summaryLine: `Report: ${meta.title} | Items: ${rows.length.toLocaleString()} | Source: Local Database vs item.melcom.com`,
+          summaryLine: `Report: ${meta.title} | Items: ${rows.length.toLocaleString()} | Source: Local Database vs Demaadi Live Catalog`,
           filenameBase: `${meta.filenamePrefix}-${compareDate}`,
           sheetName: meta.shortLabel.slice(0, 31),
           columns,
@@ -1023,7 +1556,7 @@ export function StockReportsPanel({
         return;
       }
 
-      if (activeTab === 'register') {
+      if (activeCategory === 'expiry' && expirySource === 'register') {
         const withinNum =
           expiryWithinDays.trim() !== '' && Number.isFinite(Number(expiryWithinDays))
             ? Math.max(0, Math.floor(Number(expiryWithinDays)))
@@ -1049,7 +1582,8 @@ export function StockReportsPanel({
         return;
       }
 
-      const rows = activeTab === 'expiry' ? expiryFiltered : receiptFiltered;
+      const isStoreExpiry = activeCategory === 'expiry';
+      const rows = isStoreExpiry ? expiryFiltered : receiptFiltered;
       const storeLabelList = isAdmin ? selectedStores : assignedStore ? [assignedStore] : [];
       const filterParts: string[] = [];
       if (storeLabelList.length > 0) filterParts.push(`Stores: ${storeLabelList.join(', ')}`);
@@ -1061,8 +1595,15 @@ export function StockReportsPanel({
       if (selectedSubGroups.length > 0) {
         filterParts.push(`Sub Groups: ${selectedSubGroups.join(', ')}`);
       }
-      if (activeTab === 'expiry' && expiryPreset !== 'all') {
+      if (isStoreExpiry && expiryPreset !== 'all') {
         filterParts.push(`Window: ${expiryPreset}`);
+      }
+      if (!isStoreExpiry && (receivedFrom || receivedTo)) {
+        filterParts.push(`Received: ${receivedFrom || '...'} to ${receivedTo || '...'}`);
+      }
+      const searchUsed = isStoreExpiry ? expirySearch.trim() : receiptSearch.trim();
+      if (searchUsed) {
+        filterParts.push(`Search: "${searchUsed}"`);
       }
       const columns: ReportColumn<StockReceiptRecord>[] = [
         {
@@ -1159,17 +1700,16 @@ export function StockReportsPanel({
       const totalQty = rows.reduce((acc, r) => acc + r.quantity, 0);
 
       await exportTabularReport(format, {
-        title: activeTab === 'expiry' ? 'Store Expiry Report' : 'Store Stock Receipts Report',
+        title: isStoreExpiry ? 'Store Expiry Report' : 'Stock Receipt Report',
         reportDate: today,
         todayStr: today,
         filtersSummary: filterParts.length > 0 ? filterParts.join(' | ') : 'All Records',
         sortLabel: STORE_RECEIPT_SORT_LABELS[storeSortBy],
         summaryLine: `Entries: ${rows.length.toLocaleString()} | Cartons: ${Math.round(totalCartons * 100) / 100} | Total Qty: ${Math.round(totalQty * 100) / 100}`,
-        filenameBase:
-          activeTab === 'expiry'
-            ? `store-expiry-report-${today}`
-            : `stock-receipt-report-${today}`,
-        sheetName: activeTab === 'expiry' ? 'Store Expiry' : 'Stock Receipts',
+        filenameBase: isStoreExpiry
+          ? `store-expiry-report-${today}`
+          : `stock-receipt-report-${today}`,
+        sheetName: isStoreExpiry ? 'Store Expiry' : 'Stock Receipt',
         columns,
         rows,
         totalsRow: {
@@ -1221,7 +1761,7 @@ export function StockReportsPanel({
     selectedGroups.length > 0 ||
     selectedSubGroups.length > 0 ||
     storeSortBy !== 'expiryAsc' ||
-    (activeTab === 'expiry'
+    (activeCategory === 'expiry'
       ? expiryPreset !== 'all' ||
         Boolean(expiryFrom || expiryTo || expiryExactDate || expiryWithinDays || expirySearch)
       : Boolean(receivedFrom || receivedTo || receiptSearch));
@@ -1233,7 +1773,7 @@ export function StockReportsPanel({
     setSelectedGroups([]);
     setSelectedSubGroups([]);
     setStoreSortBy('expiryAsc');
-    if (activeTab === 'expiry') {
+    if (activeCategory === 'expiry') {
       setExpiryPreset('all');
       setExpiryFrom('');
       setExpiryTo('');
@@ -1263,201 +1803,773 @@ export function StockReportsPanel({
     );
   }
 
+  const isExportDisabled =
+    Boolean(exportingFormat) ||
+    (activeCategory === 'price'
+      ? (priceViewMode === 'history'
+          ? filteredPriceHistoryRows.length === 0
+          : activePriceReportRows.length === 0)
+      : activeCategory === 'promo'
+        ? (promoViewMode === 'history'
+            ? filteredPromoHistoryRows.length === 0
+            : activePriceReportRows.length === 0)
+        : activeCategory === 'expiry' && expirySource === 'register'
+          ? (regData?.summary.matchingRecords ?? 0) === 0
+          : activeRows.length === 0);
+
+  const hasActiveCompareFilters =
+    compareDepts.length > 0 ||
+    Boolean(compareSearch.trim()) ||
+    Boolean(historyDateFilter) ||
+    priceChangeFilter !== 'all' ||
+    promoStatusFilter !== 'all' ||
+    promoReasonFilter !== 'all';
+  const clearCompareFilters = () => {
+    setCompareDepts([]);
+    setCompareSearch('');
+    setHistoryDateFilter('');
+    setPriceChangeFilter('all');
+    setPromoStatusFilter('all');
+    setPromoReasonFilter('all');
+    setCompareSortBy('diffDesc');
+  };
+
+  const renderPriceHistoryTable = () => (
+    <section className="rounded-2xl border border-slate-200 bg-white">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 sm:px-5">
+        <div>
+          <h4 className="font-display text-base font-extrabold text-[#0B1220]">
+            Daily Price Monitoring History
+          </h4>
+          <p className="text-xs text-slate-500">
+            Selling price increases &amp; reductions retained for 40 days
+            {historyDateFilter ? ` · Date ${historyDateFilter}` : ' · All retained dates'}
+          </p>
+        </div>
+        <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
+          {filteredPriceHistoryRows.length.toLocaleString()}{' '}
+          {filteredPriceHistoryRows.length === 1 ? 'record' : 'records'}
+        </span>
+      </div>
+
+      {compareLoading ? (
+        <p className="py-10 text-center text-xs font-medium text-slate-500">
+          Loading price monitoring history...
+        </p>
+      ) : filteredPriceHistoryRows.length === 0 ? (
+        <div className="px-4 py-10 text-center">
+          <TrendingUp className="mx-auto h-7 w-7 text-slate-300" />
+          <p className="mt-2 text-sm font-bold text-slate-700">
+            No price changes recorded for the selected filters
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Run Daily Sync or click &ldquo;Compare DB vs Demaadi Live&rdquo; above to detect and
+            store selling price changes.
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="hidden overflow-x-auto md:block">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
+                  <th className="px-3.5 py-3">Date Recorded</th>
+                  <th className="px-3.5 py-3">Item Code</th>
+                  <th className="px-3.5 py-3">Item Description</th>
+                  <th className="px-3.5 py-3">Department</th>
+                  <th className="px-3.5 py-3 text-right">Previous Price</th>
+                  <th className="px-3.5 py-3 text-right">New Price</th>
+                  <th className="px-3.5 py-3 text-right">Price Difference</th>
+                  <th className="px-3.5 py-3">Change</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredPriceHistoryRows.map((rec) => {
+                  const isInc = rec.changeType === 'increase' || rec.priceDiff > 0;
+                  const diffTone = isInc ? 'text-[#C8161D]' : 'text-[#0F8A4B]';
+                  return (
+                    <tr key={rec.id} className="hover:bg-slate-50/70">
+                      <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
+                        {rec.dateRecorded}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
+                        {rec.itemCode}
+                      </td>
+                      <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
+                        {rec.itemName}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-slate-600">
+                        {rec.department || 'GENERAL'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                        {formatGhs(rec.previousPrice)}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                        {formatGhs(rec.newPrice)}
+                      </td>
+                      <td className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${diffTone}`}>
+                        <span className="inline-flex items-center justify-end gap-0.5">
+                          {isInc ? (
+                            <ArrowUpRight className="h-3.5 w-3.5" />
+                          ) : (
+                            <ArrowDownRight className="h-3.5 w-3.5" />
+                          )}
+                          {formatDiff(rec.priceDiff)}
+                          {rec.priceDiffPct !== null
+                            ? ` (${rec.priceDiffPct > 0 ? '+' : ''}${rec.priceDiffPct}%)`
+                            : ''}
+                        </span>
+                      </td>
+                      <td className={`px-3.5 py-2.5 font-bold ${diffTone}`}>
+                        {isInc ? 'Increase' : 'Reduction'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <ul className="divide-y divide-slate-100 md:hidden">
+            {filteredPriceHistoryRows.map((rec) => {
+              const isInc = rec.changeType === 'increase' || rec.priceDiff > 0;
+              return (
+                <li key={rec.id} className="px-4 py-3 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="font-display text-sm font-bold text-slate-900">{rec.itemName}</p>
+                    <span className="shrink-0 font-mono font-bold text-slate-800">
+                      {rec.itemCode}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-slate-500">
+                    {rec.department || 'GENERAL'} · Recorded {rec.dateRecorded}
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 p-2 font-mono tabular-nums">
+                    <span className="font-bold text-slate-900">
+                      GH₵ {formatGhs(rec.previousPrice)} → GH₵ {formatGhs(rec.newPrice)}
+                    </span>
+                    <span className={`font-bold ${isInc ? 'text-[#C8161D]' : 'text-[#0F8A4B]'}`}>
+                      {isInc ? 'Increase' : 'Reduction'} ({formatDiff(rec.priceDiff)})
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+
+  const renderPromoHistoryTable = () => (
+    <section className="rounded-2xl border border-slate-200 bg-white">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 sm:px-5">
+        <div>
+          <h4 className="font-display text-base font-extrabold text-[#0B1220]">
+            Daily Promo Monitoring History
+          </h4>
+          <p className="text-xs text-slate-500">
+            Active promos stay retained; ended promos show {formatPromoStatusDisplay('Ended')} and
+            remain for 2 days after ending
+          </p>
+        </div>
+        <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
+          {filteredPromoHistoryRows.length.toLocaleString()}{' '}
+          {filteredPromoHistoryRows.length === 1 ? 'record' : 'records'}
+        </span>
+      </div>
+
+      {compareLoading ? (
+        <p className="py-10 text-center text-xs font-medium text-slate-500">
+          Loading promotional history...
+        </p>
+      ) : filteredPromoHistoryRows.length === 0 ? (
+        <div className="px-4 py-10 text-center">
+          <Tag className="mx-auto h-7 w-7 text-slate-300" />
+          <p className="mt-2 text-sm font-bold text-slate-700">
+            No promotional records match the selected filters
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Run Daily Sync or click &ldquo;Compare DB vs Demaadi Live&rdquo; above to detect new,
+            updated, or ended promotions.
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="hidden overflow-x-auto md:block">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
+                  <th className="px-3.5 py-3">Item Code</th>
+                  <th className="px-3.5 py-3">Item Description</th>
+                  <th className="px-3.5 py-3 text-right">Normal Price</th>
+                  <th className="px-3.5 py-3 text-right">Promo Price</th>
+                  <th className="px-3.5 py-3">Promo Start Date</th>
+                  <th className="px-3.5 py-3">Promo End Date</th>
+                  <th className="px-3.5 py-3">Date Recorded</th>
+                  <th className="px-3.5 py-3">Promo Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredPromoHistoryRows.map((rec) => {
+                  const statusTone =
+                    rec.promoStatus === 'Ended'
+                      ? 'text-[#C8161D]'
+                      : rec.promoStatus === 'Upcoming'
+                        ? 'text-[#0B63B8]'
+                        : 'text-[#0F8A4B]';
+                  return (
+                    <tr key={rec.id} className="hover:bg-slate-50/70">
+                      <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
+                        {rec.itemCode}
+                      </td>
+                      <td className="max-w-xs px-3.5 py-2.5 font-semibold text-slate-900">
+                        <span className="line-clamp-1">{rec.itemName}</span>
+                        <span className="block text-[11px] font-normal text-slate-500">
+                          {rec.department || 'GENERAL'} · {rec.changeReason.replace(/_/g, ' ')}
+                        </span>
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                        {formatGhs(rec.normalPrice)}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                        {formatGhs(rec.promoPrice)}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
+                        {rec.promoStartDate || '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
+                        {rec.promoEndDate || '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
+                        {rec.dateRecorded}
+                      </td>
+                      <td className={`px-3.5 py-2.5 font-bold ${statusTone}`}>
+                        {formatPromoStatusDisplay(rec.promoStatus)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <ul className="divide-y divide-slate-100 md:hidden">
+            {filteredPromoHistoryRows.map((rec) => {
+              const statusTone =
+                rec.promoStatus === 'Ended'
+                  ? 'text-[#C8161D]'
+                  : rec.promoStatus === 'Upcoming'
+                    ? 'text-[#0B63B8]'
+                    : 'text-[#0F8A4B]';
+              return (
+                <li key={rec.id} className="px-4 py-3 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="font-display text-sm font-bold text-slate-900">{rec.itemName}</p>
+                    <span className={`shrink-0 font-bold ${statusTone}`}>
+                      {formatPromoStatusDisplay(rec.promoStatus)}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 font-mono text-slate-500">
+                    {rec.itemCode} · {rec.department || 'GENERAL'} · Recorded {rec.dateRecorded}
+                  </p>
+                  <div className="mt-2 grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-2 font-mono tabular-nums">
+                    <div>
+                      <span className="block text-[11px] text-slate-500">Normal → Promo</span>
+                      <span className="font-bold text-slate-900">
+                        {formatGhs(rec.normalPrice)} → {formatGhs(rec.promoPrice)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-[11px] text-slate-500">Promo Period</span>
+                      <span className="font-bold text-slate-900">
+                        {rec.promoStartDate || '—'} → {rec.promoEndDate || '—'}
+                      </span>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+
+  const renderCompareTable = () => (
+    <section className="rounded-2xl border border-slate-200 bg-white">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 sm:px-5">
+        <div>
+          <h4 className="font-display text-base font-extrabold text-[#0B1220]">
+            {PRICE_REPORT_META[priceReportKind].title}
+          </h4>
+          <p className="text-xs text-slate-500">
+            {PRICE_REPORT_META[priceReportKind].description} · Date {compareDate}
+          </p>
+        </div>
+        <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
+          {activePriceReportRows.length.toLocaleString()}{' '}
+          {activePriceReportRows.length === 1 ? 'item' : 'items'}
+        </span>
+      </div>
+
+      {compareLoading ? (
+        <p className="py-10 text-center text-xs font-medium text-slate-500">
+          Loading comparison records...
+        </p>
+      ) : activePriceReportRows.length === 0 ? (
+        <div className="px-4 py-10 text-center">
+          <TrendingUp className="mx-auto h-7 w-7 text-slate-300" />
+          <p className="mt-2 text-sm font-bold text-slate-700">
+            No items in {PRICE_REPORT_META[priceReportKind].title} for {compareDate}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Click &ldquo;Compare DB vs Demaadi Live&rdquo; above or scan items to check today&apos;s
+            live price and promo differences.
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="hidden overflow-x-auto md:block">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
+                  <th className="px-3.5 py-3">Item Code</th>
+                  <th className="px-3.5 py-3">Item Description</th>
+                  <th className="px-3.5 py-3">Department</th>
+                  <th className="px-3.5 py-3 text-right">DB Price</th>
+                  <th className="px-3.5 py-3 text-right">Demaadi Live</th>
+                  <th className="px-3.5 py-3 text-right">Price Diff</th>
+                  <th className="px-3.5 py-3 text-right">DB Promo</th>
+                  <th className="px-3.5 py-3 text-right">Live Promo</th>
+                  <th className="px-3.5 py-3 text-right">Promo Status / Diff</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {activePriceReportRows.map((rec) => {
+                  const priceDiffTone =
+                    rec.priceDiff > 0
+                      ? 'text-[#C8161D]'
+                      : rec.priceDiff < 0
+                        ? 'text-[#0F8A4B]'
+                        : 'text-slate-500';
+                  const promoStatusText = rec.isNewPromo
+                    ? `NEW GH₵ ${rec.livePromoPrice.toFixed(2)}`
+                    : rec.isEndedPromo
+                      ? `${formatPromoStatusDisplay('Ended')} (was ${rec.dbPromoPrice.toFixed(2)})`
+                      : rec.hasPromoChange
+                        ? formatDiff(rec.promoDiff)
+                        : '—';
+                  const promoTone = rec.isNewPromo
+                    ? 'text-[#0B63B8]'
+                    : rec.isEndedPromo
+                      ? 'text-[#C8161D]'
+                      : rec.promoDiff < 0
+                        ? 'text-[#0F8A4B]'
+                        : rec.promoDiff > 0
+                          ? 'text-[#C8161D]'
+                          : 'text-slate-500';
+                  return (
+                    <tr key={rec.id} className="hover:bg-slate-50/70">
+                      <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
+                        {rec.itemCode}
+                      </td>
+                      <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
+                        {rec.itemName}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-slate-600">
+                        {rec.department || 'GENERAL'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                        {formatGhs(rec.dbSellingPrice)}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                        {formatGhs(rec.liveSellingPrice)}
+                      </td>
+                      <td
+                        className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${priceDiffTone}`}
+                      >
+                        {rec.hasPriceChange ? (
+                          <span className="inline-flex items-center justify-end gap-0.5">
+                            {rec.priceDiff > 0 ? (
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                            ) : (
+                              <ArrowDownRight className="h-3.5 w-3.5" />
+                            )}
+                            {formatDiff(rec.priceDiff)}
+                            {rec.priceDiffPct !== null
+                              ? ` (${rec.priceDiffPct > 0 ? '+' : ''}${rec.priceDiffPct}%)`
+                              : ''}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                        {formatGhs(rec.dbPromoPrice)}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                        {formatGhs(rec.livePromoPrice)}
+                      </td>
+                      <td
+                        className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${promoTone}`}
+                      >
+                        {promoStatusText}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <ul className="divide-y divide-slate-100 md:hidden">
+            {activePriceReportRows.map((rec) => (
+              <li key={rec.id} className="px-4 py-3 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="font-display text-sm font-bold text-slate-900">{rec.itemName}</p>
+                  <span className="shrink-0 font-mono font-bold text-slate-800">
+                    {rec.itemCode}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-slate-500">{rec.department || 'GENERAL'}</p>
+                <div className="mt-2 grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-2 font-mono tabular-nums">
+                  <div>
+                    <span className="block text-[11px] text-slate-500">Selling (DB → Live)</span>
+                    <span className="font-bold text-slate-900">
+                      {formatGhs(rec.dbSellingPrice)} → {formatGhs(rec.liveSellingPrice)}
+                    </span>
+                    {rec.hasPriceChange && (
+                      <span
+                        className={`block font-bold ${
+                          rec.priceDiff > 0 ? 'text-[#C8161D]' : 'text-[#0F8A4B]'
+                        }`}
+                      >
+                        {formatDiff(rec.priceDiff)}
+                      </span>
+                    )}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-slate-500">Promo (DB → Live)</span>
+                    <span className="font-bold text-slate-900">
+                      {formatGhs(rec.dbPromoPrice)} → {formatGhs(rec.livePromoPrice)}
+                    </span>
+                    <span
+                      className={`block font-bold ${
+                        rec.isNewPromo
+                          ? 'text-[#0B63B8]'
+                          : rec.isEndedPromo
+                            ? 'text-[#C8161D]'
+                            : 'text-slate-700'
+                      }`}
+                    >
+                      {rec.isNewPromo
+                        ? 'New Promo'
+                        : rec.isEndedPromo
+                          ? formatPromoStatusDisplay('Ended')
+                          : rec.hasPromoChange
+                            ? formatDiff(rec.promoDiff)
+                            : '—'}
+                    </span>
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 pb-8">
-      {/* Header + Report Type Switcher */}
-      <section className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
-        <div>
-          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
-            <FileSpreadsheet className="h-3.5 w-3.5 text-[#0F8A4B]" />
-            <span>
-              {activeTab === 'price_promo'
-                ? 'Database vs item.melcom.com Comparison'
-                : activeTab === 'register'
-                  ? 'Company Item Expiry Register'
-                  : 'Store & Department Reports'}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="font-semibold text-slate-700">
-              {activeTab === 'price_promo'
-                ? `${PRICE_REPORT_META[priceReportKind].title} · ${compareDate}`
-                : activeTab === 'register'
-                  ? `${(regData?.summary.totalRecords ?? 0).toLocaleString()} lots${regData?.reportDate ? ` · Date ${regData.reportDate}` : ''}`
-                  : isAdmin
-                    ? selectedStores.length > 0
-                      ? selectedStores.join(', ')
-                      : 'All Stores'
-                    : `${assignedStore} Only`}
-            </span>
-            {pendingCount > 0 && (activeTab === 'expiry' || activeTab === 'receipts') && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-amber-700">{pendingCount} pending offline sync</span>
-              </>
-            )}
-          </div>
-          <h2 className="mt-0.5 font-display text-xl font-extrabold text-[#0B1220]">
-            {activeTab === 'price_promo'
-              ? 'Price & Promo Change Reports'
-              : activeTab === 'register'
-                ? 'Expiry Register Database'
-                : 'Generate Report'}
-          </h2>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1">
-            <button
-              type="button"
-              onClick={() => setActiveTab('price_promo')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'price_promo'
-                  ? 'bg-white text-[#C8161D] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Price &amp; Promo
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('register')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'register'
-                  ? 'bg-white text-[#0B1220] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Expiry Register
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('expiry')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'expiry'
-                  ? 'bg-white text-[#0B1220] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Store Expiry
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('receipts')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'receipts'
-                  ? 'bg-white text-[#0B1220] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Stock Receipts
-            </button>
+      {/* Header + 4 Main Category Switcher + 5 Export Formats */}
+      <section className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
+              <FileSpreadsheet className="h-3.5 w-3.5 text-[#0F8A4B]" />
+              <span>
+                {activeCategory === 'price'
+                  ? 'Database vs Demaadi Live Catalog — Price'
+                  : activeCategory === 'promo'
+                    ? 'Database vs Demaadi Live Catalog — Promo'
+                    : activeCategory === 'expiry'
+                      ? expirySource === 'register'
+                        ? 'Expiry · Company Expiry Register'
+                        : 'Expiry · Store Expiry Batches'
+                      : 'Stock Receipt · Store & Department'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="font-semibold text-slate-700">
+                {activeCategory === 'price' || activeCategory === 'promo'
+                  ? `${PRICE_REPORT_META[priceReportKind].title} · ${compareDate}`
+                  : activeCategory === 'expiry' && expirySource === 'register'
+                    ? `${(regData?.summary.totalRecords ?? 0).toLocaleString()} lots${regData?.reportDate ? ` · Date ${regData.reportDate}` : ''}`
+                    : isAdmin
+                      ? selectedStores.length > 0
+                        ? selectedStores.join(', ')
+                        : 'All Stores'
+                      : `${assignedStore} Only`}
+              </span>
+              {pendingCount > 0 &&
+                (activeCategory === 'receipts' ||
+                  (activeCategory === 'expiry' && expirySource === 'store')) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-amber-700">{pendingCount} pending offline sync</span>
+                  </>
+                )}
+            </div>
+            <h2 className="mt-0.5 font-display text-xl font-extrabold text-[#0B1220]">
+              Reports Center
+            </h2>
           </div>
 
-          {activeTab === 'register' && isAdmin && (
-            <>
-              <input
-                ref={uploadInputRef}
-                type="file"
-                accept=".csv,.txt"
-                onChange={(e) => void handleCsvUploadChange(e)}
-                className="hidden"
-              />
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 4 Main Report Categories */}
+            <nav
+              aria-label="Report categories"
+              className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1"
+            >
               <button
                 type="button"
-                onClick={() => uploadInputRef.current?.click()}
-                disabled={regUploading || !isOnline}
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-[#C8161D]/30 bg-red-50 px-3 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                onClick={() => setActiveTab('receipts')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  activeCategory === 'receipts'
+                    ? 'bg-white text-[#C8161D] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
-                <Upload className="h-3.5 w-3.5" />
-                <span>{regUploading ? 'Uploading...' : 'Upload CSV'}</span>
+                Stock Receipt
               </button>
-            </>
-          )}
+              <button
+                type="button"
+                onClick={() => setActiveTab(expirySource === 'register' ? 'register' : 'expiry')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  activeCategory === 'expiry'
+                    ? 'bg-white text-[#C8161D] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Expiry
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('price')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  activeCategory === 'price'
+                    ? 'bg-white text-[#C8161D] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Price
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('promo')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  activeCategory === 'promo'
+                    ? 'bg-white text-[#C8161D] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Promo
+              </button>
+            </nav>
 
+            {activeCategory === 'expiry' && expirySource === 'register' && isAdmin && (
+              <>
+                <input
+                  ref={uploadInputRef}
+                  type="file"
+                  accept=".csv,.txt"
+                  onChange={(e) => void handleCsvUploadChange(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => uploadInputRef.current?.click()}
+                  disabled={regUploading || !isOnline}
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-[#C8161D]/30 bg-red-50 px-3 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>{regUploading ? 'Uploading...' : 'Upload CSV'}</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() =>
+                void (activeCategory === 'price' || activeCategory === 'promo'
+                  ? isOnline
+                    ? handleRunPriceComparison()
+                    : loadComparisonData()
+                  : activeCategory === 'expiry' && expirySource === 'register'
+                    ? loadRegisterData()
+                    : loadData())
+              }
+              disabled={
+                activeCategory === 'price' || activeCategory === 'promo'
+                  ? compareLoading || compareRunning
+                  : activeCategory === 'expiry' && expirySource === 'register'
+                    ? regLoading
+                    : isLoading
+              }
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${
+                  (activeCategory === 'price' || activeCategory === 'promo'
+                    ? compareLoading
+                    : activeCategory === 'expiry' && expirySource === 'register'
+                      ? regLoading
+                      : isLoading)
+                    ? 'animate-spin'
+                    : ''
+                }`}
+              />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Unified Change Summary Strip (click any category to jump & filter) */}
+        <div
+          aria-label="Daily change summary"
+          className="grid grid-cols-2 gap-3 border-t border-slate-100 pt-2.5 sm:grid-cols-4"
+        >
           <button
             type="button"
-            onClick={() =>
-              void (activeTab === 'price_promo'
-                ? loadComparisonData()
-                : activeTab === 'register'
-                  ? loadRegisterData()
-                  : loadData())
-            }
-            disabled={
-              activeTab === 'price_promo'
-                ? compareLoading || compareRunning
-                : activeTab === 'register'
-                  ? regLoading
-                  : isLoading
-            }
-            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+            onClick={() => {
+              setActiveTab('price');
+              setPriceViewMode('history');
+            }}
+            className="text-left transition-opacity hover:opacity-80"
           >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${
-                (activeTab === 'price_promo'
-                  ? compareLoading
-                  : activeTab === 'register'
-                    ? regLoading
-                    : isLoading)
-                  ? 'animate-spin'
-                  : ''
-              }`}
-            />
-            <span>Refresh</span>
+            <p className="text-[11px] font-semibold text-slate-500">Price Changes</p>
+            <p className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+              {priceHistorySummary.total.toLocaleString()}
+              <span className="ml-1.5 text-[11px] font-semibold text-slate-500">
+                ↑{priceHistorySummary.increases} · ↓{priceHistorySummary.reductions}
+              </span>
+            </p>
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('promo');
+              setPromoViewMode('history');
+            }}
+            className="text-left transition-opacity hover:opacity-80"
+          >
+            <p className="text-[11px] font-semibold text-slate-500">Promo Changes</p>
+            <p className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+              {promoHistoryStatusCounts.total.toLocaleString()}
+              <span className="ml-1.5 text-[11px] font-semibold text-[#0F8A4B]">
+                {promoHistoryStatusCounts.active} active
+              </span>
+            </p>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('promo');
+              setPromoViewMode('history');
+              setPromoStatusFilter('Ended');
+            }}
+            className="text-left transition-opacity hover:opacity-80"
+          >
+            <p className="text-[11px] font-semibold text-slate-500">New / Ended Promos</p>
+            <p className="font-mono text-base font-extrabold text-[#B45309] tabular-nums">
+              {priceCategoryCounts.new_promo.toLocaleString()}
+              <span className="mx-1 text-slate-300">/</span>
+              <span className="text-[#C8161D]">
+                {(promoHistoryStatusCounts.ended || priceCategoryCounts.ended_promo).toLocaleString()}
+              </span>
+            </p>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab(expirySource === 'register' ? 'register' : 'expiry');
+              applyExpiryPreset('30days');
+            }}
+            className="text-left transition-opacity hover:opacity-80"
+          >
+            <p className="text-[11px] font-semibold text-slate-500">Expiry Alerts (≤30d)</p>
+            <p className="font-mono text-base font-extrabold text-[#C8161D] tabular-nums">
+              {(
+                (expirySource === 'register'
+                  ? (regData?.summary.expiredCount ?? 0) + (regData?.summary.expiring30DaysCount ?? 0)
+                  : expiryAlertTotals.total)
+              ).toLocaleString()}
+              <span className="ml-1.5 text-[11px] font-semibold text-slate-500">
+                {(expirySource === 'register'
+                  ? (regData?.summary.expiredCount ?? 0)
+                  : expiryAlertTotals.expired
+                ).toLocaleString()}{' '}
+                exp
+              </span>
+            </p>
+          </button>
+        </div>
 
+        {/* All 5 Export Options */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+          <span className="text-xs font-bold text-slate-600">
+            Export Filtered Report:
+          </span>
           <div
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1"
+            className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-1"
             role="group"
             aria-label="Export report files"
           >
             <button
               type="button"
               onClick={() => void exportReport('pdf')}
-              disabled={
-                Boolean(exportingFormat) ||
-                (activeTab === 'price_promo'
-                  ? activePriceReportRows.length === 0
-                  : activeTab === 'register'
-                    ? (regData?.summary.matchingRecords ?? 0) === 0
-                    : activeRows.length === 0)
-              }
+              disabled={isExportDisabled}
               className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#C8161D] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#a91117] disabled:opacity-40 whitespace-nowrap shrink-0"
             >
               <FileText className="h-3.5 w-3.5" />
-              <span>{exportingFormat === 'pdf' ? 'PDF...' : 'PDF'}</span>
+              <span>{exportingFormat === 'pdf' ? 'PDF...' : 'PDF (.pdf)'}</span>
             </button>
             <button
               type="button"
               onClick={() => void exportReport('xlsx')}
-              disabled={
-                Boolean(exportingFormat) ||
-                (activeTab === 'price_promo'
-                  ? activePriceReportRows.length === 0
-                  : activeTab === 'register'
-                    ? (regData?.summary.matchingRecords ?? 0) === 0
-                    : activeRows.length === 0)
-              }
+              disabled={isExportDisabled}
               className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#0F8A4B] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#0b703c] disabled:opacity-40 whitespace-nowrap shrink-0"
             >
               <FileSpreadsheet className="h-3.5 w-3.5" />
-              <span>{exportingFormat === 'xlsx' ? 'Excel...' : 'Excel'}</span>
+              <span>{exportingFormat === 'xlsx' ? 'Excel...' : 'Excel (.xlsx)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void exportReport('xls')}
+              disabled={isExportDisabled}
+              className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#0B63B8] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#094f95] disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              <span>{exportingFormat === 'xls' ? 'XLS...' : 'Excel 97–2003 (.xls)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void exportReport('ods')}
+              disabled={isExportDisabled}
+              className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#6D28D9] px-2.5 py-1 text-xs font-bold text-white hover:bg-[#5b21b6] disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              <span>{exportingFormat === 'ods' ? 'ODS...' : 'ODS (.ods)'}</span>
             </button>
             <button
               type="button"
               onClick={() => void exportReport('csv')}
-              disabled={
-                Boolean(exportingFormat) ||
-                (activeTab === 'price_promo'
-                  ? activePriceReportRows.length === 0
-                  : activeTab === 'register'
-                    ? (regData?.summary.matchingRecords ?? 0) === 0
-                    : activeRows.length === 0)
-              }
+              disabled={isExportDisabled}
               className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-[#0B1220] px-2.5 py-1 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap shrink-0"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>{exportingFormat === 'csv' ? 'CSV...' : 'CSV'}</span>
+              <span>{exportingFormat === 'csv' ? 'CSV...' : 'CSV (.csv)'}</span>
             </button>
           </div>
         </div>
@@ -1475,28 +2587,55 @@ export function StockReportsPanel({
         </section>
       )}
 
-      {activeTab === 'price_promo' ? (
+      {activeCategory === 'price' ? (
         <>
-          {/* Daily Comparison Runner Controls */}
+          {/* PRICE HEADING + HORIZONTAL WRAPPING FILTERS */}
           <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-col gap-3 border-b border-slate-100 pb-3 lg:flex-row lg:items-center lg:justify-between">
               <div>
-                <h3 className="font-display text-base font-extrabold text-[#0B1220]">
-                  Compare Stored Database vs Daily Live Lookup (item.melcom.com)
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Pulls live selling &amp; promo prices from item.melcom.com, compares against stored
-                  database prices, and populates the 4 daily reports below.
+                <h3 className="font-display text-lg font-extrabold text-[#0B1220]">Price</h3>
+                <p className="text-xs text-slate-500">
+                  Daily Price Monitoring (40-day history of increases &amp; reductions) and DB vs
+                  Demaadi Live Comparison
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="inline-flex items-center gap-1 rounded-xl bg-slate-100 p-1"
+                  role="group"
+                  aria-label="Price report mode"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPriceViewMode('history')}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                      priceViewMode === 'history'
+                        ? 'bg-white text-[#0B1220] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Monitoring History ({priceHistoryRecords.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPriceViewMode('compare')}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                      priceViewMode === 'compare'
+                        ? 'bg-white text-[#0B1220] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Live Comparison ({priceCategoryCounts.price_change})
+                  </button>
+                </div>
+
                 <select
                   aria-label="Comparison scope"
                   value={compareScope}
                   onChange={(e) => setCompareScope(e.target.value as PriceComparisonScope)}
                   disabled={compareRunning}
-                  className="min-h-10 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none disabled:opacity-60"
+                  className="min-h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none disabled:opacity-60"
                 >
                   <option value="priority">Priority Items (Synced &amp; Scanned)</option>
                   <option value="department">Selected Departments</option>
@@ -1507,7 +2646,7 @@ export function StockReportsPanel({
                   <button
                     type="button"
                     onClick={handleStopPriceComparison}
-                    className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
                   >
                     <Square className="h-3.5 w-3.5" />
                     <span>Stop</span>
@@ -1516,38 +2655,120 @@ export function StockReportsPanel({
                   <button
                     type="button"
                     onClick={() => void handleRunPriceComparison()}
-                    disabled={!isOnline}
-                    className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#a91117] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-[#C8161D] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-[#a91117] disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     <Play className="h-3.5 w-3.5" />
-                    <span>Compare DB vs item.melcom.com</span>
+                    <span>Compare DB vs Demaadi Live</span>
+                  </button>
+                )}
+
+                {hasActiveCompareFilters && (
+                  <button
+                    type="button"
+                    onClick={clearCompareFilters}
+                    className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Reset Filters</span>
                   </button>
                 )}
               </div>
             </div>
 
-            {compareSummary && (compareRunning || compareSummary.totalTargetCount > 0) && (
+            {compareSummary && (compareRunning || compareSummary.totalTargetCount > 0 || compareSummary.syncRef) && (
               <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-bold text-slate-800">
                     {compareRunning
-                      ? 'Comparing stored catalog against item.melcom.com...'
+                      ? 'Syncing live source against latest DB baseline & updating records...'
                       : compareSummary.status === 'completed'
-                        ? 'Daily comparison completed'
-                        : 'Latest comparison snapshot'}
+                        ? 'Baseline sync & automatic DB update completed'
+                        : 'Latest sync & comparison snapshot'}
                   </span>
-                  <span className="font-mono font-bold text-slate-700 tabular-nums">
-                    {compareSummary.comparedCount.toLocaleString()} /{' '}
-                    {compareSummary.totalTargetCount.toLocaleString()} checked
-                    {compareSummary.notFoundCount > 0
-                      ? ` · ${compareSummary.notFoundCount} not found`
-                      : ''}
-                    {compareSummary.errorCount > 0 ? ` · ${compareSummary.errorCount} errors` : ''}
+                  <span className="font-mono text-[11px] font-bold text-slate-600 tabular-nums">
+                    {compareSummary.syncRef ? `${compareSummary.syncRef} · ` : ''}
                     {compareSummary.lastRunAt
-                      ? ` · Updated ${compareSummary.lastRunAt.slice(11, 16)}`
+                      ? `Updated ${compareSummary.lastRunAt.slice(11, 16)} GMT`
                       : ''}
                   </span>
                 </div>
+                <div className="mt-2 grid grid-cols-3 gap-x-3 gap-y-1.5 border-t border-slate-200/70 pt-2 sm:grid-cols-5 lg:grid-cols-9">
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">Scanned</span>
+                    <span className="font-mono text-xs font-extrabold text-[#0B1220] tabular-nums">
+                      {compareSummary.comparedCount.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">Price Chg</span>
+                    <span className="font-mono text-xs font-extrabold text-[#C8161D] tabular-nums">
+                      {compareSummary.priceChangeCount.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">Promo Price</span>
+                    <span className="font-mono text-xs font-extrabold text-[#B45309] tabular-nums">
+                      {compareSummary.promoChangeCount.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">New Promos</span>
+                    <span className="font-mono text-xs font-extrabold text-[#0F8A4B] tabular-nums">
+                      {compareSummary.newPromoCount.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">Promo Upd</span>
+                    <span className="font-mono text-xs font-extrabold text-[#0B63B8] tabular-nums">
+                      {(compareSummary.promoUpdatedCount ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">Ended</span>
+                    <span className="font-mono text-xs font-extrabold text-[#C8161D] tabular-nums">
+                      {compareSummary.endedPromoCount.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">DB Updated</span>
+                    <span className="font-mono text-xs font-extrabold text-[#1A73E8] tabular-nums">
+                      {(compareSummary.updatedProductsCount ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">Attention</span>
+                    <span
+                      className={`font-mono text-xs font-extrabold tabular-nums ${
+                        (compareSummary.attentionCount ?? 0) > 0
+                          ? 'text-[#B45309]'
+                          : 'text-slate-700'
+                      }`}
+                    >
+                      {(compareSummary.attentionCount ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold text-slate-500">Failed</span>
+                    <span
+                      className={`font-mono text-xs font-extrabold tabular-nums ${
+                        (compareSummary.failedCount ?? 0) > 0
+                          ? 'text-[#C8161D]'
+                          : 'text-slate-700'
+                      }`}
+                    >
+                      {(compareSummary.failedCount ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+                {compareSummary.attentionItems && compareSummary.attentionItems.length > 0 && (
+                  <p className="mt-2 border-t border-amber-200/80 pt-1.5 text-[11px] font-semibold text-amber-800">
+                    Attention required:{' '}
+                    {compareSummary.attentionItems
+                      .slice(0, 5)
+                      .map((a) => `${a.itemCode} (${a.reason})`)
+                      .join(' · ')}
+                  </p>
+                )}
                 {compareRunning && compareSummary.totalTargetCount > 0 && (
                   <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200">
                     <div
@@ -1565,115 +2786,170 @@ export function StockReportsPanel({
                 )}
               </div>
             )}
-          </section>
 
-          {/* 4 Report Switcher Cards */}
-          <section
-            aria-label="Daily comparison report types"
-            className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
-          >
-            {(
-              [
-                {
-                  id: 'price_change',
-                  accentBorder: 'border-[#0B63B8]',
-                  accentBg: 'bg-[#EFF6FF]',
-                  accentText: 'text-[#0B63B8]',
-                  Icon: TrendingUp,
-                },
-                {
-                  id: 'promo_change',
-                  accentBorder: 'border-[#D97706]',
-                  accentBg: 'bg-[#FFF9E6]',
-                  accentText: 'text-[#B45309]',
-                  Icon: Tag,
-                },
-                {
-                  id: 'new_promo',
-                  accentBorder: 'border-[#0F8A4B]',
-                  accentBg: 'bg-[#ECF9F1]',
-                  accentText: 'text-[#0F8A4B]',
-                  Icon: ArrowDownRight,
-                },
-                {
-                  id: 'ended_promo',
-                  accentBorder: 'border-[#C8161D]',
-                  accentBg: 'bg-[#FFF5F5]',
-                  accentText: 'text-[#C8161D]',
-                  Icon: AlertTriangle,
-                },
-              ] as const
-            ).map(({id, accentBorder, accentBg, accentText, Icon}) => {
-              const meta = PRICE_REPORT_META[id];
-              const isSelected = priceReportKind === id;
-              const count = priceCategoryCounts[id];
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setPriceReportKind(id)}
-                  className={`flex flex-col justify-between rounded-2xl border p-4 text-left transition-all ${
-                    isSelected
-                      ? `${accentBorder} ${accentBg} shadow-xs ring-1 ring-inset ring-current/10`
-                      : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70'
+            {/* Price Change Summary Strip (click to filter) */}
+            <div
+              aria-label="Price change summary"
+              className="mt-3 flex flex-wrap items-stretch gap-2.5"
+            >
+              {(
+                [
+                  {
+                    id: 'all' as const,
+                    label: 'All Price Changes',
+                    value: priceHistorySummary.total.toLocaleString(),
+                    activeClass: 'border-slate-900 bg-slate-100 text-[#0B1220]',
+                    labelClass: 'text-slate-700',
+                  },
+                  {
+                    id: 'increase' as const,
+                    label: 'Price Increases',
+                    value: priceHistorySummary.increases.toLocaleString(),
+                    activeClass: 'border-[#C8161D] bg-[#FFF5F5] text-[#C8161D]',
+                    labelClass: 'text-[#C8161D]',
+                  },
+                  {
+                    id: 'reduction' as const,
+                    label: 'Price Reductions',
+                    value: priceHistorySummary.reductions.toLocaleString(),
+                    activeClass: 'border-[#0F8A4B] bg-[#ECF9F1] text-[#0F8A4B]',
+                    labelClass: 'text-[#0F8A4B]',
+                  },
+                ]
+              ).map((item) => {
+                const selected = priceViewMode === 'history' && priceChangeFilter === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setPriceViewMode('history');
+                      setPriceChangeFilter(item.id);
+                    }}
+                    className={`flex min-w-[140px] flex-1 basis-[155px] items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors ${
+                      selected
+                        ? item.activeClass
+                        : 'border-slate-200 bg-slate-50/70 hover:bg-white'
+                    }`}
+                  >
+                    <span className={`text-xs font-extrabold ${selected ? '' : item.labelClass}`}>
+                      {item.label}
+                    </span>
+                    <span className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                      {item.value}
+                    </span>
+                  </button>
+                );
+              })}
+              <div className="flex min-w-[140px] flex-1 basis-[155px] items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
+                <span className="text-xs font-extrabold text-slate-600">Net Diff</span>
+                <span
+                  className={`font-mono text-base font-extrabold tabular-nums ${
+                    priceHistorySummary.netDiff > 0
+                      ? 'text-[#C8161D]'
+                      : priceHistorySummary.netDiff < 0
+                        ? 'text-[#0F8A4B]'
+                        : 'text-[#0B1220]'
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <span className={`text-xs font-extrabold ${isSelected ? accentText : 'text-slate-800'}`}>
-                      {meta.title}
-                    </span>
-                    <Icon className={`h-4 w-4 shrink-0 ${accentText}`} />
-                  </div>
-                  <p className="mt-2 font-mono text-2xl font-extrabold text-[#0B1220] tabular-nums">
-                    {count.toLocaleString()}
-                  </p>
-                  <p className="mt-1 text-xs leading-snug text-slate-600">{meta.description}</p>
-                </button>
-              );
-            })}
-          </section>
-
-          {/* Filters & Search for Active Report */}
-          <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 sm:px-5">
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-              <div>
-                <label htmlFor="compare-date-select" className="block text-xs font-bold text-slate-600">
-                  Report Date
-                </label>
-                <select
-                  id="compare-date-select"
-                  value={compareDate}
-                  onChange={(e) => {
-                    hasPickedCompareDateRef.current = true;
-                    setCompareDate(e.target.value);
-                  }}
-                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                >
-                  {(availableCompareDates.length > 0 ? availableCompareDates : [today]).map((dt) => (
-                    <option key={dt} value={dt}>
-                      {dt === today ? `${dt} (Today)` : dt}
-                    </option>
-                  ))}
-                </select>
+                  {priceHistorySummary.netDiff > 0 ? '+' : ''}
+                  GH₵ {priceHistorySummary.netDiff.toFixed(2)}
+                </span>
               </div>
+            </div>
+
+            {/* Horizontal Left-to-Right Wrapping Filters under Price Heading */}
+            <div className="mt-3 flex flex-wrap items-end gap-2.5">
+              {priceViewMode === 'history' ? (
+                <>
+                  <div className={FILTER_FIELD_CLASS}>
+                    <label
+                      htmlFor="price-history-date"
+                      className="block text-xs font-bold text-slate-600"
+                    >
+                      Date Recorded
+                    </label>
+                    <select
+                      id="price-history-date"
+                      value={historyDateFilter}
+                      onChange={(e) => setHistoryDateFilter(e.target.value)}
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    >
+                      <option value="">All Retained (40 days)</option>
+                      {availableCompareDates.map((dt) => (
+                        <option key={dt} value={dt}>
+                          {dt === today ? `${dt} (Today)` : dt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className={FILTER_FIELD_CLASS}>
+                    <label
+                      htmlFor="price-change-type"
+                      className="block text-xs font-bold text-slate-600"
+                    >
+                      Change Type
+                    </label>
+                    <select
+                      id="price-change-type"
+                      value={priceChangeFilter}
+                      onChange={(e) =>
+                        setPriceChangeFilter(
+                          e.target.value as 'all' | 'increase' | 'reduction',
+                        )
+                      }
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    >
+                      <option value="all">All Changes</option>
+                      <option value="increase">Price Increases</option>
+                      <option value="reduction">Price Reductions</option>
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="price-date-select" className="block text-xs font-bold text-slate-600">
+                    Report Date
+                  </label>
+                  <select
+                    id="price-date-select"
+                    value={compareDate}
+                    onChange={(e) => {
+                      hasPickedCompareDateRef.current = true;
+                      setCompareDate(e.target.value);
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  >
+                    {(availableCompareDates.length > 0 ? availableCompareDates : [today]).map(
+                      (dt) => (
+                        <option key={dt} value={dt}>
+                          {dt === today ? `${dt} (Today)` : dt}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </div>
+              )}
 
               <MultiSelectFilter
-                id="compare-dept-filter"
+                id="price-dept-filter"
                 label="Departments"
                 allLabel="All Departments"
                 options={compareDepartmentOptions}
                 selected={compareDepts}
                 onChange={setCompareDepts}
+                className={FILTER_FIELD_CLASS}
               />
 
-              <div>
-                <label htmlFor="compare-search-input" className="block text-xs font-bold text-slate-600">
+              <div className={FILTER_SEARCH_CLASS}>
+                <label htmlFor="price-search-input" className="block text-xs font-bold text-slate-600">
                   Search Item Code / Name
                 </label>
                 <div className="relative mt-1">
                   <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                   <input
-                    id="compare-search-input"
+                    id="price-search-input"
                     type="search"
                     value={compareSearch}
                     onChange={(e) => setCompareSearch(e.target.value)}
@@ -1683,12 +2959,12 @@ export function StockReportsPanel({
                 </div>
               </div>
 
-              <div>
-                <label htmlFor="compare-sort-select" className="block text-xs font-bold text-slate-600">
+              <div className={FILTER_FIELD_CLASS}>
+                <label htmlFor="price-sort-select" className="block text-xs font-bold text-slate-600">
                   Sort Order
                 </label>
                 <select
-                  id="compare-sort-select"
+                  id="price-sort-select"
                   value={compareSortBy}
                   onChange={(e) => setCompareSortBy(e.target.value as PriceCompareSortBy)}
                   className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
@@ -1705,404 +2981,460 @@ export function StockReportsPanel({
             </div>
           </section>
 
-          {/* Active Price / Promo Comparison Report Table */}
-          <section className="rounded-2xl border border-slate-200 bg-white">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 sm:px-5">
+          {priceViewMode === 'history' ? renderPriceHistoryTable() : renderCompareTable()}
+        </>
+      ) : activeCategory === 'promo' ? (
+        <>
+          {/* PROMO HEADING + HORIZONTAL WRAPPING FILTERS */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+            <div className="flex flex-col gap-3 border-b border-slate-100 pb-3 lg:flex-row lg:items-center lg:justify-between">
               <div>
-                <h3 className="font-display text-base font-extrabold text-[#0B1220]">
-                  {PRICE_REPORT_META[priceReportKind].title}
-                </h3>
+                <h3 className="font-display text-lg font-extrabold text-[#0B1220]">Promo</h3>
                 <p className="text-xs text-slate-500">
-                  {PRICE_REPORT_META[priceReportKind].description} · Date {compareDate}
+                  Daily Promo Monitoring (Upcoming, Active &amp;{' '}
+                  {formatPromoStatusDisplay('Ended')}) and Live Promo Comparisons
                 </p>
               </div>
-              <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
-                {activePriceReportRows.length.toLocaleString()}{' '}
-                {activePriceReportRows.length === 1 ? 'item' : 'items'}
-              </span>
-            </div>
 
-            {compareLoading ? (
-              <p className="py-10 text-center text-xs font-medium text-slate-500">
-                Loading comparison records...
-              </p>
-            ) : activePriceReportRows.length === 0 ? (
-              <div className="px-4 py-10 text-center">
-                <TrendingUp className="mx-auto h-7 w-7 text-slate-300" />
-                <p className="mt-2 text-sm font-bold text-slate-700">
-                  No items in {PRICE_REPORT_META[priceReportKind].title} for {compareDate}
-                </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  Click &ldquo;Compare DB vs item.melcom.com&rdquo; above or scan items to check
-                  today&apos;s live price and promo differences.
-                </p>
-              </div>
-            ) : (
-              <>
-                <div className="hidden overflow-x-auto md:block">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                        <th className="px-3.5 py-3">Item Code</th>
-                        <th className="px-3.5 py-3">Item Description</th>
-                        <th className="px-3.5 py-3">Department</th>
-                        <th className="px-3.5 py-3 text-right">DB Price</th>
-                        <th className="px-3.5 py-3 text-right">Melcom Live</th>
-                        <th className="px-3.5 py-3 text-right">Price Diff</th>
-                        <th className="px-3.5 py-3 text-right">DB Promo</th>
-                        <th className="px-3.5 py-3 text-right">Live Promo</th>
-                        <th className="px-3.5 py-3 text-right">Promo Status / Diff</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {activePriceReportRows.map((rec) => {
-                        const priceDiffTone =
-                          rec.priceDiff > 0
-                            ? 'text-[#C8161D]'
-                            : rec.priceDiff < 0
-                              ? 'text-[#0F8A4B]'
-                              : 'text-slate-500';
-                        const promoStatusText = rec.isNewPromo
-                          ? `NEW GH₵ ${rec.livePromoPrice.toFixed(2)}`
-                          : rec.isEndedPromo
-                            ? `ENDED (was ${rec.dbPromoPrice.toFixed(2)})`
-                            : rec.hasPromoChange
-                              ? formatDiff(rec.promoDiff)
-                              : '—';
-                        const promoTone = rec.isNewPromo
-                          ? 'text-[#0B63B8]'
-                          : rec.isEndedPromo
-                            ? 'text-[#C8161D]'
-                            : rec.promoDiff < 0
-                              ? 'text-[#0F8A4B]'
-                              : rec.promoDiff > 0
-                                ? 'text-[#C8161D]'
-                                : 'text-slate-500';
-                        return (
-                          <tr key={rec.id} className="hover:bg-slate-50/70">
-                            <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
-                              {rec.itemCode}
-                            </td>
-                            <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
-                              {rec.itemName}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-slate-600">
-                              {rec.department || 'GENERAL'}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
-                              {formatGhs(rec.dbSellingPrice)}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                              {formatGhs(rec.liveSellingPrice)}
-                            </td>
-                            <td className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${priceDiffTone}`}>
-                              {rec.hasPriceChange ? (
-                                <span className="inline-flex items-center justify-end gap-0.5">
-                                  {rec.priceDiff > 0 ? (
-                                    <ArrowUpRight className="h-3.5 w-3.5" />
-                                  ) : (
-                                    <ArrowDownRight className="h-3.5 w-3.5" />
-                                  )}
-                                  {formatDiff(rec.priceDiff)}
-                                  {rec.priceDiffPct !== null ? ` (${rec.priceDiffPct > 0 ? '+' : ''}${rec.priceDiffPct}%)` : ''}
-                                </span>
-                              ) : (
-                                '—'
-                              )}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
-                              {formatGhs(rec.dbPromoPrice)}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                              {formatGhs(rec.livePromoPrice)}
-                            </td>
-                            <td className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${promoTone}`}>
-                              {promoStatusText}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="inline-flex items-center gap-1 rounded-xl bg-slate-100 p-1"
+                  role="group"
+                  aria-label="Promo report mode"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPromoViewMode('history')}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                      promoViewMode === 'history'
+                        ? 'bg-white text-[#0B1220] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Promo Monitoring ({promoHistoryRecords.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPromoViewMode('compare')}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                      promoViewMode === 'compare'
+                        ? 'bg-white text-[#0B1220] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Live Comparison
+                  </button>
                 </div>
 
-                <ul className="divide-y divide-slate-100 md:hidden">
-                  {activePriceReportRows.map((rec) => (
-                    <li key={rec.id} className="px-4 py-3 text-xs">
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="font-display text-sm font-bold text-slate-900">
-                          {rec.itemName}
-                        </p>
-                        <span className="shrink-0 font-mono font-bold text-slate-800">
-                          {rec.itemCode}
+                <select
+                  aria-label="Comparison scope"
+                  value={compareScope}
+                  onChange={(e) => setCompareScope(e.target.value as PriceComparisonScope)}
+                  disabled={compareRunning}
+                  className="min-h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none disabled:opacity-60"
+                >
+                  <option value="priority">Priority Items (Synced &amp; Scanned)</option>
+                  <option value="department">Selected Departments</option>
+                  <option value="all">All Catalog Items (Full Sweep)</option>
+                </select>
+
+                {compareRunning ? (
+                  <button
+                    type="button"
+                    onClick={handleStopPriceComparison}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleRunPriceComparison()}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-[#C8161D] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-[#a91117] disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>Compare DB vs Demaadi Live</span>
+                  </button>
+                )}
+
+                {hasActiveCompareFilters && (
+                  <button
+                    type="button"
+                    onClick={clearCompareFilters}
+                    className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Reset Filters</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {promoViewMode === 'history' ? (
+              <div
+                aria-label="Promo status summary"
+                className="mt-3 flex flex-wrap items-stretch gap-2.5"
+              >
+                {(
+                  [
+                    {
+                      id: 'all',
+                      label: 'All Promos',
+                      count: promoHistoryStatusCounts.total,
+                      accentBorder: 'border-slate-900',
+                      accentBg: 'bg-slate-100',
+                      accentText: 'text-[#0B1220]',
+                    },
+                    {
+                      id: 'Active',
+                      label: 'Active',
+                      count: promoHistoryStatusCounts.active,
+                      accentBorder: 'border-[#0F8A4B]',
+                      accentBg: 'bg-[#ECF9F1]',
+                      accentText: 'text-[#0F8A4B]',
+                    },
+                    {
+                      id: 'Upcoming',
+                      label: 'Upcoming',
+                      count: promoHistoryStatusCounts.upcoming,
+                      accentBorder: 'border-[#0B63B8]',
+                      accentBg: 'bg-[#EEF6FF]',
+                      accentText: 'text-[#0B63B8]',
+                    },
+                    {
+                      id: 'Ended',
+                      label: formatPromoStatusDisplay('Ended'),
+                      count: promoHistoryStatusCounts.ended,
+                      accentBorder: 'border-[#C8161D]',
+                      accentBg: 'bg-[#FFF5F5]',
+                      accentText: 'text-[#C8161D]',
+                    },
+                  ] as const
+                ).map((item) => {
+                  const selected = promoStatusFilter === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setPromoStatusFilter(item.id)}
+                      className={`flex min-w-[140px] flex-1 basis-[155px] items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors ${
+                        selected
+                          ? `${item.accentBorder} ${item.accentBg}`
+                          : 'border-slate-200 bg-slate-50/70 hover:bg-white'
+                      }`}
+                    >
+                      <span
+                        className={`text-xs font-extrabold ${
+                          selected ? item.accentText : 'text-slate-700'
+                        }`}
+                      >
+                        {item.label}
+                      </span>
+                      <span className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                        {item.count.toLocaleString()}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                aria-label="Promo report types"
+                className="mt-3 flex flex-wrap items-stretch gap-2.5"
+              >
+                {(
+                  [
+                    {
+                      id: 'promo_change',
+                      accentBorder: 'border-[#D97706]',
+                      accentBg: 'bg-[#FFF9E6]',
+                      accentText: 'text-[#B45309]',
+                      Icon: Tag,
+                    },
+                    {
+                      id: 'new_promo',
+                      accentBorder: 'border-[#0F8A4B]',
+                      accentBg: 'bg-[#ECF9F1]',
+                      accentText: 'text-[#0F8A4B]',
+                      Icon: ArrowDownRight,
+                    },
+                    {
+                      id: 'ended_promo',
+                      accentBorder: 'border-[#C8161D]',
+                      accentBg: 'bg-[#FFF5F5]',
+                      accentText: 'text-[#C8161D]',
+                      Icon: AlertTriangle,
+                    },
+                  ] as const
+                ).map(({id, accentBorder, accentBg, accentText, Icon}) => {
+                  const meta = PRICE_REPORT_META[id];
+                  const isSelected = promoReportKind === id;
+                  const count = priceCategoryCounts[id];
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setPromoReportKind(id)}
+                      className={`flex min-w-[200px] flex-1 basis-[220px] items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all ${
+                        isSelected
+                          ? `${accentBorder} ${accentBg} shadow-xs ring-1 ring-inset ring-current/10`
+                          : 'border-slate-200 bg-slate-50/70 hover:border-slate-300 hover:bg-white'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <span
+                          className={`block truncate text-xs font-extrabold ${
+                            isSelected ? accentText : 'text-slate-800'
+                          }`}
+                        >
+                          {meta.title}
+                        </span>
+                        <span className="block truncate text-[11px] text-slate-500">
+                          {meta.description}
                         </span>
                       </div>
-                      <p className="mt-0.5 text-slate-500">{rec.department || 'GENERAL'}</p>
-                      <div className="mt-2 grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-2 font-mono tabular-nums">
-                        <div>
-                          <span className="block text-[11px] text-slate-500">Selling (DB → Live)</span>
-                          <span className="font-bold text-slate-900">
-                            {formatGhs(rec.dbSellingPrice)} → {formatGhs(rec.liveSellingPrice)}
-                          </span>
-                          {rec.hasPriceChange && (
-                            <span
-                              className={`block font-bold ${
-                                rec.priceDiff > 0 ? 'text-[#C8161D]' : 'text-[#0F8A4B]'
-                              }`}
-                            >
-                              {formatDiff(rec.priceDiff)}
-                            </span>
-                          )}
-                        </div>
-                        <div>
-                          <span className="block text-[11px] text-slate-500">Promo (DB → Live)</span>
-                          <span className="font-bold text-slate-900">
-                            {formatGhs(rec.dbPromoPrice)} → {formatGhs(rec.livePromoPrice)}
-                          </span>
-                          <span
-                            className={`block font-bold ${
-                              rec.isNewPromo
-                                ? 'text-[#0B63B8]'
-                                : rec.isEndedPromo
-                                  ? 'text-[#C8161D]'
-                                  : 'text-slate-700'
-                            }`}
-                          >
-                            {rec.isNewPromo
-                              ? 'New Promo'
-                              : rec.isEndedPromo
-                                ? 'Promo Ended'
-                                : rec.hasPromoChange
-                                  ? formatDiff(rec.promoDiff)
-                                  : '—'}
-                          </span>
-                        </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="font-mono text-lg font-extrabold text-[#0B1220] tabular-nums">
+                          {count.toLocaleString()}
+                        </span>
+                        <Icon className={`h-4 w-4 ${accentText}`} />
                       </div>
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
-          </section>
-        </>
-      ) : activeTab === 'register' ? (
-        <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 sm:px-5">
-          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-bold text-slate-700">
-              Filter &amp; Combine Any Criteria (Stores, Zones, Departments, Groups, Sub Groups, Sort Order)
-            </p>
-            {hasActiveRegisterFilters && (
-              <button
-                type="button"
-                onClick={clearAllRegisterFilters}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>Reset All Filters</span>
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-            <MultiSelectFilter
-              id="reg-store-filter"
-              label="Stores"
-              allLabel="All Stores"
-              options={regData?.facets.stores ?? []}
-              selected={regStores}
-              onChange={(next) => {
-                setRegStores(next);
-                setRegPage(1);
-              }}
-            />
-
-            <MultiSelectFilter
-              id="reg-zone-filter"
-              label="Zones"
-              allLabel="All Zones"
-              options={regData?.facets.zones ?? []}
-              selected={regZones}
-              onChange={(next) => {
-                setRegZones(next);
-                setRegPage(1);
-              }}
-            />
-
-            <MultiSelectFilter
-              id="reg-dept-filter"
-              label="Departments"
-              allLabel="All Departments"
-              options={regData?.facets.departments ?? []}
-              selected={regDepts}
-              onChange={(next) => {
-                setRegDepts(next);
-                setRegPage(1);
-              }}
-            />
-
-            <MultiSelectFilter
-              id="reg-group-filter"
-              label="Groups"
-              allLabel="All Groups"
-              options={regData?.facets.groups ?? []}
-              selected={regGroups}
-              onChange={(next) => {
-                setRegGroups(next);
-                setRegPage(1);
-              }}
-            />
-
-            <MultiSelectFilter
-              id="reg-subgroup-filter"
-              label="Sub Groups"
-              allLabel="All Sub Groups"
-              options={regData?.facets.subGroups ?? []}
-              selected={regSubGroups}
-              onChange={(next) => {
-                setRegSubGroups(next);
-                setRegPage(1);
-              }}
-            />
-
-            <div>
-              <label htmlFor="reg-sort-select" className="block text-xs font-bold text-slate-600">
-                Sort Order
-              </label>
-              <select
-                id="reg-sort-select"
-                value={regSortBy}
-                onChange={(e) => {
-                  setRegSortBy(e.target.value as ExpiryRegisterSortBy);
-                  setRegPage(1);
-                }}
-                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-              >
-                {(Object.entries(EXPIRY_SORT_OPTION_LABELS) as Array<[ExpiryRegisterSortBy, string]>).map(
-                  ([key, labelText]) => (
-                    <option key={key} value={key}>
-                      {labelText}
-                    </option>
-                  ),
-                )}
-              </select>
-            </div>
-          </div>
-        </section>
-      ) : (
-        <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 sm:px-5">
-          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-bold text-slate-700">
-              Filter &amp; Combine Criteria (Stores, Zones, Departments, Groups, Sub Groups, Sort Order)
-            </p>
-            {hasActiveStoreFilters && (
-              <button
-                type="button"
-                onClick={clearAllStoreFilters}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>Reset All Filters</span>
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-            {isAdmin ? (
-              <MultiSelectFilter
-                id="report-store-scope"
-                label="Stores"
-                allLabel="All Stores"
-                options={receiptFacetOptions.stores}
-                selected={selectedStores}
-                onChange={setSelectedStores}
-              />
-            ) : (
-              <div>
-                <label htmlFor="report-store-scope" className="block text-xs font-bold text-slate-600">
-                  Store
-                </label>
-                <span
-                  id="report-store-scope"
-                  className="mt-1 inline-flex min-h-9 w-full items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800"
-                >
-                  <Building2 className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                  <span className="truncate">{assignedStore}</span>
-                </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
-            <MultiSelectFilter
-              id="report-zone-filter"
-              label="Zones"
-              allLabel="All Zones"
-              options={receiptFacetOptions.zones}
-              selected={selectedZones}
-              onChange={setSelectedZones}
-            />
+            {/* Horizontal Left-to-Right Wrapping Filters under Promo Heading */}
+            <div className="mt-3 flex flex-wrap items-end gap-2.5">
+              {promoViewMode === 'history' ? (
+                <>
+                  <div className={FILTER_FIELD_CLASS}>
+                    <label
+                      htmlFor="promo-history-date"
+                      className="block text-xs font-bold text-slate-600"
+                    >
+                      Date Recorded
+                    </label>
+                    <select
+                      id="promo-history-date"
+                      value={historyDateFilter}
+                      onChange={(e) => setHistoryDateFilter(e.target.value)}
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    >
+                      <option value="">All Retained Dates</option>
+                      {availableCompareDates.map((dt) => (
+                        <option key={dt} value={dt}>
+                          {dt === today ? `${dt} (Today)` : dt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-            <MultiSelectFilter
-              id="report-department-filter"
-              label="Departments"
-              allLabel="All Departments"
-              options={receiptFacetOptions.departments}
-              selected={selectedDepartments}
-              onChange={setSelectedDepartments}
-            />
+                  <div className={FILTER_FIELD_CLASS}>
+                    <label
+                      htmlFor="promo-status-select"
+                      className="block text-xs font-bold text-slate-600"
+                    >
+                      Promo Status
+                    </label>
+                    <select
+                      id="promo-status-select"
+                      value={promoStatusFilter}
+                      onChange={(e) =>
+                        setPromoStatusFilter(e.target.value as 'all' | PromoLifecycleStatus)
+                      }
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="Active">Active</option>
+                      <option value="Upcoming">Upcoming</option>
+                      <option value="Ended">{formatPromoStatusDisplay('Ended')}</option>
+                    </select>
+                  </div>
 
-            <MultiSelectFilter
-              id="report-group-filter"
-              label="Groups"
-              allLabel="All Groups"
-              options={receiptFacetOptions.groups}
-              selected={selectedGroups}
-              onChange={setSelectedGroups}
-            />
+                  <div className={FILTER_FIELD_CLASS}>
+                    <label
+                      htmlFor="promo-reason-select"
+                      className="block text-xs font-bold text-slate-600"
+                    >
+                      Change Detected
+                    </label>
+                    <select
+                      id="promo-reason-select"
+                      value={promoReasonFilter}
+                      onChange={(e) =>
+                        setPromoReasonFilter(
+                          e.target.value as
+                            | 'all'
+                            | 'new_promo'
+                            | 'price_changed'
+                            | 'period_changed'
+                            | 'ended',
+                        )
+                      }
+                      className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    >
+                      <option value="all">All Changes</option>
+                      <option value="new_promo">New Promotion</option>
+                      <option value="price_changed">Promo Price Change</option>
+                      <option value="period_changed">Promo Period Change</option>
+                      <option value="ended">Promo Ended</option>
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="promo-date-select" className="block text-xs font-bold text-slate-600">
+                    Report Date
+                  </label>
+                  <select
+                    id="promo-date-select"
+                    value={compareDate}
+                    onChange={(e) => {
+                      hasPickedCompareDateRef.current = true;
+                      setCompareDate(e.target.value);
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  >
+                    {(availableCompareDates.length > 0 ? availableCompareDates : [today]).map(
+                      (dt) => (
+                        <option key={dt} value={dt}>
+                          {dt === today ? `${dt} (Today)` : dt}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </div>
+              )}
 
-            <MultiSelectFilter
-              id="report-subgroup-filter"
-              label="Sub Groups"
-              allLabel="All Sub Groups"
-              options={receiptFacetOptions.subGroups}
-              selected={selectedSubGroups}
-              onChange={setSelectedSubGroups}
-            />
+              <MultiSelectFilter
+                id="promo-dept-filter"
+                label="Departments"
+                allLabel="All Departments"
+                options={compareDepartmentOptions}
+                selected={compareDepts}
+                onChange={setCompareDepts}
+                className={FILTER_FIELD_CLASS}
+              />
 
-            <div>
-              <label htmlFor="store-sort-select" className="block text-xs font-bold text-slate-600">
-                Sort Order
-              </label>
-              <select
-                id="store-sort-select"
-                value={storeSortBy}
-                onChange={(e) => setStoreSortBy(e.target.value as StoreReceiptSortBy)}
-                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-              >
-                {(Object.entries(STORE_RECEIPT_SORT_LABELS) as Array<[StoreReceiptSortBy, string]>).map(
-                  ([key, labelText]) => (
-                    <option key={key} value={key}>
-                      {labelText}
-                    </option>
-                  ),
-                )}
-              </select>
+              <div className={FILTER_SEARCH_CLASS}>
+                <label htmlFor="promo-search-input" className="block text-xs font-bold text-slate-600">
+                  Search Item Code / Name
+                </label>
+                <div className="relative mt-1">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    id="promo-search-input"
+                    type="search"
+                    value={compareSearch}
+                    onChange={(e) => setCompareSearch(e.target.value)}
+                    placeholder="Item code, description, barcode..."
+                    className="min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className={FILTER_FIELD_CLASS}>
+                <label htmlFor="promo-sort-select" className="block text-xs font-bold text-slate-600">
+                  Sort Order
+                </label>
+                <select
+                  id="promo-sort-select"
+                  value={compareSortBy}
+                  onChange={(e) => setCompareSortBy(e.target.value as PriceCompareSortBy)}
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                >
+                  {(Object.entries(PRICE_COMPARE_SORT_LABELS) as Array<[PriceCompareSortBy, string]>).map(
+                    ([k, lbl]) => (
+                      <option key={k} value={k}>
+                        {lbl}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </div>
             </div>
-          </div>
-        </section>
-      )}
+          </section>
 
-      {activeTab === 'price_promo' ? null : activeTab === 'register' ? (
+          {promoViewMode === 'history' ? renderPromoHistoryTable() : renderCompareTable()}
+        </>
+      ) : activeCategory === 'expiry' ? (
         <>
-          {/* Expiry Register Date & Search Filters */}
+          {/* EXPIRY HEADING + HORIZONTAL WRAPPING FILTERS */}
           <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-col gap-2.5 border-b border-slate-100 pb-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="font-display text-lg font-extrabold text-[#0B1220]">Expiry</h3>
+                <p className="text-xs text-slate-500">
+                  {expirySource === 'register'
+                    ? 'Company Item Expiry Register — filter by store, zone, department, group, sub-group, and expiry window'
+                    : 'Store Expiry Report — filter received store stock by expiry window and department'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="inline-flex items-center gap-1 rounded-xl bg-slate-100 p-1"
+                  role="group"
+                  aria-label="Expiry data source"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExpirySource('register');
+                      setActiveTab('register');
+                    }}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                      expirySource === 'register'
+                        ? 'bg-white text-[#0B1220] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Expiry Register
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExpirySource('store');
+                      setActiveTab('expiry');
+                    }}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                      expirySource === 'store'
+                        ? 'bg-white text-[#0B1220] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Store Expiry
+                  </button>
+                </div>
+
+                {(expirySource === 'register' ? hasActiveRegisterFilters : hasActiveStoreFilters) && (
+                  <button
+                    type="button"
+                    onClick={
+                      expirySource === 'register' ? clearAllRegisterFilters : clearAllStoreFilters
+                    }
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Reset All Filters</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Expiry Quick Window Strip */}
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
               {(
                 [
                   {id: 'all', label: 'All'},
                   {id: 'expired', label: 'Expired'},
                   {id: '1day', label: 'Expiring in 1 Day'},
-                  {id: '7days', label: 'Close to Expiry (7d)'},
-                  {id: '14days', label: 'Close to Expiry (14d)'},
-                  {id: '30days', label: 'Close to Expiry (30d)'},
+                  {id: '7days', label: 'Close to Expiry (7 days)'},
+                  {id: '14days', label: 'Close to Expiry (14 days)'},
+                  {id: '30days', label: 'Close to Expiry (30 days)'},
                   {id: 'thisMonth', label: 'This Month'},
                 ] as const
               ).map((preset) => (
@@ -2110,7 +3442,7 @@ export function StockReportsPanel({
                   key={preset.id}
                   type="button"
                   onClick={() => applyExpiryPreset(preset.id)}
-                  className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  className={`rounded-lg border px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
                     expiryPreset === preset.id && !expiryExactDate
                       ? 'border-[#C8161D] bg-[#C8161D] text-white'
                       : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
@@ -2121,611 +3453,782 @@ export function StockReportsPanel({
               ))}
             </div>
 
-            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              <div>
-                <label htmlFor="reg-expiry-from" className="block text-xs font-bold text-slate-600">
-                  Expiry From
-                </label>
-                <input
-                  id="reg-expiry-from"
-                  type="date"
-                  value={expiryFrom}
-                  onChange={(e) => {
-                    setExpiryFrom(e.target.value);
-                    setExpiryPreset('all');
+            {/* Horizontal Left-to-Right Wrapping Filters under Expiry Heading */}
+            {expirySource === 'register' ? (
+              <div className="mt-3 flex flex-wrap items-end gap-2.5">
+                <MultiSelectFilter
+                  id="reg-store-filter"
+                  label="Stores"
+                  allLabel="All Stores"
+                  options={registerStoreOptions}
+                  selected={regStores}
+                  onChange={(next) => {
+                    setRegStores(next);
                     setRegPage(1);
                   }}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  className={FILTER_FIELD_CLASS}
                 />
-              </div>
 
-              <div>
-                <label htmlFor="reg-expiry-to" className="block text-xs font-bold text-slate-600">
-                  Expiry To
-                </label>
-                <input
-                  id="reg-expiry-to"
-                  type="date"
-                  value={expiryTo}
-                  onChange={(e) => {
-                    setExpiryTo(e.target.value);
-                    setExpiryPreset('all');
+                <MultiSelectFilter
+                  id="reg-zone-filter"
+                  label="Zones"
+                  allLabel="All Zones"
+                  options={regData?.facets.zones ?? []}
+                  selected={regZones}
+                  onChange={(next) => {
+                    setRegZones(next);
                     setRegPage(1);
                   }}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  className={FILTER_FIELD_CLASS}
                 />
-              </div>
 
-              <div>
-                <label htmlFor="reg-expiry-within" className="block text-xs font-bold text-slate-600">
-                  Expiry Within (Days)
-                </label>
-                <input
-                  id="reg-expiry-within"
-                  type="number"
-                  min="0"
-                  max="3650"
-                  placeholder="e.g. 7, 30, 90"
-                  value={expiryWithinDays}
-                  onChange={(e) => {
-                    setExpiryWithinDays(e.target.value);
-                    setExpiryPreset('all');
+                <MultiSelectFilter
+                  id="reg-dept-filter"
+                  label="Departments"
+                  allLabel="All Departments"
+                  options={regData?.facets.departments ?? []}
+                  selected={regDepts}
+                  onChange={(next) => {
+                    setRegDepts(next);
                     setRegPage(1);
                   }}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  className={FILTER_FIELD_CLASS}
                 />
-              </div>
 
-              <div>
-                <label htmlFor="reg-expiry-exact" className="block text-xs font-bold text-slate-600">
-                  Specific Expiry Date
-                </label>
-                <input
-                  id="reg-expiry-exact"
-                  type="date"
-                  value={expiryExactDate}
-                  onChange={(e) => {
-                    setExpiryExactDate(e.target.value);
-                    setExpiryPreset('all');
+                <MultiSelectFilter
+                  id="reg-group-filter"
+                  label="Groups"
+                  allLabel="All Groups"
+                  options={regData?.facets.groups ?? []}
+                  selected={regGroups}
+                  onChange={(next) => {
+                    setRegGroups(next);
                     setRegPage(1);
                   }}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  className={FILTER_FIELD_CLASS}
                 />
-              </div>
 
-              <div>
-                <label htmlFor="reg-search" className="block text-xs font-bold text-slate-600">
-                  Item Description or Lot No.
-                </label>
-                <div className="relative mt-1">
-                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <MultiSelectFilter
+                  id="reg-subgroup-filter"
+                  label="Sub Groups"
+                  allLabel="All Sub Groups"
+                  options={regData?.facets.subGroups ?? []}
+                  selected={regSubGroups}
+                  onChange={(next) => {
+                    setRegSubGroups(next);
+                    setRegPage(1);
+                  }}
+                  className={FILTER_FIELD_CLASS}
+                />
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="reg-expiry-from" className="block text-xs font-bold text-slate-600">
+                    Expiry From
+                  </label>
                   <input
-                    id="reg-search"
-                    type="search"
-                    value={expirySearch}
-                    onChange={(e) => setExpirySearch(e.target.value)}
-                    placeholder="Search item, lot, zone..."
-                    className="min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    id="reg-expiry-from"
+                    type="date"
+                    value={expiryFrom}
+                    onChange={(e) => {
+                      setExpiryFrom(e.target.value);
+                      setExpiryPreset('all');
+                      setRegPage(1);
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                   />
                 </div>
-              </div>
-            </div>
 
-            {/* Summary KPIs */}
-            <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 border-t border-slate-100 pt-4 sm:grid-cols-3">
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-slate-500">Matching Lots</p>
-                <p className="mt-0.5 font-mono text-base font-extrabold text-[#0B1220] tabular-nums sm:text-lg">
-                  {(regData?.summary.matchingRecords ?? 0).toLocaleString()}
-                </p>
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-slate-500">Balance Qty</p>
-                <p className="mt-0.5 font-mono text-base font-extrabold text-[#0B1220] tabular-nums sm:text-lg">
-                  {(regData?.summary.totalQty ?? 0).toLocaleString(undefined, {
-                    maximumFractionDigits: 2,
-                  })}
-                </p>
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-slate-500">Value of Goods</p>
-                <p className="mt-0.5 font-mono text-base font-extrabold text-[#0B1220] tabular-nums sm:text-lg">
-                  GH₵{' '}
-                  {(regData?.summary.totalValue ?? 0).toLocaleString(undefined, {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
-                </p>
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-[#C8161D]">
-                  Expired ({(regData?.summary.expiredCount ?? 0).toLocaleString()})
-                </p>
-                <p className="mt-0.5 font-mono text-base font-extrabold text-[#C8161D] tabular-nums sm:text-lg">
-                  GH₵{' '}
-                  {(regData?.summary.expiredValue ?? 0).toLocaleString(undefined, {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
-                </p>
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-[#D97706]">
-                  Close ≤30d ({(regData?.summary.expiring30DaysCount ?? 0).toLocaleString()})
-                </p>
-                <p className="mt-0.5 font-mono text-base font-extrabold text-[#D97706] tabular-nums sm:text-lg">
-                  GH₵{' '}
-                  {(regData?.summary.expiring30DaysValue ?? 0).toLocaleString(undefined, {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
-                </p>
-              </div>
-            </div>
-          </section>
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="reg-expiry-to" className="block text-xs font-bold text-slate-600">
+                    Expiry To
+                  </label>
+                  <input
+                    id="reg-expiry-to"
+                    type="date"
+                    value={expiryTo}
+                    onChange={(e) => {
+                      setExpiryTo(e.target.value);
+                      setExpiryPreset('all');
+                      setRegPage(1);
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
 
-          {/* Expiry Register Table & Mobile List */}
-          <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-            {regLoading && !regData ? (
-              <p className="py-10 text-center text-xs font-medium text-slate-500">
-                Loading Item Expiry Register...
-              </p>
-            ) : !regData || regData.records.length === 0 ? (
-              <div className="px-4 py-10 text-center">
-                <AlertTriangle className="mx-auto h-7 w-7 text-slate-300" />
-                <p className="mt-2 text-sm font-bold text-slate-700">
-                  No matching expiry register records
-                </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  Adjust Zone, Department, Group, Sub Group, or date filters.
-                </p>
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="reg-expiry-within" className="block text-xs font-bold text-slate-600">
+                    Within (Days)
+                  </label>
+                  <input
+                    id="reg-expiry-within"
+                    type="number"
+                    min="0"
+                    max="3650"
+                    placeholder="e.g. 7, 30, 90"
+                    value={expiryWithinDays}
+                    onChange={(e) => {
+                      setExpiryWithinDays(e.target.value);
+                      setExpiryPreset('all');
+                      setRegPage(1);
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="reg-expiry-exact" className="block text-xs font-bold text-slate-600">
+                    Specific Date
+                  </label>
+                  <input
+                    id="reg-expiry-exact"
+                    type="date"
+                    value={expiryExactDate}
+                    onChange={(e) => {
+                      setExpiryExactDate(e.target.value);
+                      setExpiryPreset('all');
+                      setRegPage(1);
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className={FILTER_SEARCH_CLASS}>
+                  <label htmlFor="reg-search" className="block text-xs font-bold text-slate-600">
+                    Search Item / Lot
+                  </label>
+                  <div className="relative mt-1">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      id="reg-search"
+                      type="search"
+                      value={expirySearch}
+                      onChange={(e) => setExpirySearch(e.target.value)}
+                      placeholder="Item description, lot, zone..."
+                      className="min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="reg-sort-select" className="block text-xs font-bold text-slate-600">
+                    Sort Order
+                  </label>
+                  <select
+                    id="reg-sort-select"
+                    value={regSortBy}
+                    onChange={(e) => {
+                      setRegSortBy(e.target.value as ExpiryRegisterSortBy);
+                      setRegPage(1);
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  >
+                    {(
+                      Object.entries(EXPIRY_SORT_OPTION_LABELS) as Array<
+                        [ExpiryRegisterSortBy, string]
+                      >
+                    ).map(([key, labelText]) => (
+                      <option key={key} value={key}>
+                        {labelText}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             ) : (
-              <>
-                <div className="hidden overflow-x-auto md:block">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                        <th className="px-3.5 py-3">Store / Zone / Dept</th>
-                        <th className="px-3.5 py-3">Group / Sub Group</th>
-                        <th className="px-3.5 py-3">Item Description</th>
-                        <th className="px-3.5 py-3">Lot No.</th>
-                        <th className="px-3.5 py-3 text-right">Bal. Qty</th>
-                        <th className="px-3.5 py-3 text-right">Price</th>
-                        <th className="px-3.5 py-3 text-right">Value</th>
-                        <th className="px-3.5 py-3">Expiry Date</th>
-                        <th className="px-3.5 py-3">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {regData.records.map((rec) => {
-                        const daysLeft = diffDaysFromToday(rec.expiryDate, today);
-                        const status = formatExpiryStatus(daysLeft);
-                        return (
-                          <tr key={rec.id} className="hover:bg-slate-50/70">
-                            <td className="px-3.5 py-2.5 text-slate-700">
-                              <span className="font-bold text-[#0B1220]">{rec.store}</span>
-                              <span className="block text-xs font-medium text-slate-700">
-                                {rec.zone}
-                              </span>
-                              <span className="block text-xs text-slate-500">{rec.department}</span>
-                            </td>
-                            <td className="px-3.5 py-2.5 text-slate-700">
-                              <span className="font-semibold text-slate-800">{rec.group}</span>
-                              <span className="block text-xs text-slate-500">{rec.subGroup}</span>
-                            </td>
-                            <td className="max-w-xs px-3.5 py-2.5 font-semibold text-slate-900">
-                              <span className="line-clamp-2">{rec.itemName}</span>
-                            </td>
-                            <td className="px-3.5 py-2.5 font-mono font-semibold text-slate-700">
-                              {rec.lotNo}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                              {rec.balanceQty.toLocaleString(undefined, {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
-                              {rec.price.toLocaleString(undefined, {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+              <div className="mt-3 flex flex-wrap items-end gap-2.5">
+                {isAdmin ? (
+                  <MultiSelectFilter
+                    id="expiry-store-scope"
+                    label="Stores"
+                    allLabel="All Stores"
+                    options={receiptFacetOptions.stores}
+                    selected={selectedStores}
+                    onChange={setSelectedStores}
+                    className={FILTER_FIELD_CLASS}
+                  />
+                ) : (
+                  <div className={FILTER_FIELD_CLASS}>
+                    <label htmlFor="expiry-store-scope" className="block text-xs font-bold text-slate-600">
+                      Store
+                    </label>
+                    <span
+                      id="expiry-store-scope"
+                      className="mt-1 inline-flex min-h-9 w-full items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800"
+                    >
+                      <Building2 className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                      <span className="truncate">{assignedStore}</span>
+                    </span>
+                  </div>
+                )}
+
+                <MultiSelectFilter
+                  id="expiry-zone-filter"
+                  label="Zones"
+                  allLabel="All Zones"
+                  options={receiptFacetOptions.zones}
+                  selected={selectedZones}
+                  onChange={setSelectedZones}
+                  className={FILTER_FIELD_CLASS}
+                />
+
+                <MultiSelectFilter
+                  id="expiry-department-filter"
+                  label="Departments"
+                  allLabel="All Departments"
+                  options={receiptFacetOptions.departments}
+                  selected={selectedDepartments}
+                  onChange={setSelectedDepartments}
+                  className={FILTER_FIELD_CLASS}
+                />
+
+                <MultiSelectFilter
+                  id="expiry-group-filter"
+                  label="Groups"
+                  allLabel="All Groups"
+                  options={receiptFacetOptions.groups}
+                  selected={selectedGroups}
+                  onChange={setSelectedGroups}
+                  className={FILTER_FIELD_CLASS}
+                />
+
+                <MultiSelectFilter
+                  id="expiry-subgroup-filter"
+                  label="Sub Groups"
+                  allLabel="All Sub Groups"
+                  options={receiptFacetOptions.subGroups}
+                  selected={selectedSubGroups}
+                  onChange={setSelectedSubGroups}
+                  className={FILTER_FIELD_CLASS}
+                />
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="expiry-from" className="block text-xs font-bold text-slate-600">
+                    Expiry From
+                  </label>
+                  <input
+                    id="expiry-from"
+                    type="date"
+                    value={expiryFrom}
+                    onChange={(e) => {
+                      setExpiryFrom(e.target.value);
+                      setExpiryPreset('all');
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="expiry-to" className="block text-xs font-bold text-slate-600">
+                    Expiry To
+                  </label>
+                  <input
+                    id="expiry-to"
+                    type="date"
+                    value={expiryTo}
+                    onChange={(e) => {
+                      setExpiryTo(e.target.value);
+                      setExpiryPreset('all');
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="expiry-within" className="block text-xs font-bold text-slate-600">
+                    Within (Days)
+                  </label>
+                  <input
+                    id="expiry-within"
+                    type="number"
+                    min="0"
+                    max="3650"
+                    placeholder="e.g. 1, 7, 30"
+                    value={expiryWithinDays}
+                    onChange={(e) => {
+                      setExpiryWithinDays(e.target.value);
+                      setExpiryPreset('all');
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="expiry-exact" className="block text-xs font-bold text-slate-600">
+                    Specific Date
+                  </label>
+                  <input
+                    id="expiry-exact"
+                    type="date"
+                    value={expiryExactDate}
+                    onChange={(e) => {
+                      setExpiryExactDate(e.target.value);
+                      setExpiryPreset('all');
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className={FILTER_SEARCH_CLASS}>
+                  <label htmlFor="expiry-search" className="block text-xs font-bold text-slate-600">
+                    Item or Barcode
+                  </label>
+                  <div className="relative mt-1">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      id="expiry-search"
+                      type="search"
+                      value={expirySearch}
+                      onChange={(e) => setExpirySearch(e.target.value)}
+                      placeholder="Filter code or name..."
+                      className="min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="expiry-sort-select" className="block text-xs font-bold text-slate-600">
+                    Sort Order
+                  </label>
+                  <select
+                    id="expiry-sort-select"
+                    value={storeSortBy}
+                    onChange={(e) => setStoreSortBy(e.target.value as StoreReceiptSortBy)}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  >
+                    {(
+                      Object.entries(STORE_RECEIPT_SORT_LABELS) as Array<[StoreReceiptSortBy, string]>
+                    ).map(([key, labelText]) => (
+                      <option key={key} value={key}>
+                        {labelText}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {/* Compact Summary KPIs */}
+            {expirySource === 'register' ? (
+              <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-slate-100 pt-3">
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Matching Lots</p>
+                  <p className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                    {(regData?.summary.matchingRecords ?? 0).toLocaleString()}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Balance Qty</p>
+                  <p className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                    {(regData?.summary.totalQty ?? 0).toLocaleString(undefined, {
+                      maximumFractionDigits: 2,
+                    })}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Value of Goods</p>
+                  <p className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                    GH₵{' '}
+                    {(regData?.summary.totalValue ?? 0).toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => applyExpiryPreset('expired')}
+                  className="text-left transition-opacity hover:opacity-80"
+                >
+                  <p className="text-xs font-medium text-[#C8161D]">
+                    Expired ({(regData?.summary.expiredCount ?? 0).toLocaleString()})
+                  </p>
+                  <p className="font-mono text-base font-extrabold text-[#C8161D] tabular-nums">
+                    GH₵{' '}
+                    {(regData?.summary.expiredValue ?? 0).toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyExpiryPreset('30days')}
+                  className="text-left transition-opacity hover:opacity-80"
+                >
+                  <p className="text-xs font-medium text-[#D97706]">
+                    Close ≤30 days ({(regData?.summary.expiring30DaysCount ?? 0).toLocaleString()})
+                  </p>
+                  <p className="font-mono text-base font-extrabold text-[#D97706] tabular-nums">
+                    GH₵{' '}
+                    {(regData?.summary.expiring30DaysValue ?? 0).toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </p>
+                </button>
+              </div>
+            ) : (
+              <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-slate-100 pt-3">
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Matching Entries</p>
+                  <p className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                    {expirySummary.batches}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Total Cartons</p>
+                  <p className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                    {expirySummary.totalCartons}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Total Qty</p>
+                  <p className="font-mono text-base font-extrabold text-[#0B1220] tabular-nums">
+                    {expirySummary.totalQty}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => applyExpiryPreset('expired')}
+                  className="text-left transition-opacity hover:opacity-80"
+                >
+                  <p className="text-xs font-medium text-[#C8161D]">Expired Qty</p>
+                  <p className="font-mono text-base font-extrabold text-[#C8161D] tabular-nums">
+                    {expirySummary.expiredQty}
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyExpiryPreset('30days')}
+                  className="text-left transition-opacity hover:opacity-80"
+                >
+                  <p className="text-xs font-medium text-[#D97706]">Close to Expiry (≤30 days)</p>
+                  <p className="font-mono text-base font-extrabold text-[#D97706] tabular-nums">
+                    {expirySummary.closeQty}
+                  </p>
+                </button>
+              </div>
+            )}
+          </section>
+
+          {expirySource === 'register' ? (
+            <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+              {regLoading && !regData ? (
+                <p className="py-10 text-center text-xs font-medium text-slate-500">
+                  Loading Item Expiry Register...
+                </p>
+              ) : !regData || regData.records.length === 0 ? (
+                <div className="px-4 py-10 text-center">
+                  <AlertTriangle className="mx-auto h-7 w-7 text-slate-300" />
+                  <p className="mt-2 text-sm font-bold text-slate-700">
+                    No matching expiry register records
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Adjust Zone, Department, Group, Sub Group, or date filters.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="hidden overflow-x-auto md:block">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
+                          <th className="px-3.5 py-3">Store / Zone / Dept</th>
+                          <th className="px-3.5 py-3">Group / Sub Group</th>
+                          <th className="px-3.5 py-3">Item Description</th>
+                          <th className="px-3.5 py-3">Lot No.</th>
+                          <th className="px-3.5 py-3 text-right">Bal. Qty</th>
+                          <th className="px-3.5 py-3 text-right">Price</th>
+                          <th className="px-3.5 py-3 text-right">Value</th>
+                          <th className="px-3.5 py-3">Expiry Date</th>
+                          <th className="px-3.5 py-3">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {regData.records.map((rec) => {
+                          const daysLeft = diffDaysFromToday(rec.expiryDate, today);
+                          const status = formatExpiryStatus(daysLeft);
+                          return (
+                            <tr key={rec.id} className="hover:bg-slate-50/70">
+                              <td className="px-3.5 py-2.5 text-slate-700">
+                                <span className="font-bold text-[#0B1220]">{rec.store}</span>
+                                <span className="block text-xs font-medium text-slate-700">
+                                  {rec.zone}
+                                </span>
+                                <span className="block text-xs text-slate-500">{rec.department}</span>
+                              </td>
+                              <td className="px-3.5 py-2.5 text-slate-700">
+                                <span className="font-semibold text-slate-800">{rec.group}</span>
+                                <span className="block text-xs text-slate-500">{rec.subGroup}</span>
+                              </td>
+                              <td className="max-w-xs px-3.5 py-2.5 font-semibold text-slate-900">
+                                <span className="line-clamp-2">{rec.itemName}</span>
+                              </td>
+                              <td className="px-3.5 py-2.5 font-mono font-semibold text-slate-700">
+                                {rec.lotNo}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                                {rec.balanceQty.toLocaleString(undefined, {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                                {rec.price.toLocaleString(undefined, {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                                {rec.valueOfGoods.toLocaleString(undefined, {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </td>
+                              <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900 tabular-nums">
+                                {rec.expiryDate}
+                              </td>
+                              <td className={`px-3.5 py-2.5 font-bold ${status.toneClass}`}>
+                                {status.label}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <ul className="divide-y divide-slate-100 md:hidden">
+                    {regData.records.map((rec) => {
+                      const daysLeft = diffDaysFromToday(rec.expiryDate, today);
+                      const status = formatExpiryStatus(daysLeft);
+                      return (
+                        <li key={rec.id} className="px-4 py-3 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="font-display text-sm font-bold text-slate-900">
+                              {rec.itemName}
+                            </p>
+                            <span className="shrink-0 font-mono text-sm font-extrabold text-slate-900 tabular-nums">
+                              GH₵{' '}
                               {rec.valueOfGoods.toLocaleString(undefined, {
                                 minimumFractionDigits: 2,
                                 maximumFractionDigits: 2,
                               })}
-                            </td>
-                            <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900 tabular-nums">
-                              {rec.expiryDate}
-                            </td>
-                            <td className={`px-3.5 py-2.5 font-bold ${status.toneClass}`}>
-                              {status.label}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
+                            <span className="font-bold text-[#0B1220]">{rec.store}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-semibold text-slate-800">{rec.zone}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{rec.subGroup}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              Lot <strong className="font-mono">{rec.lotNo}</strong>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">Qty {rec.balanceQty}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono font-semibold text-slate-800">
+                              Exp {rec.expiryDate}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className={`font-bold ${status.toneClass}`}>{status.label}</span>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
 
-                <ul className="divide-y divide-slate-100 md:hidden">
-                  {regData.records.map((rec) => {
-                    const daysLeft = diffDaysFromToday(rec.expiryDate, today);
-                    const status = formatExpiryStatus(daysLeft);
-                    return (
-                      <li key={rec.id} className="px-4 py-3 text-xs">
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="font-display text-sm font-bold text-slate-900">
-                            {rec.itemName}
-                          </p>
-                          <span className="shrink-0 font-mono text-sm font-extrabold text-slate-900 tabular-nums">
-                            GH₵{' '}
-                            {rec.valueOfGoods.toLocaleString(undefined, {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                            })}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
-                          <span className="font-bold text-[#0B1220]">{rec.store}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-semibold text-slate-800">{rec.zone}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{rec.subGroup}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            Lot <strong className="font-mono">{rec.lotNo}</strong>
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">Qty {rec.balanceQty}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono font-semibold text-slate-800">
-                            Exp {rec.expiryDate}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className={`font-bold ${status.toneClass}`}>{status.label}</span>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-
-                {/* Pagination Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/70 px-4 py-3 text-xs text-slate-600">
-                  <span className="font-mono tabular-nums">
-                    Showing {((regData.page - 1) * regData.pageSize + 1).toLocaleString()}–
-                    {Math.min(
-                      regData.page * regData.pageSize,
-                      regData.summary.matchingRecords,
-                    ).toLocaleString()}{' '}
-                    of {regData.summary.matchingRecords.toLocaleString()} lots · Page{' '}
-                    {regData.page.toLocaleString()} of {regData.totalPages.toLocaleString()}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={regData.page <= 1 || regLoading}
-                      onClick={() => setRegPage((p) => Math.max(1, p - 1))}
-                      className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap shrink-0"
-                    >
-                      <ChevronLeft className="h-3.5 w-3.5" />
-                      <span>Prev</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={regData.page >= regData.totalPages || regLoading}
-                      onClick={() => setRegPage((p) => Math.min(regData.totalPages, p + 1))}
-                      className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap shrink-0"
-                    >
-                      <span>Next</span>
-                      <ChevronRight className="h-3.5 w-3.5" />
-                    </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/70 px-4 py-3 text-xs text-slate-600">
+                    <span className="font-mono tabular-nums">
+                      Showing {((regData.page - 1) * regData.pageSize + 1).toLocaleString()}–
+                      {Math.min(
+                        regData.page * regData.pageSize,
+                        regData.summary.matchingRecords,
+                      ).toLocaleString()}{' '}
+                      of {regData.summary.matchingRecords.toLocaleString()} lots · Page{' '}
+                      {regData.page.toLocaleString()} of {regData.totalPages.toLocaleString()}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={regData.page <= 1 || regLoading}
+                        onClick={() => setRegPage((p) => Math.max(1, p - 1))}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <span>Prev</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={regData.page >= regData.totalPages || regLoading}
+                        onClick={() => setRegPage((p) => Math.min(regData.totalPages, p + 1))}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        <span>Next</span>
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
+                </>
+              )}
+            </section>
+          ) : (
+            <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+              {isLoading ? (
+                <p className="py-10 text-center text-xs font-medium text-slate-500">
+                  Loading expiry report...
+                </p>
+              ) : expiryFiltered.length === 0 ? (
+                <div className="px-4 py-10 text-center">
+                  <AlertTriangle className="mx-auto h-7 w-7 text-slate-300" />
+                  <p className="mt-2 text-sm font-bold text-slate-700">
+                    No matching expiry records
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Adjust the store, department, or expiry date range.
+                  </p>
                 </div>
-              </>
-            )}
-          </section>
-        </>
-      ) : activeTab === 'expiry' ? (
-        <>
-          {/* Expiry Report Filters */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  {id: 'all', label: 'All'},
-                  {id: 'expired', label: 'Expired'},
-                  {id: '1day', label: 'Expiring in 1 Day'},
-                  {id: '7days', label: 'Close to Expiry (7d)'},
-                  {id: '14days', label: 'Close to Expiry (14d)'},
-                  {id: '30days', label: 'Close to Expiry (30d)'},
-                  {id: 'thisMonth', label: 'This Month'},
-                ] as const
-              ).map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => applyExpiryPreset(preset.id)}
-                  className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
-                    expiryPreset === preset.id && !expiryExactDate
-                      ? 'border-[#C8161D] bg-[#C8161D] text-white'
-                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
+              ) : (
+                <>
+                  <div className="hidden overflow-x-auto md:block">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
+                          <th className="px-3.5 py-3">Date Received</th>
+                          <th className="px-3.5 py-3">Store / Dept</th>
+                          <th className="px-3.5 py-3">Item Code</th>
+                          <th className="px-3.5 py-3">Description</th>
+                          <th className="px-3.5 py-3 text-right">Cartons</th>
+                          <th className="px-3.5 py-3 text-right">Qty</th>
+                          <th className="px-3.5 py-3">Expiry Date</th>
+                          <th className="px-3.5 py-3">Expiry Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {expiryFiltered.map((rec) => {
+                          const daysLeft = diffDaysFromToday(rec.expiryDate, today);
+                          const status = formatExpiryStatus(daysLeft);
+                          const cartons =
+                            typeof rec.cartons === 'number' && rec.cartons > 0
+                              ? rec.cartons
+                              : rec.quantity;
+                          return (
+                            <tr key={rec.id} className="hover:bg-slate-50/70">
+                              <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
+                                {rec.receivedDate}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-slate-700">
+                                <span className="font-semibold text-slate-900">
+                                  {rec.storeBranch || assignedStore}
+                                </span>
+                                <span className="block text-xs text-slate-500">
+                                  {rec.department || 'GENERAL'}
+                                </span>
+                              </td>
+                              <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
+                                {rec.itemCode}
+                              </td>
+                              <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
+                                {rec.itemName}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                                {cartons}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                                {rec.quantity}
+                              </td>
+                              <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900 tabular-nums">
+                                {rec.expiryDate}
+                              </td>
+                              <td className={`px-3.5 py-2.5 font-bold ${status.toneClass}`}>
+                                {status.label}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
 
-            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              <div>
-                <label
-                  htmlFor="expiry-from"
-                  className="block text-xs font-bold text-slate-600"
-                >
-                  Expiry From
-                </label>
-                <input
-                  id="expiry-from"
-                  type="date"
-                  value={expiryFrom}
-                  onChange={(e) => {
-                    setExpiryFrom(e.target.value);
-                    setExpiryPreset('all');
-                  }}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="expiry-to" className="block text-xs font-bold text-slate-600">
-                  Expiry To
-                </label>
-                <input
-                  id="expiry-to"
-                  type="date"
-                  value={expiryTo}
-                  onChange={(e) => {
-                    setExpiryTo(e.target.value);
-                    setExpiryPreset('all');
-                  }}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="expiry-within"
-                  className="block text-xs font-bold text-slate-600"
-                >
-                  Expiry Within (Days)
-                </label>
-                <input
-                  id="expiry-within"
-                  type="number"
-                  min="0"
-                  max="3650"
-                  placeholder="e.g. 1, 7, 30"
-                  value={expiryWithinDays}
-                  onChange={(e) => {
-                    setExpiryWithinDays(e.target.value);
-                    setExpiryPreset('all');
-                  }}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="expiry-exact"
-                  className="block text-xs font-bold text-slate-600"
-                >
-                  Specific Expiry Date
-                </label>
-                <input
-                  id="expiry-exact"
-                  type="date"
-                  value={expiryExactDate}
-                  onChange={(e) => {
-                    setExpiryExactDate(e.target.value);
-                    setExpiryPreset('all');
-                  }}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="expiry-search"
-                  className="block text-xs font-bold text-slate-600"
-                >
-                  Item or Barcode
-                </label>
-                <div className="relative mt-1">
-                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                  <input
-                    id="expiry-search"
-                    type="search"
-                    value={expirySearch}
-                    onChange={(e) => setExpirySearch(e.target.value)}
-                    placeholder="Filter code or name..."
-                    className="min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Summary Metrics */}
-            <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 sm:grid-cols-5">
-              <div>
-                <p className="text-xs font-medium text-slate-500">Matching Entries</p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#0B1220] tabular-nums">
-                  {expirySummary.batches}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs font-medium text-slate-500">Total Cartons</p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#0B1220] tabular-nums">
-                  {expirySummary.totalCartons}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs font-medium text-slate-500">Total Qty</p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#0B1220] tabular-nums">
-                  {expirySummary.totalQty}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs font-medium text-[#C8161D]">Expired Qty</p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#C8161D] tabular-nums">
-                  {expirySummary.expiredQty}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs font-medium text-[#D97706]">Close to Expiry (≤30d)</p>
-                <p className="mt-0.5 font-mono text-xl font-extrabold text-[#D97706] tabular-nums">
-                  {expirySummary.closeQty}
-                </p>
-              </div>
-            </div>
-          </section>
-
-          {/* Expiry Table / Mobile List */}
-          <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-            {isLoading ? (
-              <p className="py-10 text-center text-xs font-medium text-slate-500">
-                Loading expiry report...
-              </p>
-            ) : expiryFiltered.length === 0 ? (
-              <div className="px-4 py-10 text-center">
-                <AlertTriangle className="mx-auto h-7 w-7 text-slate-300" />
-                <p className="mt-2 text-sm font-bold text-slate-700">
-                  No matching expiry records
-                </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  Adjust the store, department, or expiry date range.
-                </p>
-              </div>
-            ) : (
-              <>
-                <div className="hidden overflow-x-auto md:block">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                        <th className="px-3.5 py-3">Date Received</th>
-                        <th className="px-3.5 py-3">Store / Dept</th>
-                        <th className="px-3.5 py-3">Item Code</th>
-                        <th className="px-3.5 py-3">Description</th>
-                        <th className="px-3.5 py-3 text-right">Cartons</th>
-                        <th className="px-3.5 py-3 text-right">Qty</th>
-                        <th className="px-3.5 py-3">Expiry Date</th>
-                        <th className="px-3.5 py-3">Expiry Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {expiryFiltered.map((rec) => {
-                        const daysLeft = diffDaysFromToday(rec.expiryDate, today);
-                        const status = formatExpiryStatus(daysLeft);
-                        const cartons =
-                          typeof rec.cartons === 'number' && rec.cartons > 0
-                            ? rec.cartons
-                            : rec.quantity;
-                        return (
-                          <tr key={rec.id} className="hover:bg-slate-50/70">
-                            <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
-                              {rec.receivedDate}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-slate-700">
-                              <span className="font-semibold text-slate-900">
-                                {rec.storeBranch || assignedStore}
-                              </span>
-                              <span className="block text-xs text-slate-500">
-                                {rec.department || 'GENERAL'}
-                              </span>
-                            </td>
-                            <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
-                              {rec.itemCode}
-                            </td>
-                            <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
+                  <ul className="divide-y divide-slate-100 md:hidden">
+                    {expiryFiltered.map((rec) => {
+                      const daysLeft = diffDaysFromToday(rec.expiryDate, today);
+                      const status = formatExpiryStatus(daysLeft);
+                      const cartons =
+                        typeof rec.cartons === 'number' && rec.cartons > 0
+                          ? rec.cartons
+                          : rec.quantity;
+                      return (
+                        <li key={rec.id} className="px-4 py-3 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="font-display text-sm font-bold text-slate-900">
                               {rec.itemName}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                              {cartons}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                              {rec.quantity}
-                            </td>
-                            <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900 tabular-nums">
-                              {rec.expiryDate}
-                            </td>
-                            <td className={`px-3.5 py-2.5 font-bold ${status.toneClass}`}>
-                              {status.label}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-
-                <ul className="divide-y divide-slate-100 md:hidden">
-                  {expiryFiltered.map((rec) => {
-                    const daysLeft = diffDaysFromToday(rec.expiryDate, today);
-                    const status = formatExpiryStatus(daysLeft);
-                    const cartons =
-                      typeof rec.cartons === 'number' && rec.cartons > 0
-                        ? rec.cartons
-                        : rec.quantity;
-                    return (
-                      <li key={rec.id} className="px-4 py-3 text-xs">
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="font-display text-sm font-bold text-slate-900">
-                            {rec.itemName}
-                          </p>
-                          <span className="shrink-0 font-mono text-sm font-extrabold text-slate-900 tabular-nums">
-                            {cartons} ctn · Qty {rec.quantity}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
-                          <span className="font-mono font-semibold text-slate-800">
-                            {rec.itemCode}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{rec.department || 'GENERAL'}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            Rec: <strong className="font-mono">{rec.receivedDate}</strong>
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            Exp: <strong className="font-mono">{rec.expiryDate}</strong>
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className={`font-bold ${status.toneClass}`}>{status.label}</span>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </>
-            )}
-          </section>
+                            </p>
+                            <span className="shrink-0 font-mono text-sm font-extrabold text-slate-900 tabular-nums">
+                              {cartons} ctn · Qty {rec.quantity}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
+                            <span className="font-mono font-semibold text-slate-800">
+                              {rec.itemCode}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{rec.department || 'GENERAL'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              Rec: <strong className="font-mono">{rec.receivedDate}</strong>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              Exp: <strong className="font-mono">{rec.expiryDate}</strong>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className={`font-bold ${status.toneClass}`}>{status.label}</span>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              )}
+            </section>
+          )}
         </>
       ) : (
         <>
-          {/* Stock Receipt Report Filters */}
+          {/* STOCK RECEIPT HEADING + HORIZONTAL WRAPPING FILTERS */}
           <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-col gap-2.5 border-b border-slate-100 pb-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="font-display text-lg font-extrabold text-[#0B1220]">Stock Receipt</h3>
+                <p className="text-xs text-slate-500">
+                  Filter store receipts by branch, zone, department, group, sub-group, date received,
+                  and item
+                </p>
+              </div>
+              {hasActiveStoreFilters && (
+                <button
+                  type="button"
+                  onClick={clearAllStoreFilters}
+                  className="inline-flex items-center gap-1 self-start rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0 sm:self-auto"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Reset All Filters</span>
+                </button>
+              )}
+            </div>
+
+            {/* Quick Receipt Date Strip */}
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => {
                   setReceivedFrom('');
                   setReceivedTo('');
                 }}
-                className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold whitespace-nowrap ${
+                className={`rounded-lg border px-2.5 py-1 text-xs font-bold whitespace-nowrap ${
                   !receivedFrom && !receivedTo
                     ? 'border-[#C8161D] bg-[#C8161D] text-white'
                     : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
@@ -2739,7 +4242,7 @@ export function StockReportsPanel({
                   setReceivedFrom(today);
                   setReceivedTo(today);
                 }}
-                className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold whitespace-nowrap ${
+                className={`rounded-lg border px-2.5 py-1 text-xs font-bold whitespace-nowrap ${
                   receivedFrom === today && receivedTo === today
                     ? 'border-[#C8161D] bg-[#C8161D] text-white'
                     : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
@@ -2753,7 +4256,7 @@ export function StockReportsPanel({
                   setReceivedFrom(addDaysToDate(today, -6));
                   setReceivedTo(today);
                 }}
-                className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold whitespace-nowrap ${
+                className={`rounded-lg border px-2.5 py-1 text-xs font-bold whitespace-nowrap ${
                   receivedFrom === addDaysToDate(today, -6) && receivedTo === today
                     ? 'border-[#C8161D] bg-[#C8161D] text-white'
                     : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
@@ -2768,51 +4271,111 @@ export function StockReportsPanel({
                   setReceivedFrom(start);
                   setReceivedTo(end);
                 }}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
               >
                 This Month
               </button>
             </div>
 
-            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div>
-                <label
-                  htmlFor="received-from"
-                  className="block text-xs font-bold text-slate-600"
-                >
-                  Stock Received From
+            {/* Horizontal Left-to-Right Wrapping Filters under Stock Receipt Heading */}
+            <div className="mt-3 flex flex-wrap items-end gap-2.5">
+              {isAdmin ? (
+                <MultiSelectFilter
+                  id="report-store-scope"
+                  label="Stores"
+                  allLabel="All Stores"
+                  options={receiptFacetOptions.stores}
+                  selected={selectedStores}
+                  onChange={setSelectedStores}
+                  className={FILTER_FIELD_CLASS}
+                />
+              ) : (
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="report-store-scope" className="block text-xs font-bold text-slate-600">
+                    Store
+                  </label>
+                  <span
+                    id="report-store-scope"
+                    className="mt-1 inline-flex min-h-9 w-full items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800"
+                  >
+                    <Building2 className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                    <span className="truncate">{assignedStore}</span>
+                  </span>
+                </div>
+              )}
+
+              <MultiSelectFilter
+                id="report-zone-filter"
+                label="Zones"
+                allLabel="All Zones"
+                options={receiptFacetOptions.zones}
+                selected={selectedZones}
+                onChange={setSelectedZones}
+                className={FILTER_FIELD_CLASS}
+              />
+
+              <MultiSelectFilter
+                id="report-department-filter"
+                label="Departments"
+                allLabel="All Departments"
+                options={receiptFacetOptions.departments}
+                selected={selectedDepartments}
+                onChange={setSelectedDepartments}
+                className={FILTER_FIELD_CLASS}
+              />
+
+              <MultiSelectFilter
+                id="report-group-filter"
+                label="Groups"
+                allLabel="All Groups"
+                options={receiptFacetOptions.groups}
+                selected={selectedGroups}
+                onChange={setSelectedGroups}
+                className={FILTER_FIELD_CLASS}
+              />
+
+              <MultiSelectFilter
+                id="report-subgroup-filter"
+                label="Sub Groups"
+                allLabel="All Sub Groups"
+                options={receiptFacetOptions.subGroups}
+                selected={selectedSubGroups}
+                onChange={setSelectedSubGroups}
+                className={FILTER_FIELD_CLASS}
+              />
+
+              <div className={FILTER_FIELD_CLASS}>
+                <label htmlFor="received-from" className="block text-xs font-bold text-slate-600">
+                  Received From
                 </label>
                 <input
                   id="received-from"
                   type="date"
                   value={receivedFrom}
                   onChange={(e) => setReceivedFrom(e.target.value)}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                 />
               </div>
 
-              <div>
-                <label
-                  htmlFor="received-to"
-                  className="block text-xs font-bold text-slate-600"
-                >
-                  Stock Received To
+              <div className={FILTER_FIELD_CLASS}>
+                <label htmlFor="received-to" className="block text-xs font-bold text-slate-600">
+                  Received To
                 </label>
                 <input
                   id="received-to"
                   type="date"
                   value={receivedTo}
                   onChange={(e) => setReceivedTo(e.target.value)}
-                  className="mt-1 min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                 />
               </div>
 
-              <div>
+              <div className={FILTER_SEARCH_CLASS}>
                 <label
                   htmlFor="receipt-item-search"
                   className="block text-xs font-bold text-slate-600"
                 >
-                  Check Item Receipt Dates &amp; Cartons
+                  Search Item / Receipt
                 </label>
                 <div className="relative mt-1">
                   <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
@@ -2822,9 +4385,29 @@ export function StockReportsPanel({
                     value={receiptSearch}
                     onChange={(e) => setReceiptSearch(e.target.value)}
                     placeholder="Item code, description, or dept..."
-                    className="min-h-10 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                    className="min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:bg-white focus:outline-none"
                   />
                 </div>
+              </div>
+
+              <div className={FILTER_FIELD_CLASS}>
+                <label htmlFor="store-sort-select" className="block text-xs font-bold text-slate-600">
+                  Sort Order
+                </label>
+                <select
+                  id="store-sort-select"
+                  value={storeSortBy}
+                  onChange={(e) => setStoreSortBy(e.target.value as StoreReceiptSortBy)}
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
+                >
+                  {(
+                    Object.entries(STORE_RECEIPT_SORT_LABELS) as Array<[StoreReceiptSortBy, string]>
+                  ).map(([key, labelText]) => (
+                    <option key={key} value={key}>
+                      {labelText}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           </section>
@@ -2832,9 +4415,9 @@ export function StockReportsPanel({
           {/* Store & Department Activity Summary */}
           {storeDepartmentActivities.length > 0 && (
             <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-              <h3 className="font-display text-sm font-extrabold text-[#0B1220]">
+              <h4 className="font-display text-sm font-extrabold text-[#0B1220]">
                 Store &amp; Department Activity Summary
-              </h3>
+              </h4>
               <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {storeDepartmentActivities.map((act) => (
                   <div
@@ -2863,9 +4446,9 @@ export function StockReportsPanel({
           <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div>
-                <h3 className="font-display text-base font-extrabold text-[#0B1220]">
+                <h4 className="font-display text-base font-extrabold text-[#0B1220]">
                   Dates Received, No. of Cartons &amp; Qty by Item
-                </h3>
+                </h4>
                 <p className="text-xs text-slate-500">
                   Shows every date an item was received, department, no. of cartons, qty, and expiry
                   date

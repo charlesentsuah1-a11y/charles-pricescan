@@ -140,7 +140,7 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
     const nowIso = new Date().toISOString();
     const primaryBarcode = barcodesList[0] || barcode || null;
     const barcodesJson = barcodesList.length > 0 ? JSON.stringify(barcodesList) : null;
-    const storeBranch = String(body.storeBranch || body.store_branch || '').trim() || 'Melcom';
+    const storeBranch = String(body.storeBranch || body.store_branch || '').trim() || 'Demaadi';
     const packSize = (body.packSize || body.pack_size || '').trim() || null;
 
     await db

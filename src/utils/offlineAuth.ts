@@ -751,7 +751,6 @@ export interface RememberedCredentialRecord {
   fullName: string;
   storeBranch?: string;
   phoneNumber?: string;
-  password?: string;
   lastSignedInAt: string;
 }
 
@@ -761,12 +760,31 @@ export function getRememberedCredentials(): RememberedCredentialRecord[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (rec): rec is RememberedCredentialRecord =>
-          Boolean(rec && typeof rec === 'object' && typeof (rec as RememberedCredentialRecord).identifier === 'string'),
-      )
-      .sort((a, b) => Date.parse(b.lastSignedInAt || '') - Date.parse(a.lastSignedInAt || ''));
+    let hadLegacyPassword = false;
+    const sanitized: RememberedCredentialRecord[] = [];
+    for (const rec of parsed) {
+      if (!rec || typeof rec !== 'object') continue;
+      const r = rec as Record<string, unknown>;
+      if (typeof r.identifier !== 'string') continue;
+      if ('password' in r && r.password !== undefined) {
+        hadLegacyPassword = true;
+      }
+      sanitized.push({
+        identifier: String(r.identifier),
+        username: typeof r.username === 'string' ? r.username : String(r.identifier),
+        email: typeof r.email === 'string' ? r.email : '',
+        fullName: typeof r.fullName === 'string' ? r.fullName : String(r.identifier),
+        storeBranch: typeof r.storeBranch === 'string' ? r.storeBranch : undefined,
+        phoneNumber: typeof r.phoneNumber === 'string' ? r.phoneNumber : undefined,
+        lastSignedInAt: typeof r.lastSignedInAt === 'string' ? r.lastSignedInAt : '',
+      });
+    }
+    if (hadLegacyPassword) {
+      safeWriteStorage(REMEMBERED_CREDENTIALS_KEY, JSON.stringify(sanitized));
+    }
+    return sanitized.sort(
+      (a, b) => Date.parse(b.lastSignedInAt || '') - Date.parse(a.lastSignedInAt || ''),
+    );
   } catch {
     return [];
   }
@@ -779,7 +797,6 @@ export function saveRememberedCredential(input: {
   fullName: string;
   storeBranch?: string;
   phoneNumber?: string;
-  password?: string;
 }): void {
   const cleanId = (input.identifier || input.username || input.phoneNumber || input.email).trim();
   if (!cleanId) return;
@@ -795,7 +812,6 @@ export function saveRememberedCredential(input: {
       normalizeAuthIdentifier(rec.username) === normUser ||
       normalizeAuthIdentifier(rec.email) === normEmail,
   );
-  const existing = existingIdx >= 0 ? list[existingIdx] : undefined;
 
   const entry: RememberedCredentialRecord = {
     identifier: cleanId,
@@ -804,7 +820,6 @@ export function saveRememberedCredential(input: {
     fullName: input.fullName || input.username,
     storeBranch: input.storeBranch,
     phoneNumber: input.phoneNumber,
-    password: typeof input.password === 'string' && input.password.length > 0 ? input.password : existing?.password,
     lastSignedInAt: now,
   };
 
@@ -816,17 +831,8 @@ export function saveRememberedCredential(input: {
   saveLastUsedAuthIdentifier(cleanId);
 }
 
-export function getSavedPasswordForIdentifier(identifier: string): string {
-  const norm = normalizeAuthIdentifier(identifier);
-  if (!norm) return '';
-  const found = getRememberedCredentials().find(
-    (rec) =>
-      normalizeAuthIdentifier(rec.identifier) === norm ||
-      normalizeAuthIdentifier(rec.username) === norm ||
-      normalizeAuthIdentifier(rec.email) === norm ||
-      normalizeAuthIdentifier(rec.phoneNumber) === norm,
-  );
-  return found?.password || '';
+export function getSavedPasswordForIdentifier(_identifier: string): string {
+  return '';
 }
 
 export function forgetRememberedAccount(identifier: string): void {

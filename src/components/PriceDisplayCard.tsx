@@ -605,9 +605,9 @@ export function PriceDisplayCard({
         </section>
       </div>
 
-      {/* 4. ADDITIONAL ITEM DETAILS (Dept, Type, Pack Size, GRN Date, Pending PO, Sales) */}
-      <section className="rounded-2xl border border-slate-200 bg-white px-3 py-1.5 sm:px-4 sm:py-2.5">
-        <div className="grid grid-cols-3 gap-x-3 gap-y-1 sm:grid-cols-5">
+      {/* 5 & 6. ADDITIONAL ITEM DETAILS: (5) Type, Pack Size & GRN Date, (6) Pending PO & Sales */}
+      <section className="rounded-2xl border border-slate-200 bg-white px-3 py-2 sm:px-4 sm:py-3">
+        <div className="grid grid-cols-3 gap-x-3 gap-y-1">
           <div className="min-w-0">
             <p
               style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
@@ -650,6 +650,9 @@ export function PriceDisplayCard({
               {item?.grnDate || '—'}
             </p>
           </div>
+        </div>
+
+        <div className="mt-1.5 grid grid-cols-2 gap-x-3 border-t border-slate-100 pt-1.5 sm:mt-2 sm:pt-2">
           <div className="min-w-0">
             <p
               style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}

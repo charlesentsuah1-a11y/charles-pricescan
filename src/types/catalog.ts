@@ -5,6 +5,8 @@ export interface CatalogItem {
   barcodes?: string[];
   sellingPrice: string;
   promoPrice: string;
+  promoStartDate?: string;
+  promoEndDate?: string;
   department: string;
   packSize: string;
   type: string;
@@ -148,6 +150,71 @@ export interface SyncBatchResponse {
   notFoundCodes: string[];
   errorCodes: string[];
   checkedAt: string;
+}
+
+export interface SyncAttentionItem {
+  itemCode: string;
+  itemName?: string;
+  reason: string;
+  occurredAt: string;
+}
+
+export interface ItemPriceBaseline {
+  itemCode: string;
+  sellingPrice: number;
+  promoPrice: number;
+  promoStartDate: string;
+  promoEndDate: string;
+  promoStatus: PromoLifecycleStatus | 'None';
+  promoDiscount: number;
+  promoDiscountPct: number | null;
+  updatedAt: string;
+  lastSyncRef: string;
+}
+
+export type DailySyncPhase = 'idle' | 'loading' | 'scanning' | 'saving' | 'complete';
+
+export interface DailySyncProgress {
+  phase: DailySyncPhase;
+  syncRef?: string | null;
+  totalCount: number;
+  processedCount: number;
+  percent: number;
+  currentItemCode?: string;
+  startedAt?: string;
+  priceChangeCount: number;
+  promoChangeCount: number;
+  newPromoCount: number;
+  promoUpdatedCount: number;
+  endedPromoCount: number;
+  updatedProductsCount: number;
+  attentionCount: number;
+  failedCount: number;
+}
+
+export interface DailySyncStatusResponse {
+  ok: boolean;
+  schedulerActive: boolean;
+  scheduleTime: string;
+  timezone: string;
+  running: boolean;
+  syncRef?: string | null;
+  lastSyncDate: string | null;
+  lastSyncAt: string | null;
+  lastSyncSummary: string | null;
+  nextScheduledSyncAt: string;
+  checkedCount: number;
+  scannedCount?: number;
+  priceChangeCount: number;
+  promoChangeCount: number;
+  newPromoCount: number;
+  promoUpdatedCount?: number;
+  endedPromoCount: number;
+  updatedProductsCount: number;
+  attentionCount?: number;
+  failedCount?: number;
+  attentionItems?: SyncAttentionItem[];
+  progress?: DailySyncProgress | null;
 }
 
 export interface BarcodeSyncResponse {
@@ -454,10 +521,14 @@ export interface PriceComparisonRecord {
   isEndedPromo: boolean;
   categories: PriceComparisonCategory[];
   checkedAt: string;
+  syncRef?: string;
+  updateStatus?: 'updated' | 'failed' | 'attention';
+  errorMessage?: string;
 }
 
 export interface PriceComparisonRunSummary {
   reportDate: string;
+  syncRef?: string;
   comparedCount: number;
   totalTargetCount: number;
   notFoundCount: number;
@@ -465,7 +536,107 @@ export interface PriceComparisonRunSummary {
   priceChangeCount: number;
   promoChangeCount: number;
   newPromoCount: number;
+  promoUpdatedCount?: number;
   endedPromoCount: number;
+  updatedProductsCount?: number;
+  attentionCount?: number;
+  failedCount?: number;
+  attentionItems?: SyncAttentionItem[];
   lastRunAt: string | null;
   status: 'idle' | 'running' | 'completed' | 'paused';
 }
+
+export type PriceHistoryChangeType = 'increase' | 'reduction';
+export type HistoryUpdateStatus = 'updated' | 'failed' | 'attention';
+
+export interface PriceHistoryRecord {
+  id: string;
+  reportDate?: string;
+  dateRecorded: string;
+  itemCode: string;
+  barcode?: string;
+  itemName: string;
+  department: string;
+  previousPrice: number;
+  newPrice: number;
+  priceDiff: number;
+  priceDiffPct: number | null;
+  previousPromoPrice?: number;
+  newPromoPrice?: number;
+  changeType: PriceHistoryChangeType;
+  detectedAt: string;
+  checkedAt?: string;
+  syncRef?: string;
+  updateStatus?: HistoryUpdateStatus;
+  errorMessage?: string;
+}
+
+export type PromoLifecycleStatus = 'Upcoming' | 'Active' | 'Ended';
+
+export type PromoChangeReason = 'new_promo' | 'price_changed' | 'period_changed' | 'ended';
+
+export interface PromoHistoryRecord {
+  id: string;
+  reportDate?: string;
+  dateRecorded: string;
+  itemCode: string;
+  barcode?: string;
+  itemName: string;
+  department: string;
+  normalPrice: number;
+  promoPrice: number;
+  previousPromoPrice?: number;
+  promoDiscount?: number;
+  promoDiscountPct?: number | null;
+  promoStartDate: string;
+  promoEndDate: string;
+  previousPromoStartDate?: string;
+  previousPromoEndDate?: string;
+  promoStatus: PromoLifecycleStatus;
+  changeReason: PromoChangeReason;
+  endedDate?: string;
+  detectedAt: string;
+  checkedAt?: string;
+  syncRef?: string;
+  updateStatus?: HistoryUpdateStatus;
+  errorMessage?: string;
+}
+
+export type AdStatus = 'Active' | 'Inactive';
+
+export interface AdRecord {
+  id: string;
+  name: string;
+  code: string;
+  linkUrl: string;
+  status: AdStatus;
+  startDate: string;
+  endDate: string;
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
+}
+
+export interface AdsPublicResponse {
+  ok: boolean;
+  adsEnabled: boolean;
+  ads: AdRecord[];
+  checkedAt?: string;
+}
+
+export interface AdsAdminResponse {
+  ok: boolean;
+  adsEnabled: boolean;
+  ads: AdRecord[];
+  checkedAt?: string;
+}
+
+export interface AppVersionManifest {
+  version: string;
+  releasedAt: string;
+  whatsNew: string[];
+  recommendedAction: string;
+}
+
+

@@ -1,6 +1,6 @@
 import type {ExpiryRegisterRecord, ExpiryRegisterSummary} from '../types/catalog.ts';
 
-export type ReportExportFormat = 'pdf' | 'xlsx' | 'csv';
+export type ReportExportFormat = 'pdf' | 'xlsx' | 'xls' | 'ods' | 'csv';
 
 export interface ReportColumn<T> {
   header: string;
@@ -49,10 +49,28 @@ function escapeCsvCell(val: unknown): string {
 }
 
 export function buildTabularCsvBlob<T>(options: TabularExportOptions<T>): Blob {
-  const lines: string[] = [options.columns.map((c) => escapeCsvCell(c.header)).join(',')];
+  const lines: string[] = [
+    [escapeCsvCell(`DEMAADI - ${options.title}`)].join(','),
+    [
+      escapeCsvCell(
+        `Generated: ${options.todayStr} | Report Date: ${options.reportDate || options.todayStr} | Filters: ${options.filtersSummary} | Sort: ${options.sortLabel}`,
+      ),
+    ].join(','),
+    [escapeCsvCell(options.summaryLine)].join(','),
+    '',
+    options.columns.map((c) => escapeCsvCell(c.header)).join(','),
+  ];
   for (let i = 0; i < options.rows.length; i += 1) {
     const row = options.rows[i];
     lines.push(options.columns.map((c) => escapeCsvCell(c.getValue(row))).join(','));
+  }
+  if (options.totalsRow && Object.keys(options.totalsRow).length > 0) {
+    const totalCells: string[] = [];
+    for (let ci = 0; ci < options.columns.length; ci += 1) {
+      const val = options.totalsRow[ci];
+      totalCells.push(escapeCsvCell(val === undefined ? '' : val));
+    }
+    lines.push(totalCells.join(','));
   }
   return new Blob([`\uFEFF${lines.join('\n')}`], {type: 'text/csv;charset=utf-8;'});
 }
@@ -108,7 +126,7 @@ function writeU32LE(view: DataView, offset: number, val: number): void {
 }
 
 async function buildBrowserZip(
-  entries: Array<{name: string; data: Uint8Array}>,
+  entries: Array<{name: string; data: Uint8Array; storeOnly?: boolean}>,
 ): Promise<Uint8Array> {
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
@@ -119,7 +137,9 @@ async function buildBrowserZip(
     const nameBytes = encoder.encode(entry.name);
     const uncompressed = entry.data;
     const crc = crc32Bytes(uncompressed);
-    const {bytes: payload, method} = await deflateRawIfSupported(uncompressed);
+    const {bytes: payload, method} = entry.storeOnly
+      ? {bytes: uncompressed, method: 0 as const}
+      : await deflateRawIfSupported(uncompressed);
 
     const localHeader = new Uint8Array(30 + nameBytes.length);
     const lhView = new DataView(localHeader.buffer);
@@ -227,7 +247,7 @@ export async function buildTabularXlsxBlob<T>(options: TabularExportOptions<T>):
   const rowsXml: string[] = [];
 
   rowsXml.push(
-    `<row r="1" ht="22" customHeight="1">${xmlStrCell(0, 1, `MELCOM LIMITED - ${options.title}`, 3)}</row>`,
+    `<row r="1" ht="22" customHeight="1">${xmlStrCell(0, 1, `DEMAADI - ${options.title}`, 3)}</row>`,
   );
   rowsXml.push(
     `<row r="2">${xmlStrCell(
@@ -377,13 +397,252 @@ export async function buildTabularXlsxBlob<T>(options: TabularExportOptions<T>):
   });
 }
 
+// --- Excel 97-2003 SpreadsheetML (.xls) Generator ---
+
+export function buildTabularXlsBlob<T>(options: TabularExportOptions<T>): Blob {
+  const safeSheet = escapeXml((options.sheetName || 'Report').slice(0, 31));
+  const metaLine = `Generated: ${options.todayStr} | Report Date: ${options.reportDate || options.todayStr} | Filters: ${options.filtersSummary} | Sort: ${options.sortLabel}`;
+
+  const colsXml = options.columns
+    .map((c) => `<Column ss:Width="${Math.max(55, Math.round(c.excelWidth * 5.8))}"/>`)
+    .join('');
+
+  const rowsXml: string[] = [];
+  rowsXml.push(`<Row><Cell ss:StyleID="Title"><Data ss:Type="String">${escapeXml(`DEMAADI - ${options.title}`)}</Data></Cell></Row>`);
+  rowsXml.push(`<Row><Cell ss:StyleID="Meta"><Data ss:Type="String">${escapeXml(metaLine)}</Data></Cell></Row>`);
+  rowsXml.push(`<Row><Cell ss:StyleID="Meta"><Data ss:Type="String">${escapeXml(options.summaryLine)}</Data></Cell></Row>`);
+  rowsXml.push('<Row/>');
+
+  rowsXml.push(
+    `<Row ss:Height="20">${options.columns
+      .map((c) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escapeXml(c.header)}</Data></Cell>`)
+      .join('')}</Row>`,
+  );
+
+  for (let i = 0; i < options.rows.length; i += 1) {
+    const rec = options.rows[i];
+    const cells = options.columns.map((c) => {
+      const val = c.getValue(rec);
+      if (c.type === 'number' && typeof val === 'number') {
+        const safeNum = Number.isFinite(val) ? val : 0;
+        return `<Cell ss:StyleID="Num"><Data ss:Type="Number">${safeNum}</Data></Cell>`;
+      }
+      return `<Cell><Data ss:Type="String">${escapeXml(val)}</Data></Cell>`;
+    });
+    rowsXml.push(`<Row>${cells.join('')}</Row>`);
+  }
+
+  if (options.totalsRow && Object.keys(options.totalsRow).length > 0) {
+    const totalCells: string[] = [];
+    for (let ci = 0; ci < options.columns.length; ci += 1) {
+      const val = options.totalsRow[ci];
+      if (val === undefined) continue;
+      if (typeof val === 'number') {
+        const safeNum = Number.isFinite(val) ? val : 0;
+        totalCells.push(
+          `<Cell ss:Index="${ci + 1}" ss:StyleID="TotalNum"><Data ss:Type="Number">${safeNum}</Data></Cell>`,
+        );
+      } else {
+        totalCells.push(
+          `<Cell ss:Index="${ci + 1}" ss:StyleID="TotalLabel"><Data ss:Type="String">${escapeXml(val)}</Data></Cell>`,
+        );
+      }
+    }
+    rowsXml.push(`<Row>${totalCells.join('')}</Row>`);
+  }
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:x="urn:schemas-microsoft-com:office:excel"
+  xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+  <Styles>
+    <Style ss:ID="Default" ss:Name="Normal">
+      <Alignment ss:Vertical="Center"/>
+      <Font ss:FontName="Calibri" ss:Size="10" ss:Color="#0B1220"/>
+    </Style>
+    <Style ss:ID="Title">
+      <Font ss:FontName="Calibri" ss:Size="12" ss:Bold="1" ss:Color="#0B1220"/>
+    </Style>
+    <Style ss:ID="Meta">
+      <Font ss:FontName="Calibri" ss:Size="9" ss:Color="#334155"/>
+    </Style>
+    <Style ss:ID="Header">
+      <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#FFFFFF"/>
+      <Interior ss:Color="#0B1220" ss:Pattern="Solid"/>
+    </Style>
+    <Style ss:ID="Num">
+      <NumberFormat ss:Format="#,##0.00"/>
+    </Style>
+    <Style ss:ID="TotalLabel">
+      <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#0B1220"/>
+      <Borders>
+        <Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/>
+        <Border ss:Position="Bottom" ss:LineStyle="Double" ss:Weight="3" ss:Color="#0B1220"/>
+      </Borders>
+    </Style>
+    <Style ss:ID="TotalNum">
+      <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#0B1220"/>
+      <NumberFormat ss:Format="#,##0.00"/>
+      <Borders>
+        <Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/>
+        <Border ss:Position="Bottom" ss:LineStyle="Double" ss:Weight="3" ss:Color="#0B1220"/>
+      </Borders>
+    </Style>
+  </Styles>
+  <Worksheet ss:Name="${safeSheet}">
+    <Table>
+      ${colsXml}
+      ${rowsXml.join('')}
+    </Table>
+  </Worksheet>
+</Workbook>`;
+
+  return new Blob([`\uFEFF${xml}`], {type: 'application/vnd.ms-excel;charset=utf-8;'});
+}
+
+// --- OpenDocument Spreadsheet (.ods) Generator ---
+
+function odsStrCell(val: string, styleName?: string): string {
+  const styleAttr = styleName ? ` table:style-name="${styleName}"` : '';
+  return `<table:table-cell${styleAttr} office:value-type="string"><text:p>${escapeXml(val)}</text:p></table:table-cell>`;
+}
+
+function odsNumCell(val: number, styleName?: string): string {
+  const safe = Number.isFinite(val) ? val : 0;
+  const styleAttr = styleName ? ` table:style-name="${styleName}"` : '';
+  return `<table:table-cell${styleAttr} office:value-type="float" office:value="${safe}"><text:p>${safe}</text:p></table:table-cell>`;
+}
+
+export async function buildTabularOdsBlob<T>(options: TabularExportOptions<T>): Promise<Blob> {
+  const encoder = new TextEncoder();
+  const safeSheet = escapeXml((options.sheetName || 'Report').slice(0, 31));
+  const metaLine = `Generated: ${options.todayStr} | Report Date: ${options.reportDate || options.todayStr} | Filters: ${options.filtersSummary} | Sort: ${options.sortLabel}`;
+
+  const tableRows: string[] = [];
+  tableRows.push(`<table:table-row>${odsStrCell(`DEMAADI - ${options.title}`, 'ceTitle')}</table:table-row>`);
+  tableRows.push(`<table:table-row>${odsStrCell(metaLine, 'ceMeta')}</table:table-row>`);
+  tableRows.push(`<table:table-row>${odsStrCell(options.summaryLine, 'ceMeta')}</table:table-row>`);
+  tableRows.push('<table:table-row><table:table-cell/></table:table-row>');
+  tableRows.push(
+    `<table:table-row>${options.columns
+      .map((c) => odsStrCell(c.header, 'ceHeader'))
+      .join('')}</table:table-row>`,
+  );
+
+  for (let i = 0; i < options.rows.length; i += 1) {
+    const rec = options.rows[i];
+    const cells = options.columns.map((c) => {
+      const val = c.getValue(rec);
+      if (c.type === 'number' && typeof val === 'number') {
+        return odsNumCell(val);
+      }
+      return odsStrCell(String(val ?? ''));
+    });
+    tableRows.push(`<table:table-row>${cells.join('')}</table:table-row>`);
+  }
+
+  if (options.totalsRow && Object.keys(options.totalsRow).length > 0) {
+    const totalCells: string[] = [];
+    for (let ci = 0; ci < options.columns.length; ci += 1) {
+      const val = options.totalsRow[ci];
+      if (val === undefined) {
+        totalCells.push('<table:table-cell/>');
+      } else if (typeof val === 'number') {
+        totalCells.push(odsNumCell(val, 'ceTotal'));
+      } else {
+        totalCells.push(odsStrCell(val, 'ceTotal'));
+      }
+    }
+    tableRows.push(`<table:table-row>${totalCells.join('')}</table:table-row>`);
+  }
+
+  const colAutoStyles = options.columns
+    .map(
+      (c, idx) =>
+        `<style:style style:name="co${idx}" style:family="table-column"><style:table-column-properties style:column-width="${Math.max(2, (c.excelWidth * 0.22)).toFixed(2)}cm"/></style:style>`,
+    )
+    .join('');
+
+  const colDecls = options.columns
+    .map((_, idx) => `<table:table-column table:style-name="co${idx}"/>`)
+    .join('');
+
+  const contentXml = `<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+  office:version="1.2">
+  <office:automatic-styles>
+    ${colAutoStyles}
+    <style:style style:name="ceTitle" style:family="table-cell">
+      <style:text-properties fo:font-weight="bold" fo:font-size="12pt" fo:color="#0B1220"/>
+    </style:style>
+    <style:style style:name="ceMeta" style:family="table-cell">
+      <style:text-properties fo:font-size="9pt" fo:color="#334155"/>
+    </style:style>
+    <style:style style:name="ceHeader" style:family="table-cell">
+      <style:table-cell-properties fo:background-color="#0B1220"/>
+      <style:text-properties fo:font-weight="bold" fo:font-size="10pt" fo:color="#FFFFFF"/>
+    </style:style>
+    <style:style style:name="ceTotal" style:family="table-cell">
+      <style:table-cell-properties fo:border-top="0.5pt solid #CBD5E1" fo:border-bottom="1.5pt double #0B1220"/>
+      <style:text-properties fo:font-weight="bold" fo:font-size="10pt" fo:color="#0B1220"/>
+    </style:style>
+  </office:automatic-styles>
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="${safeSheet}">
+        ${colDecls}
+        ${tableRows.join('')}
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>`;
+
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8"?>
+<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:version="1.2"/>`;
+
+  const metaXml = `<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:version="1.2"/>`;
+
+  const manifestXml = `<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
+  <manifest:file-entry manifest:full-path="/" manifest:version="1.2" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
+  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+  <manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>
+  <manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>`;
+
+  const zipBytes = await buildBrowserZip([
+    {
+      name: 'mimetype',
+      data: encoder.encode('application/vnd.oasis.opendocument.spreadsheet'),
+      storeOnly: true,
+    },
+    {name: 'META-INF/manifest.xml', data: encoder.encode(manifestXml)},
+    {name: 'styles.xml', data: encoder.encode(stylesXml)},
+    {name: 'meta.xml', data: encoder.encode(metaXml)},
+    {name: 'content.xml', data: encoder.encode(contentXml)},
+  ]);
+
+  const blobBuffer = new Uint8Array(zipBytes.byteLength);
+  blobBuffer.set(zipBytes);
+  return new Blob([blobBuffer], {type: 'application/vnd.oasis.opendocument.spreadsheet'});
+}
+
 // --- Landscape A4 PDF 1.4 Generator ---
 
 function pdfSafeText(raw: string, maxChars: number): string {
   const clean = (raw || '')
     .replace(/GH₵/g, 'GHS')
     .replace(/₵/g, 'GHS')
-    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\u2020/g, '\x86')
+    .replace(/[^\x20-\x7E\x86]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const sliced =
@@ -411,7 +670,7 @@ function latin1ToUint8Array(str: string): Uint8Array {
 }
 
 export function buildTabularPdfBlob<T>(options: TabularExportOptions<T>): Blob {
-  const maxRows = options.maxPdfRows ?? 5000;
+  const maxRows = options.maxPdfRows ?? Number.POSITIVE_INFINITY;
   const truncated = options.rows.length > maxRows;
   const rows = truncated ? options.rows.slice(0, maxRows) : options.rows;
 
@@ -456,7 +715,7 @@ export function buildTabularPdfBlob<T>(options: TabularExportOptions<T>): Blob {
         marginX + 10,
         pageHeight - 36,
         '1 1 1',
-        pdfSafeText(`MELCOM LIMITED - ${options.title}`, 85),
+        pdfSafeText(`DEMAADI - ${options.title}`, 85),
       ),
     );
     cmds.push(
@@ -537,6 +796,27 @@ export function buildTabularPdfBlob<T>(options: TabularExportOptions<T>): Blob {
           cmds.push(pdfTextOp(font, 7, x, cursorY, color, pdfSafeText(textStr, col.pdfMaxChars)));
         }
         cursorY -= 16;
+      }
+    }
+
+    // Render TOTAL row on the final page so PDF matches Excel/ODS/CSV data
+    if (p === totalPages - 1 && options.totalsRow && Object.keys(options.totalsRow).length > 0) {
+      const totalY = Math.max(40, cursorY - 2);
+      cmds.push(`0.94 0.96 0.98 rg ${marginX} ${totalY - 4} ${tableWidth} 16 re f`);
+      cmds.push(`0.043 0.071 0.125 RG 0.8 w ${marginX} ${totalY + 12} m ${pageWidth - marginX} ${totalY + 12} l S`);
+      for (let ci = 0; ci < colPositions.length; ci += 1) {
+        const val = options.totalsRow[ci];
+        if (val === undefined) continue;
+        const {x, col} = colPositions[ci];
+        const textStr =
+          typeof val === 'number' && col.type === 'number'
+            ? Number.isInteger(val)
+              ? String(val)
+              : val.toFixed(2)
+            : String(val);
+        cmds.push(
+          pdfTextOp('F2', 7.2, x, totalY, '0.043 0.071 0.125', pdfSafeText(textStr, col.pdfMaxChars)),
+        );
       }
     }
 
@@ -631,6 +911,16 @@ export async function exportTabularReport<T>(
     triggerBlobDownload(blob, `${options.filenameBase}.xlsx`);
     return;
   }
+  if (format === 'xls') {
+    const blob = buildTabularXlsBlob(options);
+    triggerBlobDownload(blob, `${options.filenameBase}.xls`);
+    return;
+  }
+  if (format === 'ods') {
+    const blob = await buildTabularOdsBlob(options);
+    triggerBlobDownload(blob, `${options.filenameBase}.ods`);
+    return;
+  }
   const blob = buildTabularPdfBlob(options);
   triggerBlobDownload(blob, `${options.filenameBase}.pdf`);
 }
@@ -648,10 +938,13 @@ function diffDaysIso(targetIso: string, baseIso: string): number {
 function formatExpiryStatusShort(expiryDate: string, todayStr: string): string {
   const daysLeft = diffDaysIso(expiryDate, todayStr);
   if (daysLeft === 999999) return 'Unknown';
-  if (daysLeft < 0) return `Expired (${Math.abs(daysLeft)}d ago)`;
+  if (daysLeft < 0) {
+    const overdue = Math.abs(daysLeft);
+    return `Expired (${overdue} ${overdue === 1 ? 'day' : 'days'} ago)`;
+  }
   if (daysLeft === 0) return 'Expires Today';
   if (daysLeft === 1) return '1 day left';
-  if (daysLeft <= 30) return `Close (${daysLeft}d left)`;
+  if (daysLeft <= 30) return `Close (${daysLeft} days left)`;
   return `${daysLeft} days left`;
 }
 
@@ -744,7 +1037,7 @@ export async function exportExpiryRegisterOffline(
     todayStr: payload.todayStr,
     filtersSummary: payload.filtersSummary,
     sortLabel: payload.sortLabel,
-    summaryLine: `Lots: ${payload.summary.matchingRecords.toLocaleString()} | Qty: ${payload.summary.totalQty.toLocaleString()} | Value: GHS ${payload.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${payload.summary.expiredCount.toLocaleString()} | Close <=30d: ${payload.summary.expiring30DaysCount.toLocaleString()}`,
+    summaryLine: `Lots: ${payload.summary.matchingRecords.toLocaleString()} | Qty: ${payload.summary.totalQty.toLocaleString()} | Value: GHS ${payload.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${payload.summary.expiredCount.toLocaleString()} | Close <=30 days: ${payload.summary.expiring30DaysCount.toLocaleString()}`,
     filenameBase: `expiry-register-${payload.todayStr}`,
     sheetName: 'Expiry Register',
     columns,

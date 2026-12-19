@@ -122,7 +122,7 @@ export async function handleScansRequest(request: Request, env: WorkerEnv): Prom
       .slice(0, 200);
     const rawPrice = body.price ?? body.sellingPrice ?? body.selling_price ?? '';
     const price = String(rawPrice).trim().slice(0, 40);
-    const store = 'Melcom';
+    const store = 'Demaadi';
     const expiryDate = String(body.expiryDate || body.expiry_date || '').trim().slice(0, 20);
     const receiptDate = String(
       body.receiptDate || body.receipt_date || body.receivedDate || body.received_date || '',

@@ -582,7 +582,7 @@ export function StockReceivingPanel({
           itemCode: receipt.itemCode,
           productName: receipt.itemName,
           price: '',
-          store: 'Melcom',
+          store: 'Demaadi',
           department: receipt.department,
           cartons: receipt.cartons,
           quantity: receipt.quantity,
@@ -642,7 +642,7 @@ export function StockReceivingPanel({
               itemCode: receipt.itemCode,
               productName: receipt.itemName,
               price: '',
-              store: 'Melcom',
+              store: 'Demaadi',
               department: receipt.department,
               cartons: receipt.cartons,
               quantity: receipt.quantity,
@@ -716,7 +716,7 @@ export function StockReceivingPanel({
           itemCode: receipt.itemCode,
           productName: receipt.itemName,
           price: selectedItem.promoPrice || selectedItem.sellingPrice || '',
-          store: 'Melcom',
+          store: 'Demaadi',
           department: receipt.department,
           cartons: receipt.cartons,
           quantity: receipt.quantity,
@@ -1003,7 +1003,7 @@ export function StockReceivingPanel({
                         : 'bg-white text-slate-700 hover:bg-slate-100'
                     }`}
                   >
-                    Next 7d: {expiryAlertSummary.expiring7Days}
+                    Next 7 days: {expiryAlertSummary.expiring7Days}
                   </button>
                   <button
                     type="button"
@@ -1014,7 +1014,7 @@ export function StockReceivingPanel({
                         : 'bg-white text-slate-700 hover:bg-slate-100'
                     }`}
                   >
-                    Next 14d: {expiryAlertSummary.expiring14Days}
+                    Next 14 days: {expiryAlertSummary.expiring14Days}
                   </button>
                 </div>
               </div>

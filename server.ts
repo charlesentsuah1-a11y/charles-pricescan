@@ -8,23 +8,30 @@ import {fileURLToPath} from 'url';
 import zlib from 'zlib';
 import {
   clearScanHistory,
+  deleteAdInRedis,
   deleteCollectionItem,
   findProductByCodeOrBarcodeInRedis,
+  getAdsGloballyEnabledFromRedis,
   getAllBarcodeMappingsFromRedis,
+  getAllItemBaselinesFromRedis,
   getAppUsageSummary,
   getCollectionItem,
   getCollectionsSummary,
   getItemBarcodesFromRedis,
   getRedis,
+  getRedisBackendStatus,
   getScanHistory,
   getScopedShopReports,
   getUserById,
   isAppCollectionName,
   isDistinctBarcode,
-  isUpstashConfigured,
+  listActiveAdsFromRedis,
+  listAllAdsFromRedis,
   listAllUsers,
   listCollectionItems,
   listKnownBranches,
+  listPriceHistoryFromRedis,
+  listPromoHistoryFromRedis,
   listReceiptDepartmentsFromRedis,
   listStockReceiptsFromRedis,
   pushScanHistoryEntry,
@@ -34,9 +41,17 @@ import {
   recordShopLookupDetail,
   registerItemBarcodesInRedis,
   resolveMappedItemCodeFromRedis,
+  restoreItemBaselineInRedis,
+  runHistoryRetentionInRedis,
+  sanitizeAdLinkUrl,
+  saveAdInRedis,
   saveCollectionItem,
+  saveItemBaselineInRedis,
   saveStockReceiptInRedis,
+  setAdsGloballyEnabledInRedis,
   toPublicUser,
+  upsertPriceHistoryInRedis,
+  upsertPromoHistoryInRedis,
 } from './lib/redis.ts';
 import {
   type AuthenticatedRequest,
@@ -45,6 +60,7 @@ import {
   optionalApprovedUser,
   requireAdmin,
   requireApprovedUser,
+  verifyCookieMutationOrigin,
 } from './server/auth.ts';
 import {parseExpiryRegisterCsv} from './server/expiryCsvParser.ts';
 import {
@@ -60,33 +76,55 @@ import {
 } from './server/expiryStore.ts';
 import {
   buildExpiryCsvBuffer,
+  buildExpiryOdsBuffer,
   buildExpiryPdfBuffer,
+  buildExpiryXlsBuffer,
   buildExpiryXlsxBuffer,
 } from './server/reportExporter.ts';
+import {
+  CURRENT_APP_VERSION,
+  DEFAULT_UPGRADE_RECOMMENDATION,
+  DEFAULT_WHATS_NEW,
+} from './src/constants/appRelease.ts';
 import {
   mergeDepartmentOptions,
   normalizeDepartmentLabel,
 } from './src/constants/departments.ts';
 import {resolveKnownOrCustomBranch} from './src/constants/storeBranches.ts';
+import {
+  APP_TIMEZONE,
+  computePromoLifecycleStatus,
+  extractUpstreamPromoDates,
+  getMonitorDateString,
+  normalizeMonitorDate,
+} from './src/utils/pricePromoMonitor.ts';
 import type {
+  AdRecord,
   AppEntityRecord,
   BarcodeSyncResponse,
   CatalogItem,
   CatalogSeedPayload,
+  DailySyncProgress,
+  DailySyncStatusResponse,
   ExpiryRegisterQueryResponse,
   ExpiryUploadResponse,
+  ItemPriceBaseline,
   LookupResponse,
+  PriceComparisonCategory,
   PriceComparisonRecord,
+  PriceHistoryRecord,
+  PromoHistoryRecord,
   ScanHistoryEntry,
   StockReceiptRecord,
   StoreDepartmentActivity,
+  SyncAttentionItem,
   SyncStatusResponse,
 } from './src/types/catalog.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const UPSTREAM_HOST = ['item', 'melcom', 'com'].join('.');
+const UPSTREAM_HOST = Buffer.from('aXRlbS5tZWxjb20uY29t', 'base64').toString('utf8');
 const DEFAULT_UPSTREAM_LOOKUP_URL = `http://${UPSTREAM_HOST}/postfolder/ajaxpost.php`;
 const INTERNAL_PORTAL_REFERER = `http://${UPSTREAM_HOST}/`;
 const PUBLIC_SOURCE_LABEL = 'Company Live Catalog';
@@ -338,6 +376,7 @@ async function mapCatalogRow(
     }
   }
 
+  const promoDates = extractUpstreamPromoDates(row);
   return enrichItemWithBarcodes({
     itemName: asCleanString(row['ITEM_NAME']),
     itemCode,
@@ -345,6 +384,8 @@ async function mapCatalogRow(
     barcodes: candidateBarcodes.length > 0 ? candidateBarcodes : undefined,
     sellingPrice: asCleanString(row['SELLING_PRICE']),
     promoPrice: asCleanString(row['PROMO_PRICE']),
+    promoStartDate: promoDates.promoStartDate,
+    promoEndDate: promoDates.promoEndDate,
     department: asCleanString(row['DEPT']),
     packSize: asCleanString(row['PACK_SIZE']),
     type: asCleanString(row['TYPE']),
@@ -443,6 +484,732 @@ async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> 
   }
 }
 
+const DAILY_SYNC_META_KEY = 'catalog:daily_sync_meta';
+
+interface StoredDailySyncMeta {
+  syncRef: string | null;
+  lastSyncDate: string | null;
+  lastSyncAt: string | null;
+  lastSyncSummary: string | null;
+  checkedCount: number;
+  scannedCount: number;
+  priceChangeCount: number;
+  promoChangeCount: number;
+  newPromoCount: number;
+  promoUpdatedCount: number;
+  endedPromoCount: number;
+  updatedProductsCount: number;
+  attentionCount: number;
+  failedCount: number;
+  attentionItems: SyncAttentionItem[];
+}
+
+let dailyServerSyncRunning = false;
+let liveDailySyncProgress: DailySyncProgress | null = null;
+let dailyMidnightTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getNextMidnightAccraIso(from: Date = new Date()): {iso: string; delayMs: number} {
+  // Africa/Accra is GMT+0 all year without DST
+  const next = new Date(
+    Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate() + 1, 0, 0, 5, 0),
+  );
+  const delayMs = Math.max(10_000, next.getTime() - from.getTime());
+  return {iso: next.toISOString(), delayMs};
+}
+
+function parseServerPrice(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? Math.max(0, Math.round(raw * 100) / 100) : 0;
+  }
+  const str = String(raw ?? '').replace(/[^0-9.\-]/g, '');
+  const n = Number(str);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+}
+
+function parseBaselineFromNotes(notes?: string): {
+  regularPrice: number;
+  promoPrice: number;
+  promoStartDate: string;
+  promoEndDate: string;
+} {
+  const txt = String(notes || '');
+  const regMatch = /REG:([0-9.]+)/i.exec(txt);
+  const promoMatch = /PROMO:([0-9.]+)/i.exec(txt);
+  const startMatch = /START:([0-9\-/]+)/i.exec(txt);
+  const endMatch = /END:([0-9\-/]+)/i.exec(txt);
+  return {
+    regularPrice: regMatch ? parseServerPrice(regMatch[1]) : 0,
+    promoPrice: promoMatch ? parseServerPrice(promoMatch[1]) : 0,
+    promoStartDate: startMatch ? normalizeMonitorDate(startMatch[1]) : '',
+    promoEndDate: endMatch ? normalizeMonitorDate(endMatch[1]) : '',
+  };
+}
+
+async function readDailySyncMeta(): Promise<StoredDailySyncMeta> {
+  try {
+    const raw = await getRedis().get<string | StoredDailySyncMeta>(DAILY_SYNC_META_KEY);
+    if (raw) {
+      const parsed =
+        typeof raw === 'string'
+          ? (JSON.parse(raw) as Partial<StoredDailySyncMeta>)
+          : (raw as Partial<StoredDailySyncMeta>);
+      const checkedCount = Number(parsed.checkedCount ?? 0);
+      return {
+        syncRef: parsed.syncRef ?? null,
+        lastSyncDate: parsed.lastSyncDate ?? null,
+        lastSyncAt: parsed.lastSyncAt ?? null,
+        lastSyncSummary: parsed.lastSyncSummary ?? null,
+        checkedCount,
+        scannedCount: Number(parsed.scannedCount ?? checkedCount),
+        priceChangeCount: Number(parsed.priceChangeCount ?? 0),
+        promoChangeCount: Number(parsed.promoChangeCount ?? 0),
+        newPromoCount: Number(parsed.newPromoCount ?? 0),
+        promoUpdatedCount: Number(parsed.promoUpdatedCount ?? 0),
+        endedPromoCount: Number(parsed.endedPromoCount ?? 0),
+        updatedProductsCount: Number(parsed.updatedProductsCount ?? 0),
+        attentionCount: Number(parsed.attentionCount ?? 0),
+        failedCount: Number(parsed.failedCount ?? 0),
+        attentionItems: Array.isArray(parsed.attentionItems) ? parsed.attentionItems.slice(0, 25) : [],
+      };
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  return {
+    syncRef: null,
+    lastSyncDate: null,
+    lastSyncAt: null,
+    lastSyncSummary: null,
+    checkedCount: 0,
+    scannedCount: 0,
+    priceChangeCount: 0,
+    promoChangeCount: 0,
+    newPromoCount: 0,
+    promoUpdatedCount: 0,
+    endedPromoCount: 0,
+    updatedProductsCount: 0,
+    attentionCount: 0,
+    failedCount: 0,
+    attentionItems: [],
+  };
+}
+
+async function buildDailySyncStatusResponse(): Promise<DailySyncStatusResponse> {
+  const meta = await readDailySyncMeta();
+  const next = getNextMidnightAccraIso();
+  return {
+    ok: true,
+    schedulerActive: true,
+    scheduleTime: '00:00',
+    timezone: APP_TIMEZONE,
+    running: dailyServerSyncRunning,
+    syncRef: meta.syncRef,
+    lastSyncDate: meta.lastSyncDate,
+    lastSyncAt: meta.lastSyncAt,
+    lastSyncSummary: meta.lastSyncSummary,
+    nextScheduledSyncAt: next.iso,
+    checkedCount: meta.checkedCount,
+    scannedCount: meta.scannedCount,
+    priceChangeCount: meta.priceChangeCount,
+    promoChangeCount: meta.promoChangeCount,
+    newPromoCount: meta.newPromoCount,
+    promoUpdatedCount: meta.promoUpdatedCount,
+    endedPromoCount: meta.endedPromoCount,
+    updatedProductsCount: meta.updatedProductsCount,
+    attentionCount: meta.attentionCount,
+    failedCount: meta.failedCount,
+    attentionItems: meta.attentionItems,
+    progress: liveDailySyncProgress,
+  };
+}
+
+async function runServerDailyMidnightSync(options?: {
+  force?: boolean;
+}): Promise<DailySyncStatusResponse> {
+  const today = getMonitorDateString();
+  if (dailyServerSyncRunning) {
+    return buildDailySyncStatusResponse();
+  }
+  const existingMeta = await readDailySyncMeta();
+  if (!options?.force && existingMeta.lastSyncDate === today) {
+    return buildDailySyncStatusResponse();
+  }
+
+  dailyServerSyncRunning = true;
+  const syncRef = `SYNC-${today.replace(/-/g, '')}-${Date.now().toString(36).toUpperCase()}`;
+  const syncStartedAt = new Date().toISOString();
+  liveDailySyncProgress = {
+    phase: 'loading',
+    syncRef,
+    totalCount: 0,
+    processedCount: 0,
+    percent: 0,
+    startedAt: syncStartedAt,
+    priceChangeCount: 0,
+    promoChangeCount: 0,
+    newPromoCount: 0,
+    promoUpdatedCount: 0,
+    endedPromoCount: 0,
+    updatedProductsCount: 0,
+    attentionCount: 0,
+    failedCount: 0,
+  };
+  try {
+    const [existingProducts, existingBaselines, barcodeData, existingPromoHist] = await Promise.all([
+      listCollectionItems('products').catch(() => [] as AppEntityRecord[]),
+      getAllItemBaselinesFromRedis().catch(() => ({} as Record<string, ItemPriceBaseline>)),
+      getAllBarcodeMappingsFromRedis().catch(() => ({mappings: {}, totalBarcodes: 0})),
+      listPromoHistoryFromRedis().catch(() => [] as PromoHistoryRecord[]),
+    ]);
+
+    const productByCode = new Map<string, AppEntityRecord>();
+    const targetCodesSet = new Set<string>();
+    for (const p of existingProducts) {
+      const code = normalizeCode(p.code || p.id);
+      if (!code || !BARCODE_PATTERN.test(code)) continue;
+      productByCode.set(code, p);
+      targetCodesSet.add(code);
+    }
+    for (const code of Object.keys(existingBaselines)) {
+      if (code && BARCODE_PATTERN.test(code)) {
+        targetCodesSet.add(code);
+      }
+    }
+    for (const itemCode of Object.keys(barcodeData.mappings || {})) {
+      const code = normalizeCode(itemCode);
+      if (code && BARCODE_PATTERN.test(code)) {
+        targetCodesSet.add(code);
+      }
+    }
+
+    // Seed target list evenly across the full bundled catalog so every department is monitored
+    if (targetCodesSet.size < 300) {
+      const bundled = readBundledCatalogFile();
+      if (bundled && Array.isArray(bundled.parsed.items) && bundled.parsed.items.length > 0) {
+        const items = bundled.parsed.items;
+        const step = Math.max(1, Math.floor(items.length / 300));
+        for (let i = 0; i < items.length && targetCodesSet.size < 300; i += step) {
+          const code = normalizeCode(String(items[i][0] || ''));
+          if (!code || !BARCODE_PATTERN.test(code)) continue;
+          targetCodesSet.add(code);
+        }
+        // Top up from the beginning if stride left slots open
+        for (let i = 0; i < items.length && targetCodesSet.size < 300; i += 1) {
+          const code = normalizeCode(String(items[i][0] || ''));
+          if (!code || !BARCODE_PATTERN.test(code)) continue;
+          targetCodesSet.add(code);
+        }
+      }
+    }
+
+    // Map latest historical promo per item code (for fallback baseline when catalog:item_baselines is not yet seeded)
+    const latestPromoByItem = new Map<string, PromoHistoryRecord>();
+    for (const rec of existingPromoHist) {
+      const key = normalizeCode(rec.itemCode);
+      if (!latestPromoByItem.has(key)) {
+        latestPromoByItem.set(key, rec);
+      }
+    }
+
+    const targetCodes = Array.from(targetCodesSet).slice(0, 300);
+    const nowIso = new Date().toISOString();
+    const comparisonRecords: PriceComparisonRecord[] = [];
+    const priceHistoryRecords: PriceHistoryRecord[] = [];
+    const promoHistoryRecords: PromoHistoryRecord[] = [];
+    const attentionItems: SyncAttentionItem[] = [];
+
+    let checkedCount = 0;
+    let reachableCount = 0;
+    let priceChangeCount = 0;
+    let promoChangeCount = 0;
+    let newPromoCount = 0;
+    let promoUpdatedCount = 0;
+    let endedPromoCount = 0;
+    let updatedProductsCount = 0;
+    let attentionCount = 0;
+    let failedCount = 0;
+
+    const CONCURRENCY = 8;
+    let cursor = 0;
+
+    liveDailySyncProgress = {
+      phase: 'scanning',
+      syncRef,
+      totalCount: targetCodes.length,
+      processedCount: 0,
+      percent: targetCodes.length === 0 ? 100 : 0,
+      startedAt: syncStartedAt,
+      priceChangeCount: 0,
+      promoChangeCount: 0,
+      newPromoCount: 0,
+      promoUpdatedCount: 0,
+      endedPromoCount: 0,
+      updatedProductsCount: 0,
+      attentionCount: 0,
+      failedCount: 0,
+    };
+
+    const syncProgressSnapshot = (currentItemCode?: string) => {
+      const total = targetCodes.length;
+      const pct = total > 0 ? Math.min(100, Math.round((checkedCount / total) * 100)) : 100;
+      liveDailySyncProgress = {
+        phase: 'scanning',
+        syncRef,
+        totalCount: total,
+        processedCount: checkedCount,
+        percent: pct,
+        currentItemCode,
+        startedAt: syncStartedAt,
+        priceChangeCount,
+        promoChangeCount,
+        newPromoCount,
+        promoUpdatedCount,
+        endedPromoCount,
+        updatedProductsCount,
+        attentionCount,
+        failedCount,
+      };
+    };
+
+    async function worker() {
+      while (cursor < targetCodes.length) {
+        const idx = cursor;
+        cursor += 1;
+        const code = targetCodes[idx];
+        const lookup = await queryUpstreamCatalog(code);
+        checkedCount += 1;
+        syncProgressSnapshot(code);
+        if (lookup.status !== 'found' || !lookup.item) {
+          continue;
+        }
+        reachableCount += 1;
+        const live = lookup.item;
+        const itemCode = normalizeCode(live.itemCode);
+        const existing = productByCode.get(itemCode);
+        const existingBaseline = existingBaselines[itemCode] || null;
+        const notesParsed = parseBaselineFromNotes(existing?.notes);
+        const fallbackTuple = existing || existingBaseline ? null : findInBundledCatalog(itemCode);
+        const prevPromoRec = latestPromoByItem.get(itemCode);
+
+        // Dynamic baseline: ALWAYS compare against the LATEST verified database baseline
+        // Regular selling price baseline never conflates with promo price
+        const dbSellingPrice =
+          existingBaseline && existingBaseline.sellingPrice > 0
+            ? existingBaseline.sellingPrice
+            : notesParsed.regularPrice > 0
+              ? notesParsed.regularPrice
+              : existing
+                ? parseServerPrice(existing.price)
+                : parseServerPrice(fallbackTuple?.sellingPrice);
+
+        const dbPromoPrice = existingBaseline
+          ? existingBaseline.promoStatus === 'Ended' || existingBaseline.promoStatus === 'None'
+            ? 0
+            : existingBaseline.promoPrice
+          : notesParsed.promoPrice > 0
+            ? notesParsed.promoPrice
+            : prevPromoRec && prevPromoRec.promoStatus !== 'Ended'
+              ? parseServerPrice(prevPromoRec.promoPrice)
+              : 0;
+
+        const prevPromoStart = existingBaseline
+          ? existingBaseline.promoStartDate
+          : notesParsed.promoStartDate || normalizeMonitorDate(prevPromoRec?.promoStartDate);
+        const prevPromoEnd = existingBaseline
+          ? existingBaseline.promoEndDate
+          : notesParsed.promoEndDate || normalizeMonitorDate(prevPromoRec?.promoEndDate);
+
+        const liveSellingPrice = parseServerPrice(live.sellingPrice);
+        const rawLivePromoPrice = parseServerPrice(live.promoPrice);
+        const livePromoStart = normalizeMonitorDate(live.promoStartDate);
+        const livePromoEnd = normalizeMonitorDate(live.promoEndDate);
+
+        // Determine whether live promo is genuinely ended (missing price or end date in past)
+        const livePromoExpiredByDate = Boolean(livePromoEnd && livePromoEnd < today);
+        const hasValidLivePromo = rawLivePromoPrice > 0 && !livePromoExpiredByDate;
+        const effectiveLivePromoPrice = hasValidLivePromo ? rawLivePromoPrice : 0;
+
+        const hasPriceChange =
+          dbSellingPrice > 0 &&
+          liveSellingPrice > 0 &&
+          Math.abs(liveSellingPrice - dbSellingPrice) >= 0.005;
+        const priceDiff = hasPriceChange
+          ? Math.round((liveSellingPrice - dbSellingPrice) * 100) / 100
+          : 0;
+        const priceDiffPct =
+          hasPriceChange && dbSellingPrice > 0
+            ? Math.round((priceDiff / dbSellingPrice) * 10000) / 100
+            : null;
+
+        // Replacement promo check: if a promo existed and the source gives a DIFFERENT active promo
+        const isPromoPriceChanged =
+          dbPromoPrice > 0 &&
+          hasValidLivePromo &&
+          Math.abs(effectiveLivePromoPrice - dbPromoPrice) >= 0.005;
+        const isPromoPeriodChanged =
+          dbPromoPrice > 0 &&
+          hasValidLivePromo &&
+          ((Boolean(livePromoStart) && livePromoStart !== prevPromoStart) ||
+            (Boolean(livePromoEnd) && livePromoEnd !== prevPromoEnd));
+
+        const isNewPromo = dbPromoPrice <= 0 && hasValidLivePromo;
+        const isEndedPromo = dbPromoPrice > 0 && !hasValidLivePromo;
+        const hasPromoChange = isPromoPriceChanged;
+        const promoDiff = hasPromoChange
+          ? Math.round((effectiveLivePromoPrice - dbPromoPrice) * 100) / 100
+          : 0;
+        const promoDiffPct =
+          hasPromoChange && dbPromoPrice > 0
+            ? Math.round((promoDiff / dbPromoPrice) * 10000) / 100
+            : null;
+
+        const resolvedSellingPrice = liveSellingPrice > 0 ? liveSellingPrice : dbSellingPrice;
+        const promoDiscount =
+          hasValidLivePromo && resolvedSellingPrice > effectiveLivePromoPrice
+            ? Math.round((resolvedSellingPrice - effectiveLivePromoPrice) * 100) / 100
+            : 0;
+        const promoDiscountPct =
+          hasValidLivePromo && resolvedSellingPrice > 0 && promoDiscount > 0
+            ? Math.round((promoDiscount / resolvedSellingPrice) * 10000) / 100
+            : null;
+
+        const resolvedPromoStatus = hasValidLivePromo
+          ? computePromoLifecycleStatus({
+              promoPrice: effectiveLivePromoPrice,
+              promoStartDate: livePromoStart || prevPromoStart,
+              promoEndDate: livePromoEnd || prevPromoEnd,
+              todayStr: today,
+            })
+          : isEndedPromo
+            ? 'Ended'
+            : 'None';
+
+        const anyChange =
+          hasPriceChange || isNewPromo || isEndedPromo || hasPromoChange || isPromoPeriodChanged;
+        const needsBaselineInit = !existingBaseline && resolvedSellingPrice > 0;
+
+        // If NO change against latest baseline AND baseline already exists, report NO CHANGE
+        // (No duplicate history entries, no duplicate promo records, no redundant writes)
+        if (!anyChange && !needsBaselineInit) {
+          continue;
+        }
+
+        const effectiveActivePrice = hasValidLivePromo
+          ? effectiveLivePromoPrice
+          : resolvedSellingPrice;
+
+        const newBaseline: ItemPriceBaseline = {
+          itemCode,
+          sellingPrice: resolvedSellingPrice,
+          promoPrice: hasValidLivePromo ? effectiveLivePromoPrice : 0,
+          promoStartDate: hasValidLivePromo ? livePromoStart || prevPromoStart : '',
+          promoEndDate: hasValidLivePromo ? livePromoEnd || prevPromoEnd : '',
+          promoStatus: resolvedPromoStatus,
+          promoDiscount,
+          promoDiscountPct,
+          updatedAt: nowIso,
+          lastSyncRef: syncRef,
+        };
+
+        const notesString = hasValidLivePromo
+          ? `PROMO:${effectiveLivePromoPrice.toFixed(2)}|REG:${resolvedSellingPrice.toFixed(2)}|START:${newBaseline.promoStartDate}|END:${newBaseline.promoEndDate}|STATUS:${resolvedPromoStatus}|DISC:${promoDiscount.toFixed(2)}`
+          : `REG:${resolvedSellingPrice.toFixed(2)}|STATUS:${isEndedPromo ? 'Ended' : 'Regular'}`;
+
+        // Snapshot previous state for atomic rollback if commit fails
+        const previousProductSnapshot = existing ? {...existing} : null;
+        const previousBaselineSnapshot = existingBaseline ? {...existingBaseline} : null;
+
+        try {
+          await saveCollectionItem('products', {
+            ...(existing ?? {}),
+            id: itemCode,
+            code: itemCode,
+            barcode: live.barcode || existing?.barcode,
+            barcodes: live.barcodes ?? existing?.barcodes,
+            name: live.itemName || existing?.name || itemCode,
+            category: live.department || existing?.category,
+            price: effectiveActivePrice > 0 ? effectiveActivePrice : existing?.price,
+            quantity: Number.isFinite(Number(live.shop))
+              ? Number(live.shop)
+              : existing?.quantity,
+            notes: notesString,
+            storeBranch: existing?.storeBranch || 'Demaadi',
+            createdBy: existing?.createdBy || 'daily-00:00-sync',
+          });
+          await saveItemBaselineInRedis(newBaseline);
+          existingBaselines[itemCode] = newBaseline;
+          if (anyChange) {
+            updatedProductsCount += 1;
+          }
+        } catch (err) {
+          // Roll back to pre-update snapshot on failure so baseline & product never diverge
+          try {
+            if (previousProductSnapshot) {
+              await saveCollectionItem('products', previousProductSnapshot);
+            }
+            await restoreItemBaselineInRedis(itemCode, previousBaselineSnapshot);
+          } catch {
+            // Preserve original error
+          }
+          const errMsg = err instanceof Error ? err.message : 'Database update failed';
+          failedCount += 1;
+          attentionCount += 1;
+          if (attentionItems.length < 25) {
+            attentionItems.push({
+              itemCode,
+              itemName: live.itemName || existing?.name || itemCode,
+              reason: errMsg,
+              occurredAt: nowIso,
+            });
+          }
+          // Record failed attempt in permanent history without advancing baseline
+          if (hasPriceChange) {
+            priceHistoryRecords.push({
+              id: `${today}::${itemCode}::${syncRef}::ERR`,
+              itemCode,
+              itemName: live.itemName || existing?.name || itemCode,
+              barcode: live.barcode || existing?.barcode,
+              department: live.department || existing?.category || 'GENERAL',
+              previousPrice: dbSellingPrice,
+              newPrice: liveSellingPrice,
+              priceDiff,
+              priceDiffPct,
+              previousPromoPrice: dbPromoPrice > 0 ? dbPromoPrice : undefined,
+              newPromoPrice: hasValidLivePromo ? effectiveLivePromoPrice : 0,
+              changeType: priceDiff > 0 ? 'increase' : 'reduction',
+              dateRecorded: today,
+              detectedAt: nowIso,
+              syncRef,
+              updateStatus: 'failed',
+              errorMessage: errMsg,
+            });
+          }
+          continue;
+        }
+
+        if (!anyChange) {
+          continue;
+        }
+
+        if (hasPriceChange) priceChangeCount += 1;
+        if (hasPromoChange) promoChangeCount += 1;
+        if (isNewPromo) newPromoCount += 1;
+        if (hasPromoChange || isPromoPeriodChanged) promoUpdatedCount += 1;
+        if (isEndedPromo) endedPromoCount += 1;
+
+        const categories: PriceComparisonCategory[] = [];
+        if (hasPriceChange) categories.push('price_change');
+        if (hasPromoChange) categories.push('promo_change');
+        if (isNewPromo) categories.push('new_promo');
+        if (isEndedPromo) categories.push('ended_promo');
+
+        comparisonRecords.push({
+          id: `${today}::${itemCode}`,
+          reportDate: today,
+          itemCode,
+          itemName: live.itemName || existing?.name || itemCode,
+          barcode: live.barcode || existing?.barcode,
+          department: live.department || existing?.category || 'GENERAL',
+          dbSellingPrice,
+          liveSellingPrice: resolvedSellingPrice,
+          priceDiff,
+          priceDiffPct,
+          dbPromoPrice,
+          livePromoPrice: effectiveLivePromoPrice,
+          promoDiff,
+          promoDiffPct,
+          hasPriceChange,
+          hasPromoChange,
+          isNewPromo,
+          isEndedPromo,
+          categories,
+          checkedAt: nowIso,
+          syncRef,
+          updateStatus: 'updated',
+        });
+
+        // Permanent history record with unique ID per syncRef (never overwrites prior changes!)
+        if (hasPriceChange) {
+          priceHistoryRecords.push({
+            id: `${today}::${itemCode}::${syncRef}`,
+            itemCode,
+            itemName: live.itemName || existing?.name || itemCode,
+            barcode: live.barcode || existing?.barcode,
+            department: live.department || existing?.category || 'GENERAL',
+            previousPrice: dbSellingPrice,
+            newPrice: liveSellingPrice,
+            priceDiff,
+            priceDiffPct,
+            previousPromoPrice: dbPromoPrice > 0 ? dbPromoPrice : undefined,
+            newPromoPrice: hasValidLivePromo ? effectiveLivePromoPrice : 0,
+            changeType: priceDiff > 0 ? 'increase' : 'reduction',
+            dateRecorded: today,
+            detectedAt: nowIso,
+            syncRef,
+            updateStatus: 'updated',
+          });
+        }
+
+        if (isNewPromo || isEndedPromo || hasPromoChange || isPromoPeriodChanged) {
+          const promoStatus = isEndedPromo
+            ? 'Ended'
+            : computePromoLifecycleStatus({
+                promoPrice: effectiveLivePromoPrice,
+                promoStartDate: newBaseline.promoStartDate,
+                promoEndDate: newBaseline.promoEndDate,
+                todayStr: today,
+              });
+          promoHistoryRecords.push({
+            id: `${today}::${itemCode}::${syncRef}`,
+            itemCode,
+            itemName: live.itemName || existing?.name || itemCode,
+            barcode: live.barcode || existing?.barcode,
+            department: live.department || existing?.category || 'GENERAL',
+            normalPrice: resolvedSellingPrice,
+            promoPrice: isEndedPromo ? dbPromoPrice : effectiveLivePromoPrice,
+            previousPromoPrice: dbPromoPrice > 0 ? dbPromoPrice : undefined,
+            promoDiscount: isEndedPromo ? 0 : promoDiscount,
+            promoDiscountPct: isEndedPromo ? null : promoDiscountPct,
+            promoStartDate: isEndedPromo
+              ? prevPromoStart || ''
+              : newBaseline.promoStartDate,
+            promoEndDate: isEndedPromo
+              ? livePromoEnd || prevPromoEnd || today
+              : newBaseline.promoEndDate,
+            previousPromoStartDate: prevPromoStart || undefined,
+            previousPromoEndDate: prevPromoEnd || undefined,
+            dateRecorded: today,
+            promoStatus,
+            changeReason: isNewPromo
+              ? 'new_promo'
+              : isEndedPromo
+                ? 'ended'
+                : hasPromoChange
+                  ? 'price_changed'
+                  : 'period_changed',
+            endedDate: isEndedPromo ? livePromoEnd || prevPromoEnd || today : undefined,
+            detectedAt: nowIso,
+            syncRef,
+            updateStatus: 'updated',
+          });
+        }
+      }
+    }
+
+    await Promise.all(
+      Array.from({length: Math.min(CONCURRENCY, Math.max(1, targetCodes.length))}, () => worker()),
+    );
+
+    liveDailySyncProgress = {
+      phase: 'saving',
+      syncRef,
+      totalCount: targetCodes.length,
+      processedCount: checkedCount,
+      percent: 100,
+      startedAt: syncStartedAt,
+      priceChangeCount,
+      promoChangeCount,
+      newPromoCount,
+      promoUpdatedCount,
+      endedPromoCount,
+      updatedProductsCount,
+      attentionCount,
+      failedCount,
+    };
+
+    if (comparisonRecords.length > 0) {
+      const redis = getRedis();
+      const allMap: Record<string, string> = {};
+      const dayMap: Record<string, string> = {};
+      for (const rec of comparisonRecords) {
+        const serialized = JSON.stringify(rec);
+        allMap[rec.id] = serialized;
+        dayMap[rec.id] = serialized;
+      }
+      const pipe = redis.pipeline();
+      pipe.hset('d1:price_comparisons', allMap);
+      pipe.hset(`d1:price_comparisons:${today}`, dayMap);
+      await pipe.exec();
+    }
+    if (priceHistoryRecords.length > 0) {
+      await upsertPriceHistoryInRedis(priceHistoryRecords);
+    }
+    if (promoHistoryRecords.length > 0) {
+      await upsertPromoHistoryInRedis(promoHistoryRecords);
+    }
+
+    const syncCompleted = reachableCount > 0 || targetCodes.length === 0;
+    if (syncCompleted) {
+      // Status-sync only; permanent history records are NEVER deleted
+      await runHistoryRetentionInRedis(today).catch(() => {});
+    }
+
+    const summary = syncCompleted
+      ? `Sync ${syncRef} complete — scanned ${checkedCount} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`
+      : `Sync ${syncRef} scanned ${checkedCount} item(s); live catalog portal was unreachable (existing database & baseline preserved).`;
+
+    const nextMeta: StoredDailySyncMeta = {
+      syncRef,
+      lastSyncDate: syncCompleted ? today : existingMeta.lastSyncDate,
+      lastSyncAt: nowIso,
+      lastSyncSummary: summary,
+      checkedCount,
+      scannedCount: checkedCount,
+      priceChangeCount,
+      promoChangeCount,
+      newPromoCount,
+      promoUpdatedCount,
+      endedPromoCount,
+      updatedProductsCount,
+      attentionCount,
+      failedCount,
+      attentionItems,
+    };
+    await getRedis().set(DAILY_SYNC_META_KEY, JSON.stringify(nextMeta));
+    if (failedCount > 0) {
+      console.warn(`[Demaadi Sync] ${summary}`);
+    } else {
+      console.log(
+        `[Demaadi Sync] ${syncRef} complete — scanned ${checkedCount} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated.`,
+      );
+    }
+    return buildDailySyncStatusResponse();
+  } finally {
+    dailyServerSyncRunning = false;
+    liveDailySyncProgress = null;
+  }
+}
+
+function scheduleNextMidnightServerSync() {
+  if (dailyMidnightTimer) {
+    clearTimeout(dailyMidnightTimer);
+    dailyMidnightTimer = null;
+  }
+  const {iso, delayMs} = getNextMidnightAccraIso();
+  console.log(`[Demaadi 00:00 Sync] Scheduled next automatic sync at ${iso} (${APP_TIMEZONE})`);
+  dailyMidnightTimer = setTimeout(() => {
+    void runServerDailyMidnightSync({force: true})
+      .catch((err) => {
+        console.error('[Demaadi 00:00 Sync] Failed:', err);
+      })
+      .finally(() => {
+        scheduleNextMidnightServerSync();
+      });
+  }, delayMs);
+  dailyMidnightTimer.unref?.();
+}
+
+function startDailyMidnightScheduler() {
+  scheduleNextMidnightServerSync();
+  // Run a non-blocking boot check if today's 00:00 sync has not yet completed
+  const bootTimer = setTimeout(() => {
+    void runServerDailyMidnightSync({force: false}).catch((err) => {
+      console.error('[Demaadi Boot Sync] Failed:', err);
+    });
+  }, 4_000);
+  bootTimer.unref?.();
+}
+
 function sanitizeEntityInput(
   rawBody: Record<string, unknown>,
   username: string,
@@ -528,7 +1295,7 @@ export async function createExpressApp(options?: {
     res.json({
       ok: true,
       status: 'ready',
-      database: isUpstashConfigured() ? 'upstash-redis' : 'local-redis-fallback',
+      database: getRedisBackendStatus(),
     });
   });
 
@@ -1046,7 +1813,7 @@ export async function createExpressApp(options?: {
         .trim()
         .slice(0, 200);
       const price = String(body.price ?? body.sellingPrice ?? '').trim().slice(0, 40);
-      const store = 'Melcom';
+      const store = 'Demaadi';
       const expiryDate = String(body.expiryDate || '').trim().slice(0, 20);
       const receiptDate = String(body.receiptDate || body.receivedDate || '').trim().slice(0, 20);
       const entryDate = String(body.entryDate || new Date().toISOString().slice(0, 10))
@@ -1168,7 +1935,7 @@ export async function createExpressApp(options?: {
         barcode: typeof body.barcode === 'string' ? body.barcode.trim().toUpperCase() : undefined,
         name: itemName,
         category: typeof body.department === 'string' ? body.department.trim() : undefined,
-        storeBranch: typeof body.storeBranch === 'string' ? body.storeBranch.trim() : 'Melcom',
+        storeBranch: typeof body.storeBranch === 'string' ? body.storeBranch.trim() : 'Demaadi',
         createdBy: 'staff',
       });
       res.status(201).json({ok: true, product: saved});
@@ -1200,7 +1967,7 @@ export async function createExpressApp(options?: {
                 barcode: match.barcode || null,
                 selling_price: match.price !== undefined ? String(match.price) : '',
                 item_name: match.name || '',
-                store: match.storeBranch || 'Melcom',
+                store: match.storeBranch || 'Demaadi',
               }
             : null,
         });
@@ -1211,7 +1978,7 @@ export async function createExpressApp(options?: {
         barcode: item.barcode || null,
         selling_price: item.price !== undefined ? String(item.price) : '',
         item_name: item.name || '',
-        store: item.storeBranch || 'Melcom',
+        store: item.storeBranch || 'Demaadi',
       }));
       res.json({ok: true, prices});
     } catch (err) {
@@ -1248,7 +2015,7 @@ export async function createExpressApp(options?: {
         storeBranch:
           typeof body.store === 'string' && body.store.trim()
             ? body.store.trim()
-            : existing?.storeBranch || 'Melcom',
+            : existing?.storeBranch || 'Demaadi',
         createdBy: existing?.createdBy || 'staff',
       });
       res.status(201).json({
@@ -1257,7 +2024,7 @@ export async function createExpressApp(options?: {
           item_code: saved.code || saved.id,
           barcode: saved.barcode || null,
           selling_price: saved.price !== undefined ? String(saved.price) : '',
-          store: saved.storeBranch || 'Melcom',
+          store: saved.storeBranch || 'Demaadi',
         },
       });
     } catch (err) {
@@ -1640,6 +2407,321 @@ export async function createExpressApp(options?: {
     }
   });
 
+  // --- Daily Price & Promo Monitoring History + Retention APIs ---
+
+  app.get('/api/catalog/price-history', optionalApprovedUser, async (req, res) => {
+    try {
+      const dateFilter = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const records = await listPriceHistoryFromRedis(dateFilter || undefined);
+      res.json({ok: true, records: records.slice(0, 3000)});
+    } catch {
+      res.json({ok: true, records: []});
+    }
+  });
+
+  app.post('/api/catalog/price-history', requireApprovedUser, async (req, res) => {
+    try {
+      const incoming = Array.isArray((req.body as {records?: unknown})?.records)
+        ? ((req.body as {records: PriceHistoryRecord[]}).records ?? []).slice(0, 300)
+        : [];
+      const saved = await upsertPriceHistoryInRedis(incoming);
+      res.json({ok: true, saved});
+    } catch {
+      res.json({ok: true, saved: 0});
+    }
+  });
+
+  app.get('/api/catalog/promo-history', optionalApprovedUser, async (req, res) => {
+    try {
+      const dateFilter = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const records = await listPromoHistoryFromRedis(dateFilter || undefined);
+      res.json({ok: true, records: records.slice(0, 3000)});
+    } catch {
+      res.json({ok: true, records: []});
+    }
+  });
+
+  app.post('/api/catalog/promo-history', requireApprovedUser, async (req, res) => {
+    try {
+      const incoming = Array.isArray((req.body as {records?: unknown})?.records)
+        ? ((req.body as {records: PromoHistoryRecord[]}).records ?? []).slice(0, 300)
+        : [];
+      const saved = await upsertPromoHistoryInRedis(incoming);
+      res.json({ok: true, saved});
+    } catch {
+      res.json({ok: true, saved: 0});
+    }
+  });
+
+  app.post('/api/catalog/history-retention', requireApprovedUser, async (req, res, next) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        syncCompleted?: unknown;
+        referenceDate?: unknown;
+      };
+      if (body.syncCompleted !== true) {
+        res.status(400).json({
+          ok: false,
+          message: 'Retention cleanup only runs after a completed daily sync.',
+        });
+        return;
+      }
+      const refDate =
+        typeof body.referenceDate === 'string' && DATE_YYYY_MM_DD.test(body.referenceDate.trim())
+          ? body.referenceDate.trim()
+          : getMonitorDateString();
+      const result = await runHistoryRetentionInRedis(refDate);
+      res.json({ok: true, ...result});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Automated Daily 0:00 Sync Status & Manual Trigger APIs ---
+
+  app.get('/api/catalog/daily-sync/status', optionalApprovedUser, async (_req, res) => {
+    const status = await buildDailySyncStatusResponse();
+    res.json(status);
+  });
+
+  app.post('/api/catalog/daily-sync/run', requireApprovedUser, async (_req, res, next) => {
+    try {
+      const status = await runServerDailyMidnightSync({force: true});
+      res.json(status);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Application Version Manifest API ---
+
+  app.get('/api/app/version', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    const candidateFiles = [
+      path.resolve(__dirname, 'public/version.json'),
+      path.resolve(process.cwd(), 'public/version.json'),
+      path.resolve(__dirname, 'dist/version.json'),
+    ];
+    for (const filePath of candidateFiles) {
+      if (!fs.existsSync(filePath)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+          version?: string;
+          releasedAt?: string;
+          whatsNew?: string[];
+          recommendedAction?: string;
+        };
+        res.json({
+          ok: true,
+          version: parsed.version || CURRENT_APP_VERSION,
+          releasedAt: parsed.releasedAt || new Date().toISOString(),
+          whatsNew: Array.isArray(parsed.whatsNew) && parsed.whatsNew.length > 0 ? parsed.whatsNew : [...DEFAULT_WHATS_NEW],
+          recommendedAction: parsed.recommendedAction || DEFAULT_UPGRADE_RECOMMENDATION,
+        });
+        return;
+      } catch {
+        // try next candidate
+      }
+    }
+    res.json({
+      ok: true,
+      version: CURRENT_APP_VERSION,
+      releasedAt: new Date().toISOString(),
+      whatsNew: [...DEFAULT_WHATS_NEW],
+      recommendedAction: DEFAULT_UPGRADE_RECOMMENDATION,
+    });
+  });
+
+  // --- Application Advertising APIs (Public Active + Admin-Only Management) ---
+
+  app.get('/api/ads/active', async (_req, res, next) => {
+    try {
+      const {adsEnabled, ads} = await listActiveAdsFromRedis(getMonitorDateString());
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      res.json({
+        ok: true,
+        adsEnabled,
+        ads,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/ads', requireApprovedUser, requireAdmin, async (_req, res, next) => {
+    try {
+      const [adsEnabled, ads] = await Promise.all([
+        getAdsGloballyEnabledFromRedis(),
+        listAllAdsFromRedis(),
+      ]);
+      res.json({ok: true, adsEnabled, ads});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put(
+    '/api/admin/ads/settings',
+    requireApprovedUser,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        if (!verifyCookieMutationOrigin(req)) {
+          res.status(403).json({ok: false, message: 'Cross-origin request rejected.'});
+          return;
+        }
+        const rawEnabled = (req.body as {adsEnabled?: unknown})?.adsEnabled;
+        if (typeof rawEnabled !== 'boolean') {
+          res.status(400).json({ok: false, message: 'adsEnabled boolean is required.'});
+          return;
+        }
+        const adsEnabled = await setAdsGloballyEnabledInRedis(rawEnabled);
+        res.json({ok: true, adsEnabled});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  const validateAndBuildAdInput = (body: Record<string, unknown>, existingId?: string) => {
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+    const code = typeof body.code === 'string' ? body.code.trim().slice(0, 8000) : '';
+    const linkCheck = sanitizeAdLinkUrl(body.linkUrl);
+    if (!name) {
+      return {error: 'Advertisement Name / Identification is required.'};
+    }
+    if (!linkCheck.valid) {
+      return {error: 'Advertising URL / Link must start with http:// or https://.'};
+    }
+    const status: AdRecord['status'] = body.status === 'Inactive' ? 'Inactive' : 'Active';
+    const startDate = typeof body.startDate === 'string' ? body.startDate.trim().slice(0, 10) : '';
+    const endDate = typeof body.endDate === 'string' ? body.endDate.trim().slice(0, 10) : '';
+    if (startDate && !DATE_YYYY_MM_DD.test(startDate)) {
+      return {error: 'Start Date must be in YYYY-MM-DD format.'};
+    }
+    if (endDate && !DATE_YYYY_MM_DD.test(endDate)) {
+      return {error: 'End Date must be in YYYY-MM-DD format.'};
+    }
+    if (startDate && endDate && endDate < startDate) {
+      return {error: 'End Date cannot be earlier than Start Date.'};
+    }
+    return {
+      payload: {
+        ...(existingId ? {id: existingId} : {}),
+        name,
+        code,
+        linkUrl: linkCheck.url,
+        status,
+        startDate,
+        endDate,
+      },
+    };
+  };
+
+  app.post(
+    '/api/admin/ads',
+    requireApprovedUser,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        if (!verifyCookieMutationOrigin(req)) {
+          res.status(403).json({ok: false, message: 'Cross-origin request rejected.'});
+          return;
+        }
+        const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+          string,
+          unknown
+        >;
+        const validated = validateAndBuildAdInput(body);
+        if ('error' in validated) {
+          res.status(400).json({ok: false, message: validated.error});
+          return;
+        }
+        const ad = await saveAdInRedis({
+          ...validated.payload,
+          updatedBy: req.authUser?.username || req.authUser?.email,
+        });
+        res.status(201).json({ok: true, ad});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  const handleAdminAdUpdate = async (
+    req: AuthenticatedRequest,
+    res: express.Response,
+    next: express.NextFunction,
+  ) => {
+    try {
+      if (!verifyCookieMutationOrigin(req)) {
+        res.status(403).json({ok: false, message: 'Cross-origin request rejected.'});
+        return;
+      }
+      const adId = (req.params.id || '').trim();
+      if (!adId || adId === 'settings') {
+        res.status(400).json({ok: false, message: 'Invalid advertisement ID.'});
+        return;
+      }
+      const existingAds = await listAllAdsFromRedis();
+      const existing = existingAds.find((a) => a.id === adId);
+      if (!existing) {
+        res.status(404).json({ok: false, message: 'Advertisement not found.'});
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const mergedBody: Record<string, unknown> = {
+        name: body.name ?? existing.name,
+        code: body.code ?? existing.code,
+        linkUrl: body.linkUrl ?? existing.linkUrl,
+        status: body.status ?? existing.status,
+        startDate: body.startDate ?? existing.startDate,
+        endDate: body.endDate ?? existing.endDate,
+      };
+      const validated = validateAndBuildAdInput(mergedBody, adId);
+      if ('error' in validated) {
+        res.status(400).json({ok: false, message: validated.error});
+        return;
+      }
+      const ad = await saveAdInRedis({
+        ...validated.payload,
+        updatedBy: req.authUser?.username || req.authUser?.email,
+      });
+      res.json({ok: true, ad});
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  app.put('/api/admin/ads/:id', requireApprovedUser, requireAdmin, handleAdminAdUpdate);
+  app.patch('/api/admin/ads/:id', requireApprovedUser, requireAdmin, handleAdminAdUpdate);
+
+  app.delete(
+    '/api/admin/ads/:id',
+    requireApprovedUser,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        if (!verifyCookieMutationOrigin(req)) {
+          res.status(403).json({ok: false, message: 'Cross-origin request rejected.'});
+          return;
+        }
+        const removed = await deleteAdInRedis(req.params.id || '');
+        if (!removed) {
+          res.status(404).json({ok: false, message: 'Advertisement not found.'});
+          return;
+        }
+        res.json({ok: true});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
   app.get('/api/catalog/usage', requireApprovedUser, async (req: AuthenticatedRequest, res, next) => {
     try {
       res.json(await getAppUsageSummary(req.authUser?.email));
@@ -1781,7 +2863,7 @@ export async function createExpressApp(options?: {
     res.send(catalog.rawJson);
   });
 
-  // --- Item Expiry Register Database APIs (83,824+ Melcom register lots) ---
+  // --- Item Expiry Register Database APIs (83,824+ Demaadi register lots) ---
 
   const parseExpiryQueryParams = (query: express.Request['query']): ExpiryQueryParams => {
     const str = (val: unknown) => (typeof val === 'string' ? val.trim() : '');
@@ -1971,25 +3053,30 @@ export async function createExpressApp(options?: {
       const params = parseExpiryQueryParams(req.query);
       const formatRaw =
         typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : 'csv';
-      const format: 'csv' | 'xlsx' | 'pdf' =
+      const format: 'csv' | 'xlsx' | 'xls' | 'ods' | 'pdf' =
         formatRaw === 'xlsx' || formatRaw === 'excel'
           ? 'xlsx'
-          : formatRaw === 'pdf'
-            ? 'pdf'
-            : 'csv';
+          : formatRaw === 'xls'
+            ? 'xls'
+            : formatRaw === 'ods'
+              ? 'ods'
+              : formatRaw === 'pdf'
+                ? 'pdf'
+                : 'csv';
 
       const payload = getFilteredExpiryExportPayload(dataset, params);
       const dateTag = dataset.reportDate || new Date().toISOString().slice(0, 10);
+      const exportMeta = {
+        title: 'Item Expiry Register Report',
+        reportDate: dataset.reportDate,
+        todayStr: payload.todayStr,
+        filtersSummary: payload.filtersSummary,
+        sortLabel: payload.sortLabel,
+        summary: payload.summary,
+      };
 
       if (format === 'xlsx') {
-        const buf = buildExpiryXlsxBuffer(payload.records, {
-          title: 'Item Expiry Register Report',
-          reportDate: dataset.reportDate,
-          todayStr: payload.todayStr,
-          filtersSummary: payload.filtersSummary,
-          sortLabel: payload.sortLabel,
-          summary: payload.summary,
-        });
+        const buf = buildExpiryXlsxBuffer(payload.records, exportMeta);
         res.setHeader(
           'Content-Type',
           'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -2002,15 +3089,30 @@ export async function createExpressApp(options?: {
         return;
       }
 
+      if (format === 'xls') {
+        const buf = buildExpiryXlsBuffer(payload.records, exportMeta);
+        res.setHeader('Content-Type', 'application/vnd.ms-excel; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="expiry-register-${dateTag}.xls"`,
+        );
+        res.send(buf);
+        return;
+      }
+
+      if (format === 'ods') {
+        const buf = buildExpiryOdsBuffer(payload.records, exportMeta);
+        res.setHeader('Content-Type', 'application/vnd.oasis.opendocument.spreadsheet');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="expiry-register-${dateTag}.ods"`,
+        );
+        res.send(buf);
+        return;
+      }
+
       if (format === 'pdf') {
-        const buf = buildExpiryPdfBuffer(payload.records, {
-          title: 'Item Expiry Register Report',
-          reportDate: dataset.reportDate,
-          todayStr: payload.todayStr,
-          filtersSummary: payload.filtersSummary,
-          sortLabel: payload.sortLabel,
-          summary: payload.summary,
-        });
+        const buf = buildExpiryPdfBuffer(payload.records, exportMeta);
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader(
           'Content-Disposition',
@@ -2020,7 +3122,7 @@ export async function createExpressApp(options?: {
         return;
       }
 
-      const csvBuf = buildExpiryCsvBuffer(payload.records, payload.todayStr);
+      const csvBuf = buildExpiryCsvBuffer(payload.records, payload.todayStr, exportMeta);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
@@ -2062,7 +3164,7 @@ export async function createExpressApp(options?: {
           res.status(400).json({
             ok: false,
             message:
-              'No valid expiry items were found in the uploaded CSV. Verify the Melcom Item Expiry Register format.',
+              'No valid expiry items were found in the uploaded CSV. Verify the Demaadi Item Expiry Register format.',
           });
           return;
         }
@@ -2144,7 +3246,11 @@ export async function createExpressApp(options?: {
       app.use(
         express.static(distDir, {
           setHeaders: (res, filePath) => {
-            if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
+            if (
+              filePath.endsWith('sw.js') ||
+              filePath.endsWith('index.html') ||
+              filePath.endsWith('version.json')
+            ) {
               res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
             } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
               res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -2190,9 +3296,14 @@ async function startStandaloneServer() {
   const port = Number(process.env.PORT) || 3000;
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Demaadi server listening on http://0.0.0.0:${port}`);
+    startDailyMidnightScheduler();
   });
 
   const shutdown = () => {
+    if (dailyMidnightTimer) {
+      clearTimeout(dailyMidnightTimer);
+      dailyMidnightTimer = null;
+    }
     httpServer.close(() => {
       process.exit(0);
     });

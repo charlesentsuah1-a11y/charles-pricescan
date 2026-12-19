@@ -1,12 +1,14 @@
 {
-  "name": "react-example",
+  "name": "demaadi",
   "private": true,
-  "version": "0.0.0",
+  "version": "2.5.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
+    "bump-version": "node scripts/bump-version.mjs",
+    "release": "node scripts/bump-version.mjs && vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"

@@ -10,9 +10,12 @@ import {
   Copy,
   CreditCard,
   Edit3,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
+  Megaphone,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -23,13 +26,22 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import {getOrCreateClientDeviceId, getScopedShopReportsData} from '../db/catalogDb.ts';
+import {
+  deleteAdminAd,
+  fetchAdminAds,
+  getOrCreateClientDeviceId,
+  getScopedShopReportsData,
+  saveAdminAd,
+  updateAdminAdsSettings,
+} from '../db/catalogDb.ts';
 import {
   CUSTOM_SHOP_SENTINEL,
   ShopBranchSelect,
   resolveSelectedShopBranch,
 } from './ShopBranchSelect.tsx';
 import type {
+  AdRecord,
+  AdStatus,
   AppUsageStats,
   AuthUser,
   ShopReportsResponse,
@@ -68,7 +80,7 @@ function formatRecordTimestamp(iso?: string): string {
 }
 
 type FilterTab = 'all' | 'pending' | 'recovery' | 'payment' | 'approved' | 'rejected' | 'suspended';
-type AdminPanelTab = 'directory' | 'shops' | 'add';
+type AdminPanelTab = 'directory' | 'shops' | 'add' | 'ads';
 
 function getAdminActionNeededCount(list: AuthUser[]): number {
   return list.filter(
@@ -137,6 +149,149 @@ export function AdminUsersPanel({
 
   // Delete confirmation
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Admin Advertising Management State
+  const [adsEnabled, setAdsEnabled] = useState(true);
+  const [adsList, setAdsList] = useState<AdRecord[]>([]);
+  const [isLoadingAds, setIsLoadingAds] = useState(false);
+  const [isSavingAd, setIsSavingAd] = useState(false);
+  const [editingAdId, setEditingAdId] = useState<string | null>(null);
+  const [adName, setAdName] = useState('');
+  const [adCode, setAdCode] = useState('');
+  const [adLinkUrl, setAdLinkUrl] = useState('');
+  const [adStatus, setAdStatus] = useState<AdStatus>('Active');
+  const [adStartDate, setAdStartDate] = useState('');
+  const [adEndDate, setAdEndDate] = useState('');
+
+  const loadAds = useCallback(async () => {
+    if (currentUser.role !== 'admin') return;
+    setIsLoadingAds(true);
+    try {
+      const res = await fetchAdminAds();
+      setAdsEnabled(res.adsEnabled !== false);
+      setAdsList(res.ads);
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to load advertisements.',
+      });
+    } finally {
+      setIsLoadingAds(false);
+    }
+  }, [currentUser.role]);
+
+  useEffect(() => {
+    if (adminTab === 'ads') {
+      void loadAds();
+    }
+  }, [adminTab, loadAds]);
+
+  const notifyAdsChanged = () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('demaadi:ads-updated'));
+    }
+  };
+
+  const resetAdForm = () => {
+    setEditingAdId(null);
+    setAdName('');
+    setAdCode('');
+    setAdLinkUrl('');
+    setAdStatus('Active');
+    setAdStartDate('');
+    setAdEndDate('');
+  };
+
+  const handleSaveAdSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adName.trim()) {
+      setFeedback({type: 'err', text: 'Advertisement Name/Identification is required.'});
+      return;
+    }
+    setIsSavingAd(true);
+    setFeedback(null);
+    try {
+      const saved = await saveAdminAd({
+        id: editingAdId ?? undefined,
+        name: adName.trim(),
+        code: adCode,
+        linkUrl: adLinkUrl.trim(),
+        status: adStatus,
+        startDate: adStartDate,
+        endDate: adEndDate,
+      });
+      setAdsList((prev) =>
+        editingAdId ? prev.map((a) => (a.id === saved.id ? saved : a)) : [saved, ...prev],
+      );
+      setFeedback({
+        type: 'ok',
+        text: editingAdId
+          ? `Updated advertisement "${saved.name}".`
+          : `Added advertisement "${saved.name}".`,
+      });
+      resetAdForm();
+      notifyAdsChanged();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not save advertisement.',
+      });
+    } finally {
+      setIsSavingAd(false);
+    }
+  };
+
+  const handleToggleAdStatus = async (ad: AdRecord) => {
+    const nextStatus: AdStatus = ad.status === 'Active' ? 'Inactive' : 'Active';
+    try {
+      const saved = await saveAdminAd({...ad, status: nextStatus});
+      setAdsList((prev) => prev.map((a) => (a.id === saved.id ? saved : a)));
+      setFeedback({
+        type: 'ok',
+        text: `"${saved.name}" is now ${saved.status}.`,
+      });
+      notifyAdsChanged();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not update advertisement status.',
+      });
+    }
+  };
+
+  const handleDeleteAd = async (ad: AdRecord) => {
+    try {
+      await deleteAdminAd(ad.id);
+      setAdsList((prev) => prev.filter((a) => a.id !== ad.id));
+      if (editingAdId === ad.id) {
+        resetAdForm();
+      }
+      setFeedback({type: 'ok', text: `Deleted advertisement "${ad.name}".`});
+      notifyAdsChanged();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not delete advertisement.',
+      });
+    }
+  };
+
+  const handleToggleGlobalAds = async () => {
+    try {
+      const next = await updateAdminAdsSettings(!adsEnabled);
+      setAdsEnabled(next);
+      setFeedback({
+        type: 'ok',
+        text: next ? 'Advertising is now enabled across all pages.' : 'Advertising has been disabled globally.',
+      });
+      notifyAdsChanged();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not update global advertising setting.',
+      });
+    }
+  };
 
   const buildAuthHeaders = useCallback(
     (includeJsonContentType = false): Record<string, string> => {
@@ -256,7 +411,7 @@ export function AdminUsersPanel({
       // Ignore execCommand errors
     }
 
-    setFeedback({type: 'ok', text: `Share signup link: ${shareUrl}`});
+    setFeedback({type: 'ok', text: 'Signup invite ready to share.'});
   };
 
   const handleShareSignupLink = async () => {
@@ -671,6 +826,7 @@ export function AdminUsersPanel({
                   {id: 'directory', label: `Users (${activeDirectoryCount})`},
                   {id: 'shops', label: 'Shops'},
                   {id: 'add', label: '+ Add User'},
+                  ...(currentUser.role === 'admin' ? [{id: 'ads' as const, label: 'Ads'}] : []),
                 ] as const
               ).map((t) => (
                 <button
@@ -1178,7 +1334,9 @@ export function AdminUsersPanel({
                         {u.subscriptionStatus === 'trial' && !u.isTrialExpired && (
                           <span className="rounded-md bg-[#FFF7DA] px-2 py-0.5 text-xs font-extrabold text-[#8C4A0B] uppercase">
                             {typeof u.trialDaysRemaining === 'number'
-                              ? `Trial Version · ${u.trialDaysRemaining}d`
+                              ? `Trial Version · ${u.trialDaysRemaining} ${
+                                  u.trialDaysRemaining === 1 ? 'day' : 'days'
+                                }`
                               : 'Trial Version'}
                           </span>
                         )}
@@ -1577,6 +1735,267 @@ export function AdminUsersPanel({
                 </button>
               </div>
             </div>
+          )}
+        </section>
+      )}
+
+      {/* Authenticated Administrator-Only Advertising Management */}
+      {adminTab === 'ads' && currentUser.role === 'admin' && (
+        <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2">
+              <Megaphone className="h-4 w-4 text-[#C8161D]" />
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900 sm:text-base">
+                  Advertising Management
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Manage banner scripts and links shown directly below the top toolbar on all pages.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleToggleGlobalAds()}
+                className={`inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-extrabold transition-colors ${
+                  adsEnabled
+                    ? 'bg-[#0F8A4B] text-white hover:bg-[#0B6938]'
+                    : 'border border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                <span>{adsEnabled ? 'Advertising: Enabled' : 'Advertising: Disabled'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isLoadingAds}
+                onClick={() => void loadAds()}
+                className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isLoadingAds ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Add / Edit Ad Form */}
+          <form
+            onSubmit={(e) => void handleSaveAdSubmit(e)}
+            className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-extrabold tracking-wide text-slate-700 uppercase">
+                {editingAdId ? 'Edit Advertisement' : 'Add New Advertisement'}
+              </h4>
+              {editingAdId && (
+                <button
+                  type="button"
+                  onClick={resetAdForm}
+                  className="text-xs font-bold text-[#C8161D] hover:underline"
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-bold text-slate-700">
+                  Advertisement Name / Identification
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={adName}
+                  onChange={(e) => setAdName(e.target.value)}
+                  placeholder="e.g. Weekend Supplier Promo"
+                  className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-bold text-slate-700">
+                  Advertising URL / Link
+                </label>
+                <input
+                  type="url"
+                  value={adLinkUrl}
+                  onChange={(e) => setAdLinkUrl(e.target.value)}
+                  placeholder="https://example.com/offer"
+                  className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-bold text-slate-700">
+                  Advertisement Status
+                </label>
+                <select
+                  value={adStatus}
+                  onChange={(e) => setAdStatus(e.target.value as AdStatus)}
+                  className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                >
+                  <option value="Active">Active</option>
+                  <option value="Inactive">Inactive</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Start Date
+                  </label>
+                  <input
+                    type="date"
+                    value={adStartDate}
+                    onChange={(e) => setAdStartDate(e.target.value)}
+                    className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    End Date
+                  </label>
+                  <input
+                    type="date"
+                    value={adEndDate}
+                    onChange={(e) => setAdEndDate(e.target.value)}
+                    className="min-h-10 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-xs font-bold text-slate-700">
+                  Advertising Code / Script (Optional HTML / Embed)
+                </label>
+                <textarea
+                  rows={3}
+                  value={adCode}
+                  onChange={(e) => setAdCode(e.target.value)}
+                  placeholder="Paste HTML banner markup or embed script (runs inside sandboxed frame)"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                disabled={isSavingAd}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-[#C8161D] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#a91218] disabled:opacity-60"
+              >
+                <Plus className="h-4 w-4" />
+                <span>{isSavingAd ? 'Saving...' : editingAdId ? 'Update Advertisement' : 'Save Advertisement'}</span>
+              </button>
+              {editingAdId && (
+                <button
+                  type="button"
+                  onClick={resetAdForm}
+                  className="inline-flex min-h-10 items-center rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Existing Advertisements */}
+          {isLoadingAds && adsList.length === 0 ? (
+            <p className="py-6 text-center text-xs font-medium text-slate-500">
+              Loading advertisements...
+            </p>
+          ) : adsList.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-slate-300 py-6 text-center text-xs font-medium text-slate-500">
+              No advertisements configured yet. Add one above to display in the header ad strip.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {adsList.map((ad) => (
+                <li
+                  key={ad.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-bold text-slate-900">{ad.name}</span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-extrabold uppercase ${
+                          ad.status === 'Active'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {ad.status}
+                      </span>
+                      {ad.code.trim() && (
+                        <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-bold text-sky-800">
+                          HTML/Script
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500">
+                      <span>
+                        Dates:{' '}
+                        <strong className="font-mono text-slate-700">
+                          {ad.startDate || 'Immediate'} → {ad.endDate || 'Ongoing'}
+                        </strong>
+                      </span>
+                      {ad.linkUrl && (
+                        <a
+                          href={ad.linkUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-semibold text-[#0B63B8] hover:underline"
+                        >
+                          <span className="max-w-[220px] truncate">{ad.linkUrl}</span>
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleAdStatus(ad)}
+                      className={`inline-flex min-h-8 items-center rounded-lg px-2.5 py-1 text-xs font-bold ${
+                        ad.status === 'Active'
+                          ? 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                          : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                      }`}
+                    >
+                      {ad.status === 'Active' ? 'Disable' : 'Enable'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingAdId(ad.id);
+                        setAdName(ad.name);
+                        setAdCode(ad.code);
+                        setAdLinkUrl(ad.linkUrl);
+                        setAdStatus(ad.status);
+                        setAdStartDate(ad.startDate);
+                        setAdEndDate(ad.endDate);
+                      }}
+                      className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      <span>Edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteAd(ad)}
+                      className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
           )}
         </section>
       )}

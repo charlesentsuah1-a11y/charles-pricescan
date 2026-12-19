@@ -1,0 +1,12 @@
+{
+  "version": "2.5.0",
+  "releasedAt": "2026-12-18T00:00:00.000Z",
+  "whatsNew": [
+    "Improved report filtering with horizontal wrapping layouts.",
+    "Added automated daily price-change monitoring.",
+    "Added daily promotional tracking with Upcoming, Active, and Ended symbols.",
+    "Added PDF, Excel (.xlsx), Excel 97-2003 (.xls), ODS, and CSV exports.",
+    "Improved application performance and streamlined stock scanning."
+  ],
+  "recommendation": "We recommend upgrading to enjoy the latest improvements."
+}

@@ -11,12 +11,22 @@ import {
   normalizeDepartmentLabel,
   slugifyRedisSegment,
 } from '../src/constants/departments.ts';
+import {
+  evaluatePromoHistoryRetention,
+  getMonitorDateString,
+  shouldRetainPriceHistoryRecord,
+} from '../src/utils/pricePromoMonitor.ts';
 import type {
+  AdRecord,
+  AdStatus,
   AppCollectionName,
   AppEntityRecord,
   AppUsageStats,
   AuthUser,
+  ItemPriceBaseline,
   LookupDataSource,
+  PriceHistoryRecord,
+  PromoHistoryRecord,
   ScanHistoryEntry,
   ShopLookupEntry,
   ShopReportSummary,
@@ -37,7 +47,7 @@ export const APP_COLLECTIONS: readonly AppCollectionName[] = [
   'officers',
 ] as const;
 
-export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+export const SESSION_TTL_SECONDS = 400 * 24 * 60 * 60; // 400 days (sliding, refreshed on session check)
 const MAX_SHOP_RECENT_LOOKUPS = 40;
 const MAX_CONNECTED_DEVICES = 5000;
 const MAX_HISTORY_ITEMS = 15;
@@ -100,6 +110,237 @@ interface StoredShopReport {
 
 let localRedisInstance: FileBackedRedis | null = null;
 let upstashRedisInstance: Redis | null = null;
+let resilientRedisProxy: Redis | null = null;
+let upstashCooldownUntil = 0;
+let lastFailoverLogAt = 0;
+
+const UPSTASH_QUOTA_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour when quota/auth exhausted
+const UPSTASH_TRANSIENT_COOLDOWN_MS = 60 * 1000; // 1 minute for network/transient failures
+
+const REDIS_MUTATING_METHODS = new Set([
+  'set',
+  'del',
+  'expire',
+  'incr',
+  'hset',
+  'hdel',
+  'hincrby',
+  'sadd',
+  'srem',
+  'lpush',
+  'rpush',
+  'lpop',
+  'lrem',
+  'ltrim',
+]);
+
+const REDIS_COMMAND_METHODS = [
+  'get',
+  'set',
+  'del',
+  'exists',
+  'expire',
+  'incr',
+  'hget',
+  'hset',
+  'hdel',
+  'hgetall',
+  'hlen',
+  'hexists',
+  'hincrby',
+  'sadd',
+  'srem',
+  'smembers',
+  'scard',
+  'lpush',
+  'rpush',
+  'lpop',
+  'lrange',
+  'lrem',
+  'ltrim',
+] as const;
+
+function getLocalRedisFallback(): FileBackedRedis {
+  if (!localRedisInstance) {
+    localRedisInstance = new FileBackedRedis();
+  }
+  return localRedisInstance;
+}
+
+function classifyUpstashError(err: unknown): {shouldFailover: boolean; isQuotaOrAuth: boolean} {
+  if (!err || typeof err !== 'object') {
+    const msg = String(err || '').toLowerCase();
+    const isQuota =
+      msg.includes('max requests limit') ||
+      msg.includes('limit exceeded') ||
+      msg.includes('rate limit') ||
+      msg.includes('too many requests');
+    return {shouldFailover: isQuota, isQuotaOrAuth: isQuota};
+  }
+  const e = err as {name?: unknown; message?: unknown; status?: unknown; statusCode?: unknown; cause?: unknown};
+  const name = typeof e.name === 'string' ? e.name.toLowerCase() : '';
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : String(err).toLowerCase();
+  const causeMsg = e.cause instanceof Error ? e.cause.message.toLowerCase() : '';
+  const combined = `${name} ${msg} ${causeMsg}`;
+  const status = Number(e.status ?? e.statusCode ?? 0);
+
+  const isQuotaOrAuth =
+    status === 429 ||
+    status === 401 ||
+    status === 403 ||
+    combined.includes('max requests limit') ||
+    combined.includes('max daily request limit') ||
+    combined.includes('max monthly request limit') ||
+    combined.includes('limit exceeded') ||
+    combined.includes('rate limit') ||
+    combined.includes('too many requests') ||
+    combined.includes('quota') ||
+    combined.includes('wrongpass') ||
+    combined.includes('unauthorized') ||
+    combined.includes('invalid token') ||
+    combined.includes('noperms');
+
+  if (isQuotaOrAuth) {
+    return {shouldFailover: true, isQuotaOrAuth: true};
+  }
+
+  const isTransient =
+    status >= 500 ||
+    name.includes('upstasherror') ||
+    combined.includes('fetch failed') ||
+    combined.includes('econnrefused') ||
+    combined.includes('enotfound') ||
+    combined.includes('etimedout') ||
+    combined.includes('econnreset') ||
+    combined.includes('ehostunreach') ||
+    combined.includes('socket') ||
+    combined.includes('network') ||
+    combined.includes('timeout');
+
+  return {shouldFailover: isTransient, isQuotaOrAuth: false};
+}
+
+function tripUpstashFailover(err: unknown, isQuotaOrAuth: boolean): void {
+  const now = Date.now();
+  const duration = isQuotaOrAuth ? UPSTASH_QUOTA_COOLDOWN_MS : UPSTASH_TRANSIENT_COOLDOWN_MS;
+  upstashCooldownUntil = Math.max(upstashCooldownUntil, now + duration);
+  if (now - lastFailoverLogAt > 60_000) {
+    lastFailoverLogAt = now;
+    const reason = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[Redis] Upstash unavailable (${reason}). Seamlessly using local persistent store (${Math.round(
+        duration / 60_000,
+      )}m cooldown).`,
+    );
+  }
+}
+
+function createResilientRedisProxy(primary: Redis, fallback: FileBackedRedis): Redis {
+  const runMethod = async (method: string, args: unknown[]): Promise<unknown> => {
+    const fallbackFn = (fallback as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[method];
+    const primaryFn = (primary as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[method];
+
+    if (Date.now() < upstashCooldownUntil || typeof primaryFn !== 'function') {
+      return fallbackFn.apply(fallback, args);
+    }
+
+    try {
+      const result = await primaryFn.apply(primary, args);
+      if (REDIS_MUTATING_METHODS.has(method)) {
+        Promise.resolve(fallbackFn.apply(fallback, args)).catch(() => {
+          // Keep fallback warm quietly
+        });
+      }
+      return result;
+    } catch (err) {
+      const {shouldFailover, isQuotaOrAuth} = classifyUpstashError(err);
+      if (!shouldFailover) {
+        throw err;
+      }
+      tripUpstashFailover(err, isQuotaOrAuth);
+      return fallbackFn.apply(fallback, args);
+    }
+  };
+
+  const proxy: Record<string, unknown> = {};
+  for (const method of REDIS_COMMAND_METHODS) {
+    proxy[method] = (...args: unknown[]) => runMethod(method, args);
+  }
+
+  proxy.pipeline = () => {
+    const ops: Array<{method: string; args: unknown[]}> = [];
+    const chain: Record<string, unknown> = {};
+
+    for (const method of REDIS_COMMAND_METHODS) {
+      chain[method] = (...args: unknown[]) => {
+        ops.push({method, args});
+        return chain;
+      };
+    }
+
+    const runPipelineOn = (target: unknown): Promise<unknown[]> => {
+      const pipe = (target as {pipeline: () => Record<string, (...a: unknown[]) => unknown>}).pipeline();
+      for (const op of ops) {
+        const fn = pipe[op.method];
+        if (typeof fn === 'function') {
+          fn.apply(pipe, op.args);
+        }
+      }
+      return (pipe.exec as () => Promise<unknown[]>)();
+    };
+
+    chain.exec = async <T extends unknown[] = unknown[]>(): Promise<T> => {
+      if (ops.length === 0) {
+        return [] as unknown as T;
+      }
+      if (Date.now() < upstashCooldownUntil) {
+        return (await runPipelineOn(fallback)) as T;
+      }
+
+      try {
+        const results = await runPipelineOn(primary);
+        if (Array.isArray(results)) {
+          for (const item of results) {
+            if (item instanceof Error) {
+              const classified = classifyUpstashError(item);
+              if (classified.shouldFailover) {
+                tripUpstashFailover(item, classified.isQuotaOrAuth);
+                return (await runPipelineOn(fallback)) as T;
+              }
+            }
+          }
+        }
+        const hasMutating = ops.some((op) => REDIS_MUTATING_METHODS.has(op.method));
+        if (hasMutating) {
+          const mutatingPipe = fallback.pipeline();
+          for (const op of ops) {
+            if (REDIS_MUTATING_METHODS.has(op.method)) {
+              const fn = (mutatingPipe as unknown as Record<string, (...a: unknown[]) => unknown>)[op.method];
+              if (typeof fn === 'function') {
+                fn.apply(mutatingPipe, op.args);
+              }
+            }
+          }
+          mutatingPipe.exec().catch(() => {
+            // Keep fallback warm quietly
+          });
+        }
+        return results as T;
+      } catch (err) {
+        const {shouldFailover, isQuotaOrAuth} = classifyUpstashError(err);
+        if (!shouldFailover) {
+          throw err;
+        }
+        tripUpstashFailover(err, isQuotaOrAuth);
+        return (await runPipelineOn(fallback)) as T;
+      }
+    };
+
+    return chain;
+  };
+
+  return proxy as unknown as Redis;
+}
 
 export function isUpstashConfigured(): boolean {
   const url = process.env.UPSTASH_REDIS_REST_URL?.trim() || '';
@@ -107,19 +348,27 @@ export function isUpstashConfigured(): boolean {
   return Boolean(url && token);
 }
 
+export function getRedisBackendStatus(): 'upstash-redis' | 'local-redis-fallback' {
+  if (!isUpstashConfigured() || Date.now() < upstashCooldownUntil) {
+    return 'local-redis-fallback';
+  }
+  return 'upstash-redis';
+}
+
 export function getRedis(): Redis {
   const url = process.env.UPSTASH_REDIS_REST_URL?.trim() || '';
   const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim() || '';
+  const fallback = getLocalRedisFallback();
   if (!url || !token) {
-    if (!localRedisInstance) {
-      localRedisInstance = new FileBackedRedis();
-    }
-    return localRedisInstance as unknown as Redis;
+    return fallback as unknown as Redis;
   }
   if (!upstashRedisInstance) {
     upstashRedisInstance = new Redis({url, token});
   }
-  return upstashRedisInstance;
+  if (!resilientRedisProxy) {
+    resilientRedisProxy = createResilientRedisProxy(upstashRedisInstance, fallback);
+  }
+  return resilientRedisProxy;
 }
 
 export function hashPassword(password: string): string {
@@ -750,7 +999,12 @@ export async function getCollectionsSummary(): Promise<Record<AppCollectionName,
 
 // --- Branches ---
 
+let cachedBranchesResult: {branches: string[]; expiresAt: number} | null = null;
+
 export async function listKnownBranches(): Promise<string[]> {
+  if (cachedBranchesResult && Date.now() < cachedBranchesResult.expiresAt) {
+    return [...cachedBranchesResult.branches];
+  }
   const redis = getRedis();
   const stored = await redis.smembers('branches:set');
   const merged = [...DEFAULT_STORE_BRANCHES];
@@ -762,7 +1016,8 @@ export async function listKnownBranches(): Promise<string[]> {
       }
     }
   }
-  return merged;
+  cachedBranchesResult = {branches: merged, expiresAt: Date.now() + 60_000};
+  return [...merged];
 }
 
 export async function registerKnownBranch(branchName: unknown): Promise<string> {
@@ -772,6 +1027,7 @@ export async function registerKnownBranch(branchName: unknown): Promise<string> 
   const canonical =
     branches.find((b) => b.toLowerCase() === clean.toLowerCase()) || clean;
   await getRedis().sadd('branches:set', canonical);
+  cachedBranchesResult = null;
   return canonical;
 }
 
@@ -1047,6 +1303,9 @@ export async function clearScanHistory(
 
 // --- Connected Devices, Usage, Shop Reports & Rate Limiting in Redis ---
 
+const DEVICE_TOUCH_CACHE_TTL_MS = 5 * 60_000;
+const deviceTouchMemory = new Map<string, number>();
+
 export async function recordConnectedDeviceInRedis(
   deviceInfo: {
     id: string;
@@ -1056,14 +1315,25 @@ export async function recordConnectedDeviceInRedis(
   user?: Pick<RedisUserRecord, 'username' | 'storeBranch'>,
 ): Promise<void> {
   if (!deviceInfo) return;
+  const branch = user?.storeBranch ? resolveKnownOrCustomBranch(user.storeBranch) : '';
+  const username = user?.username || '';
+  const touchKey = `${deviceInfo.id}|${username}|${branch}|${deviceInfo.macAddress || ''}`;
+  const lastTouch = deviceTouchMemory.get(touchKey);
+  if (lastTouch && Date.now() - lastTouch < DEVICE_TOUCH_CACHE_TTL_MS) {
+    return;
+  }
+  deviceTouchMemory.set(touchKey, Date.now());
+  if (deviceTouchMemory.size > 1000) {
+    deviceTouchMemory.clear();
+    deviceTouchMemory.set(touchKey, Date.now());
+  }
+
   const redis = getRedis();
   const now = new Date().toISOString();
   const existingRaw = await redis.hget<unknown>('app:devices', deviceInfo.id);
   const existing = safeJsonParse<ConnectedDeviceRecord>(existingRaw);
-  const branch = user?.storeBranch
-    ? resolveKnownOrCustomBranch(user.storeBranch)
-    : existing?.storeBranch;
-  const username = user?.username || existing?.lastUsername;
+  const resolvedBranch = branch || existing?.storeBranch;
+  const resolvedUsername = username || existing?.lastUsername;
 
   if (existing) {
     const prevMs = new Date(existing.lastSeenAt).getTime();
@@ -1081,8 +1351,8 @@ export async function recordConnectedDeviceInRedis(
       macAddress: deviceInfo.macAddress ?? existing.macAddress,
       deviceType: deviceInfo.macAddress ? 'mac' : existing.deviceType,
       lastSeenAt: now,
-      lastUsername: username,
-      storeBranch: branch,
+      lastUsername: resolvedUsername,
+      storeBranch: resolvedBranch,
     };
     await redis.hset('app:devices', {[deviceInfo.id]: JSON.stringify(updated)});
     return;
@@ -1102,8 +1372,8 @@ export async function recordConnectedDeviceInRedis(
     deviceType: deviceInfo.deviceType,
     firstSeenAt: now,
     lastSeenAt: now,
-    lastUsername: username,
-    storeBranch: branch,
+    lastUsername: resolvedUsername,
+    storeBranch: resolvedBranch,
   };
   const pipeline = redis.pipeline();
   pipeline.hset('app:devices', {[deviceInfo.id]: JSON.stringify(created)});
@@ -1565,4 +1835,286 @@ export async function listReceiptDepartmentsFromRedis(): Promise<string[]> {
     ? stored.map((d) => normalizeDepartmentLabel(d)).filter(Boolean)
     : [];
   return mergeDepartmentOptions(DEFAULT_STORE_DEPARTMENTS, normalizedStored);
+}
+
+// --- Price & Promo Monitoring History + Retention (Redis) ---
+
+export async function listPriceHistoryFromRedis(dateFilter?: string): Promise<PriceHistoryRecord[]> {
+  const redis = getRedis();
+  const map = await redis.hgetall<Record<string, unknown>>('catalog:price_history');
+  const out: PriceHistoryRecord[] = [];
+  if (map && typeof map === 'object') {
+    for (const raw of Object.values(map)) {
+      const parsed = safeJsonParse<PriceHistoryRecord>(raw);
+      if (!parsed || !parsed.itemCode || !parsed.dateRecorded) continue;
+      if (dateFilter && parsed.dateRecorded !== dateFilter) continue;
+      out.push(parsed);
+    }
+  }
+  return out.sort(
+    (a, b) =>
+      b.dateRecorded.localeCompare(a.dateRecorded) ||
+      (b.detectedAt || '').localeCompare(a.detectedAt || ''),
+  );
+}
+
+export async function upsertPriceHistoryInRedis(
+  records: PriceHistoryRecord[],
+): Promise<number> {
+  if (records.length === 0) return 0;
+  const payload: Record<string, string> = {};
+  let count = 0;
+  for (const rec of records) {
+    if (!rec?.itemCode || !rec?.dateRecorded) continue;
+    const itemCode = normalizeCode(rec.itemCode);
+    const id = rec.id || `${rec.dateRecorded}::${itemCode}`;
+    const normalized: PriceHistoryRecord = {
+      ...rec,
+      id,
+      itemCode,
+    };
+    payload[id] = JSON.stringify(normalized);
+    count += 1;
+  }
+  if (count > 0) {
+    await getRedis().hset('catalog:price_history', payload);
+  }
+  return count;
+}
+
+export async function listPromoHistoryFromRedis(dateFilter?: string): Promise<PromoHistoryRecord[]> {
+  const redis = getRedis();
+  const map = await redis.hgetall<Record<string, unknown>>('catalog:promo_history');
+  const out: PromoHistoryRecord[] = [];
+  if (map && typeof map === 'object') {
+    for (const raw of Object.values(map)) {
+      const parsed = safeJsonParse<PromoHistoryRecord>(raw);
+      if (!parsed || !parsed.itemCode || !parsed.dateRecorded) continue;
+      if (dateFilter && parsed.dateRecorded !== dateFilter) continue;
+      out.push(parsed);
+    }
+  }
+  return out.sort(
+    (a, b) =>
+      b.dateRecorded.localeCompare(a.dateRecorded) ||
+      (b.detectedAt || '').localeCompare(a.detectedAt || ''),
+  );
+}
+
+export async function upsertPromoHistoryInRedis(
+  records: PromoHistoryRecord[],
+): Promise<number> {
+  if (records.length === 0) return 0;
+  const payload: Record<string, string> = {};
+  let count = 0;
+  for (const rec of records) {
+    if (!rec?.itemCode || !rec?.dateRecorded) continue;
+    const itemCode = normalizeCode(rec.itemCode);
+    const id = rec.id || `${rec.dateRecorded}::${itemCode}`;
+    const normalized: PromoHistoryRecord = {
+      ...rec,
+      id,
+      itemCode,
+    };
+    payload[id] = JSON.stringify(normalized);
+    count += 1;
+  }
+  if (count > 0) {
+    await getRedis().hset('catalog:promo_history', payload);
+  }
+  return count;
+}
+
+export async function getAllItemBaselinesFromRedis(): Promise<Record<string, ItemPriceBaseline>> {
+  const map = await getRedis().hgetall<Record<string, unknown>>('catalog:item_baselines');
+  const out: Record<string, ItemPriceBaseline> = {};
+  if (map && typeof map === 'object') {
+    for (const [k, raw] of Object.entries(map)) {
+      const parsed = safeJsonParse<ItemPriceBaseline>(raw);
+      if (parsed && parsed.itemCode) {
+        out[normalizeCode(parsed.itemCode || k)] = parsed;
+      }
+    }
+  }
+  return out;
+}
+
+export async function saveItemBaselineInRedis(baseline: ItemPriceBaseline): Promise<void> {
+  const code = normalizeCode(baseline.itemCode);
+  if (!code) return;
+  await getRedis().hset('catalog:item_baselines', {
+    [code]: JSON.stringify({...baseline, itemCode: code}),
+  });
+}
+
+export async function restoreItemBaselineInRedis(
+  itemCode: string,
+  previousBaseline: ItemPriceBaseline | null,
+): Promise<void> {
+  const code = normalizeCode(itemCode);
+  if (!code) return;
+  if (previousBaseline) {
+    await getRedis().hset('catalog:item_baselines', {
+      [code]: JSON.stringify({...previousBaseline, itemCode: code}),
+    });
+  } else {
+    await getRedis().hdel('catalog:item_baselines', code);
+  }
+}
+
+export async function runHistoryRetentionInRedis(
+  referenceDate: string = getMonitorDateString(),
+): Promise<{removedPriceCount: number; removedPromoCount: number}> {
+  // Permanent historical audit trail: NEVER delete previous price or promo records.
+  // Only transition expired promotions to Ended status when their end date has passed.
+  const promoRecords = await listPromoHistoryFromRedis();
+  const updatedPromos: PromoHistoryRecord[] = [];
+  for (const rec of promoRecords) {
+    const verdict = evaluatePromoHistoryRetention(rec, referenceDate);
+    if (verdict.updatedRecord) {
+      updatedPromos.push(verdict.updatedRecord);
+    }
+  }
+
+  if (updatedPromos.length > 0) {
+    await upsertPromoHistoryInRedis(updatedPromos);
+  }
+
+  return {removedPriceCount: 0, removedPromoCount: 0};
+}
+
+// --- Application Advertising System (Redis) ---
+
+export function sanitizeAdLinkUrl(raw: unknown): {valid: boolean; url: string} {
+  if (typeof raw !== 'string') {
+    return {valid: true, url: ''};
+  }
+  const trimmed = raw.trim().slice(0, 600);
+  if (!trimmed) {
+    return {valid: true, url: ''};
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return {valid: false, url: ''};
+    }
+    return {valid: true, url: parsed.toString()};
+  } catch {
+    return {valid: false, url: ''};
+  }
+}
+
+let cachedAdsEnabled: {value: boolean; expiresAt: number} | null = null;
+let cachedAllAds: {ads: AdRecord[]; expiresAt: number} | null = null;
+
+function invalidateAdsCache(): void {
+  cachedAdsEnabled = null;
+  cachedAllAds = null;
+}
+
+export async function getAdsGloballyEnabledFromRedis(): Promise<boolean> {
+  if (cachedAdsEnabled && Date.now() < cachedAdsEnabled.expiresAt) {
+    return cachedAdsEnabled.value;
+  }
+  const raw = await getRedis().hget<unknown>('app:settings', 'ads_enabled');
+  const value =
+    raw === null || raw === undefined
+      ? true
+      : typeof raw === 'boolean'
+        ? raw
+        : String(raw).toLowerCase() !== 'false' && String(raw) !== '0';
+  cachedAdsEnabled = {value, expiresAt: Date.now() + 60_000};
+  return value;
+}
+
+export async function setAdsGloballyEnabledInRedis(enabled: boolean): Promise<boolean> {
+  await getRedis().hset('app:settings', {ads_enabled: enabled ? 'true' : 'false'});
+  invalidateAdsCache();
+  return enabled;
+}
+
+export async function listAllAdsFromRedis(): Promise<AdRecord[]> {
+  if (cachedAllAds && Date.now() < cachedAllAds.expiresAt) {
+    return cachedAllAds.ads;
+  }
+  const map = await getRedis().hgetall<Record<string, unknown>>('app:ads');
+  const ads: AdRecord[] = [];
+  if (map && typeof map === 'object') {
+    for (const raw of Object.values(map)) {
+      const parsed = safeJsonParse<AdRecord>(raw);
+      if (parsed && parsed.id && parsed.name) {
+        ads.push({
+          ...parsed,
+          status: parsed.status === 'Inactive' ? 'Inactive' : 'Active',
+        });
+      }
+    }
+  }
+  const sorted = ads.sort((a, b) =>
+    (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt),
+  );
+  cachedAllAds = {ads: sorted, expiresAt: Date.now() + 60_000};
+  return sorted;
+}
+
+export async function listActiveAdsFromRedis(
+  todayStr: string = getMonitorDateString(),
+): Promise<{adsEnabled: boolean; ads: AdRecord[]}> {
+  const [adsEnabled, allAds] = await Promise.all([
+    getAdsGloballyEnabledFromRedis(),
+    listAllAdsFromRedis(),
+  ]);
+  if (!adsEnabled) {
+    return {adsEnabled: false, ads: []};
+  }
+  const active = allAds.filter((ad) => {
+    if (ad.status !== 'Active') return false;
+    if (ad.startDate && ad.startDate > todayStr) return false;
+    if (ad.endDate && ad.endDate < todayStr) return false;
+    return true;
+  });
+  return {adsEnabled: true, ads: active};
+}
+
+export async function saveAdInRedis(
+  input: Partial<AdRecord> & {name: string; updatedBy?: string},
+): Promise<AdRecord> {
+  const redis = getRedis();
+  const id = (input.id || crypto.randomUUID()).trim();
+  const existingRaw = await redis.hget<unknown>('app:ads', id);
+  const existing = safeJsonParse<AdRecord>(existingRaw);
+  const nowIso = new Date().toISOString();
+  const status: AdStatus = input.status === 'Inactive' ? 'Inactive' : 'Active';
+  const cleanLink = sanitizeAdLinkUrl(input.linkUrl ?? existing?.linkUrl ?? '');
+
+  const record: AdRecord = {
+    id,
+    name: input.name.trim().slice(0, 120),
+    code: typeof input.code === 'string' ? input.code.trim().slice(0, 8000) : existing?.code || '',
+    linkUrl: cleanLink.valid ? cleanLink.url : '',
+    status,
+    startDate:
+      typeof input.startDate === 'string'
+        ? input.startDate.trim().slice(0, 10)
+        : existing?.startDate || '',
+    endDate:
+      typeof input.endDate === 'string'
+        ? input.endDate.trim().slice(0, 10)
+        : existing?.endDate || '',
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+    updatedBy: input.updatedBy || existing?.updatedBy,
+  };
+
+  await redis.hset('app:ads', {[id]: JSON.stringify(record)});
+  invalidateAdsCache();
+  return record;
+}
+
+export async function deleteAdInRedis(id: string): Promise<boolean> {
+  const cleanId = id.trim();
+  if (!cleanId) return false;
+  const removed = await getRedis().hdel('app:ads', cleanId);
+  invalidateAdsCache();
+  return removed > 0;
 }
