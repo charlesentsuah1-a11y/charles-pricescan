@@ -973,15 +973,22 @@ export async function exportExpiryRegisterOffline(
     {
       header: 'Sub Group',
       excelWidth: 22,
-      pdfMaxChars: 15,
-      pdfRatio: 10,
+      pdfMaxChars: 14,
+      pdfRatio: 9,
       getValue: (r) => r.subGroup,
+    },
+    {
+      header: 'Item Code',
+      excelWidth: 16,
+      pdfMaxChars: 12,
+      pdfRatio: 8,
+      getValue: (r) => r.itemCode || '',
     },
     {
       header: 'Item Description',
       excelWidth: 44,
-      pdfMaxChars: 30,
-      pdfRatio: 20,
+      pdfMaxChars: 28,
+      pdfRatio: 18,
       getValue: (r) => r.itemName,
     },
     {header: 'Lot No.', excelWidth: 14, pdfMaxChars: 10, pdfRatio: 7, getValue: (r) => r.lotNo},
@@ -1045,8 +1052,8 @@ export async function exportExpiryRegisterOffline(
     totalsRow: {
       0: 'TOTAL',
       1: `${payload.records.length.toLocaleString()} lots`,
-      7: payload.summary.totalQty,
-      9: payload.summary.totalValue,
+      8: payload.summary.totalQty,
+      10: payload.summary.totalValue,
     },
   });
 }

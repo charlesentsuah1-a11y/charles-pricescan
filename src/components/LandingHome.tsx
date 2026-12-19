@@ -159,7 +159,7 @@ export function LandingHome({
               </span>
             </div>
 
-            <p className="hidden line-clamp-2 text-[12px] leading-snug text-[#5C3A16] sm:block md:line-clamp-none md:text-base md:leading-relaxed">
+            <p className="line-clamp-2 text-[12px] leading-snug text-[#5C3A16] md:line-clamp-none md:text-base md:leading-relaxed">
               Record received cartons, quantities, and expiry dates by department.
             </p>
           </div>

@@ -2026,7 +2026,7 @@ export default function App() {
       style={{'--app-text-scale': String(textScale)} as CSSProperties}
       className={
         isViewportLocked
-          ? 'h-screen-safe flex w-full flex-col overflow-hidden bg-[#F6F7F9] text-[#0B1220]'
+          ? 'fixed inset-0 flex h-full w-full flex-col overflow-hidden bg-white text-[#0B1220]'
           : 'min-h-screen-safe flex w-full flex-col overflow-x-clip bg-[#F6F7F9] text-[#0B1220]'
       }
     >

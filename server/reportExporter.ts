@@ -78,6 +78,7 @@ export function buildExpiryCsvBuffer(
       'Department',
       'Group',
       'Sub Group',
+      'Item Code',
       'Item Description',
       'Lot No.',
       'Expiry Date',
@@ -97,6 +98,7 @@ export function buildExpiryCsvBuffer(
         r.department,
         r.group,
         r.subGroup,
+        r.itemCode || '',
         r.itemName,
         r.lotNo,
         r.expiryDate,
@@ -114,6 +116,7 @@ export function buildExpiryCsvBuffer(
     [
       'TOTAL',
       `${records.length.toLocaleString()} lots`,
+      '',
       '',
       '',
       '',
@@ -290,6 +293,7 @@ export function buildExpiryXlsxBuffer(
     'Department',
     'Group',
     'Sub Group',
+    'Item Code',
     'Item Description',
     'Lot No.',
     'Expiry Date',
@@ -316,13 +320,14 @@ export function buildExpiryXlsxBuffer(
         xmlStrCell(2, rowNum, r.department, 0),
         xmlStrCell(3, rowNum, r.group, 0),
         xmlStrCell(4, rowNum, r.subGroup, 0),
-        xmlStrCell(5, rowNum, r.itemName, 0),
-        xmlStrCell(6, rowNum, r.lotNo, 0),
-        xmlStrCell(7, rowNum, r.expiryDate, 0),
-        xmlNumCell(8, rowNum, r.balanceQty, 2),
-        xmlNumCell(9, rowNum, r.price, 2),
-        xmlNumCell(10, rowNum, r.valueOfGoods, 2),
-        xmlStrCell(11, rowNum, status, 0),
+        xmlStrCell(5, rowNum, r.itemCode || '', 0),
+        xmlStrCell(6, rowNum, r.itemName, 0),
+        xmlStrCell(7, rowNum, r.lotNo, 0),
+        xmlStrCell(8, rowNum, r.expiryDate, 0),
+        xmlNumCell(9, rowNum, r.balanceQty, 2),
+        xmlNumCell(10, rowNum, r.price, 2),
+        xmlNumCell(11, rowNum, r.valueOfGoods, 2),
+        xmlStrCell(12, rowNum, status, 0),
       ].join('')}</row>`,
     );
   }
@@ -333,8 +338,8 @@ export function buildExpiryXlsxBuffer(
     `<row r="${totalRowNum}">${[
       xmlStrCell(0, totalRowNum, 'TOTAL', 3),
       xmlStrCell(1, totalRowNum, `${records.length.toLocaleString()} lots`, 3),
-      xmlNumCell(8, totalRowNum, meta.summary.totalQty, 5),
-      xmlNumCell(10, totalRowNum, meta.summary.totalValue, 5),
+      xmlNumCell(9, totalRowNum, meta.summary.totalQty, 5),
+      xmlNumCell(11, totalRowNum, meta.summary.totalValue, 5),
     ].join('')}</row>`,
   );
 
@@ -352,16 +357,17 @@ export function buildExpiryXlsxBuffer(
     <col min="3" max="3" width="20" customWidth="1"/>
     <col min="4" max="4" width="22" customWidth="1"/>
     <col min="5" max="5" width="22" customWidth="1"/>
-    <col min="6" max="6" width="44" customWidth="1"/>
-    <col min="7" max="7" width="14" customWidth="1"/>
+    <col min="6" max="6" width="16" customWidth="1"/>
+    <col min="7" max="7" width="44" customWidth="1"/>
     <col min="8" max="8" width="14" customWidth="1"/>
     <col min="9" max="9" width="14" customWidth="1"/>
     <col min="10" max="10" width="14" customWidth="1"/>
-    <col min="11" max="11" width="18" customWidth="1"/>
-    <col min="12" max="12" width="20" customWidth="1"/>
+    <col min="11" max="11" width="14" customWidth="1"/>
+    <col min="12" max="12" width="18" customWidth="1"/>
+    <col min="13" max="13" width="20" customWidth="1"/>
   </cols>
   <sheetData>${rows.join('')}</sheetData>
-  <autoFilter ref="A5:L${Math.max(5, lastRow)}"/>
+  <autoFilter ref="A5:M${Math.max(5, lastRow)}"/>
 </worksheet>`;
 
   const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -457,6 +463,7 @@ export function buildExpiryXlsBuffer(
     'Department',
     'Group',
     'Sub Group',
+    'Item Code',
     'Item Description',
     'Lot No.',
     'Expiry Date',
@@ -481,6 +488,7 @@ export function buildExpiryXlsBuffer(
         `<Cell><Data ss:Type="String">${escapeXml(r.department)}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.group)}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.subGroup)}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(r.itemCode || '')}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.itemName)}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.lotNo)}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.expiryDate)}</Data></Cell>`,
@@ -496,12 +504,12 @@ export function buildExpiryXlsBuffer(
     `<Row>${[
       '<Cell ss:Index="1" ss:StyleID="TotalLabel"><Data ss:Type="String">TOTAL</Data></Cell>',
       `<Cell ss:Index="2" ss:StyleID="TotalLabel"><Data ss:Type="String">${escapeXml(`${records.length.toLocaleString()} lots`)}</Data></Cell>`,
-      `<Cell ss:Index="9" ss:StyleID="TotalNum"><Data ss:Type="Number">${Number.isFinite(meta.summary.totalQty) ? meta.summary.totalQty : 0}</Data></Cell>`,
-      `<Cell ss:Index="11" ss:StyleID="TotalNum"><Data ss:Type="Number">${Number.isFinite(meta.summary.totalValue) ? meta.summary.totalValue : 0}</Data></Cell>`,
+      `<Cell ss:Index="10" ss:StyleID="TotalNum"><Data ss:Type="Number">${Number.isFinite(meta.summary.totalQty) ? meta.summary.totalQty : 0}</Data></Cell>`,
+      `<Cell ss:Index="12" ss:StyleID="TotalNum"><Data ss:Type="Number">${Number.isFinite(meta.summary.totalValue) ? meta.summary.totalValue : 0}</Data></Cell>`,
     ].join('')}</Row>`,
   );
 
-  const widths = [116, 162, 116, 128, 128, 255, 81, 81, 81, 81, 104, 116];
+  const widths = [116, 162, 116, 128, 128, 92, 255, 81, 81, 81, 81, 104, 116];
   const colsXml = widths.map((w) => `<Column ss:Width="${w}"/>`).join('');
 
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -562,6 +570,7 @@ export function buildExpiryOdsBuffer(
     'Department',
     'Group',
     'Sub Group',
+    'Item Code',
     'Item Description',
     'Lot No.',
     'Expiry Date',
@@ -584,6 +593,7 @@ export function buildExpiryOdsBuffer(
         odsStrCell(r.department),
         odsStrCell(r.group),
         odsStrCell(r.subGroup),
+        odsStrCell(r.itemCode || ''),
         odsStrCell(r.itemName),
         odsStrCell(r.lotNo),
         odsStrCell(r.expiryDate),
@@ -605,6 +615,7 @@ export function buildExpiryOdsBuffer(
       '<table:table-cell/>',
       '<table:table-cell/>',
       '<table:table-cell/>',
+      '<table:table-cell/>',
       odsNumCell(meta.summary.totalQty, 'ceTotal'),
       '<table:table-cell/>',
       odsNumCell(meta.summary.totalValue, 'ceTotal'),
@@ -612,7 +623,7 @@ export function buildExpiryOdsBuffer(
     ].join('')}</table:table-row>`,
   );
 
-  const colWidthsCm = [4.4, 6.1, 4.4, 4.8, 4.8, 9.6, 3.0, 3.0, 3.0, 3.0, 3.9, 4.4];
+  const colWidthsCm = [4.4, 6.1, 4.4, 4.8, 4.8, 3.4, 9.6, 3.0, 3.0, 3.0, 3.0, 3.9, 4.4];
   const colAutoStyles = colWidthsCm
     .map(
       (w, idx) =>
@@ -770,16 +781,17 @@ export function buildExpiryPdfBuffer(
 
     // Column layout (total width = 794)
     const cols = [
-      {label: 'Store', x: marginX + 4, max: 14},
-      {label: 'Zone', x: marginX + 76, max: 20},
-      {label: 'Dept', x: marginX + 178, max: 14},
-      {label: 'Group / Sub Group', x: marginX + 248, max: 22},
-      {label: 'Item Description', x: marginX + 358, max: 35},
-      {label: 'Lot No.', x: marginX + 540, max: 10},
-      {label: 'Qty', x: marginX + 592, max: 9},
-      {label: 'Value (GHS)', x: marginX + 638, max: 11},
-      {label: 'Expiry', x: marginX + 698, max: 10},
-      {label: 'Status', x: marginX + 748, max: 15},
+      {label: 'Store', x: marginX + 4, max: 11},
+      {label: 'Zone', x: marginX + 64, max: 16},
+      {label: 'Dept', x: marginX + 144, max: 11},
+      {label: 'Group / Sub', x: marginX + 202, max: 18},
+      {label: 'Item Code', x: marginX + 296, max: 12},
+      {label: 'Item Description', x: marginX + 354, max: 32},
+      {label: 'Lot No.', x: marginX + 518, max: 9},
+      {label: 'Qty', x: marginX + 566, max: 8},
+      {label: 'Value (GHS)', x: marginX + 610, max: 11},
+      {label: 'Expiry', x: marginX + 668, max: 10},
+      {label: 'Status', x: marginX + 722, max: 14},
     ];
 
     // Table Header Bar
@@ -812,6 +824,7 @@ export function buildExpiryPdfBuffer(
           rec.zone,
           rec.department,
           `${rec.group} / ${rec.subGroup}`,
+          rec.itemCode || '',
           rec.itemName,
           rec.lotNo,
           rec.balanceQty.toFixed(2),
@@ -821,8 +834,8 @@ export function buildExpiryPdfBuffer(
         ];
 
         for (let ci = 0; ci < cols.length; ci += 1) {
-          const color = ci === 9 ? statusColor : '0.08 0.11 0.16';
-          const font = ci === 4 || ci === 9 ? 'F2' : 'F1';
+          const color = ci === 10 ? statusColor : '0.08 0.11 0.16';
+          const font = ci === 5 || ci === 10 ? 'F2' : 'F1';
           cmds.push(
             pdfTextOp(
               font,
@@ -845,8 +858,8 @@ export function buildExpiryPdfBuffer(
       cmds.push(`0.043 0.071 0.125 RG 0.8 w ${marginX} ${totalY + 12} m ${pageWidth - marginX} ${totalY + 12} l S`);
       cmds.push(pdfTextOp('F2', 7.2, cols[0].x, totalY, '0.043 0.071 0.125', 'TOTAL'));
       cmds.push(pdfTextOp('F2', 7.2, cols[1].x, totalY, '0.043 0.071 0.125', pdfSafeText(`${records.length.toLocaleString()} lots`, cols[1].max)));
-      cmds.push(pdfTextOp('F2', 7.2, cols[6].x, totalY, '0.043 0.071 0.125', pdfSafeText(meta.summary.totalQty.toFixed(2), cols[6].max)));
-      cmds.push(pdfTextOp('F2', 7.2, cols[7].x, totalY, '0.043 0.071 0.125', pdfSafeText(meta.summary.totalValue.toFixed(2), cols[7].max)));
+      cmds.push(pdfTextOp('F2', 7.2, cols[7].x, totalY, '0.043 0.071 0.125', pdfSafeText(meta.summary.totalQty.toFixed(2), cols[7].max)));
+      cmds.push(pdfTextOp('F2', 7.2, cols[8].x, totalY, '0.043 0.071 0.125', pdfSafeText(meta.summary.totalValue.toFixed(2), cols[8].max)));
     }
 
     // Footer
