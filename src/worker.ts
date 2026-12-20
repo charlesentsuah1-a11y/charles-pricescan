@@ -515,6 +515,18 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       );
     }
 
+    if (!user.password_hash.startsWith('pbkdf2:')) {
+      const upgradedHash = await hashPasswordWorker(password).catch(() => null);
+      if (upgradedHash) {
+        await db
+          .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+          .bind(upgradedHash, new Date().toISOString(), user.id)
+          .run()
+          .catch(() => {});
+        user.password_hash = upgradedHash;
+      }
+    }
+
     if (user.status === 'suspended' || user.status === 'rejected') {
       return jsonResponse(
         request,
@@ -1798,6 +1810,134 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       mappings,
       totalBarcodes,
       checkedAt: new Date().toISOString(),
+    });
+  }
+
+  if (pathname === '/api/catalog/offline-bundle' && request.method === 'GET') {
+    const [prodRes, cmpRes, phRes, prhRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT p.item_code, p.barcode, p.barcodes_json, p.item_name, p.department, p.pack_size, p.type, p.updated_at,
+                  pr.selling_price, pr.promo_price, pr.promo_start_date, pr.promo_end_date, pr.wh_qty, pr.shop_qty, pr.sales_qty, pr.grn_date, pr.pen_po
+           FROM products p
+           LEFT JOIN prices pr ON upper(pr.item_code) = upper(p.item_code)
+           LIMIT 20000`,
+        )
+        .all<Record<string, unknown>>(),
+      db
+        .prepare('SELECT * FROM price_comparisons ORDER BY checked_at DESC LIMIT 2000')
+        .all<Record<string, unknown>>(),
+      db
+        .prepare('SELECT * FROM price_history ORDER BY detected_at DESC LIMIT 2000')
+        .all<Record<string, unknown>>(),
+      db
+        .prepare('SELECT * FROM promo_history ORDER BY detected_at DESC LIMIT 2000')
+        .all<Record<string, unknown>>(),
+    ]);
+
+    const items = (prodRes.results || []).map((row) => {
+      let barcodes: string[] | undefined;
+      if (row.barcodes_json) {
+        try {
+          const parsed = JSON.parse(String(row.barcodes_json));
+          if (Array.isArray(parsed)) barcodes = parsed.filter((b): b is string => typeof b === 'string');
+        } catch {
+          barcodes = undefined;
+        }
+      }
+      return {
+        itemCode: String(row.item_code || ''),
+        itemName: String(row.item_name || ''),
+        barcode: row.barcode ? String(row.barcode) : undefined,
+        barcodes,
+        department: String(row.department || ''),
+        packSize: String(row.pack_size || ''),
+        type: String(row.type || ''),
+        sellingPrice: String(row.selling_price || ''),
+        promoPrice: String(row.promo_price || ''),
+        promoStartDate: row.promo_start_date ? String(row.promo_start_date) : '',
+        promoEndDate: row.promo_end_date ? String(row.promo_end_date) : '',
+        wh: String(row.wh_qty || '0'),
+        shop: String(row.shop_qty || '0'),
+        sales: String(row.sales_qty || '0'),
+        grnDate: String(row.grn_date || ''),
+        penPo: String(row.pen_po || '0'),
+        updatedAt: String(row.updated_at || new Date().toISOString()),
+        origin: 'live' as const,
+      };
+    });
+
+    const priceComparisons = (cmpRes.results || []).map((row) => {
+      let categories: string[] = [];
+      try {
+        const parsed = JSON.parse(String(row.categories_json || '[]'));
+        if (Array.isArray(parsed)) categories = parsed;
+      } catch {
+        categories = [];
+      }
+      return {
+        id: String(row.id || ''),
+        reportDate: String(row.report_date || ''),
+        itemCode: String(row.item_code || ''),
+        barcode: String(row.barcode || ''),
+        itemName: String(row.item_name || ''),
+        department: String(row.department || ''),
+        dbSellingPrice: Number(row.db_selling_price || 0),
+        dbPromoPrice: Number(row.db_promo_price || 0),
+        liveSellingPrice: Number(row.live_selling_price || 0),
+        livePromoPrice: Number(row.live_promo_price || 0),
+        priceDiff: Number(row.price_diff || 0),
+        priceDiffPct: row.price_diff_pct === null ? null : Number(row.price_diff_pct),
+        promoDiff: Number(row.promo_diff || 0),
+        promoDiffPct: row.promo_diff_pct === null ? null : Number(row.promo_diff_pct),
+        hasPriceChange: Boolean(row.has_price_change),
+        hasPromoChange: Boolean(row.has_promo_change),
+        isNewPromo: Boolean(row.is_new_promo),
+        isEndedPromo: Boolean(row.is_ended_promo),
+        categories,
+        checkedAt: String(row.checked_at || ''),
+      };
+    });
+
+    const priceHistory = (phRes.results || []).map((row) => ({
+      id: String(row.id || ''),
+      dateRecorded: String(row.date_recorded || ''),
+      itemCode: String(row.item_code || ''),
+      barcode: String(row.barcode || ''),
+      itemName: String(row.item_name || ''),
+      department: String(row.department || ''),
+      previousPrice: Number(row.previous_price || 0),
+      newPrice: Number(row.new_price || 0),
+      priceDiff: Number(row.price_diff || 0),
+      priceDiffPct: row.price_diff_pct === null ? null : Number(row.price_diff_pct),
+      changeType: String(row.change_type || 'increase'),
+      detectedAt: String(row.detected_at || ''),
+    }));
+
+    const promoHistory = (prhRes.results || []).map((row) => ({
+      id: String(row.id || ''),
+      dateRecorded: String(row.date_recorded || ''),
+      itemCode: String(row.item_code || ''),
+      barcode: String(row.barcode || ''),
+      itemName: String(row.item_name || ''),
+      department: String(row.department || ''),
+      normalPrice: Number(row.normal_price || 0),
+      promoPrice: Number(row.promo_price || 0),
+      promoStartDate: String(row.promo_start_date || ''),
+      promoEndDate: String(row.promo_end_date || ''),
+      promoStatus: String(row.promo_status || 'Active'),
+      changeReason: String(row.change_reason || 'new_promo'),
+      endedDate: String(row.ended_date || ''),
+      detectedAt: String(row.detected_at || ''),
+    }));
+
+    return jsonResponse(request, {
+      ok: true,
+      checkedAt: new Date().toISOString(),
+      items,
+      priceComparisons,
+      priceHistory,
+      promoHistory,
     });
   }
 

@@ -299,6 +299,20 @@ export async function hashPasswordWorker(password: string): Promise<string> {
 
 export async function verifyPasswordWorker(password: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split(':');
+  if (parts.length === 2) {
+    const [salt, expectedHex] = parts;
+    if (!salt || !expectedHex || !/^[0-9a-f]+$/i.test(expectedHex)) {
+      return false;
+    }
+    try {
+      const {scryptSync} = await import('node:crypto');
+      const derived = scryptSync(password, salt, 64);
+      const derivedHex = bytesToHex(new Uint8Array(derived));
+      return constantTimeEqual(derivedHex, expectedHex.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
   if (parts.length !== 3 || parts[0] !== 'pbkdf2') {
     return false;
   }

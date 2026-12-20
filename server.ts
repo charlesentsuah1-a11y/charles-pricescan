@@ -2986,6 +2986,118 @@ export async function createExpressApp(options?: {
     }
   });
 
+  app.get('/api/catalog/offline-bundle', requireApprovedUser, async (_req, res, next) => {
+    try {
+      const [products, {mappings}, baselines, priceHistory, promoHistory] = await Promise.all([
+        listCollectionItems('products').catch(() => []),
+        getAllBarcodeMappingsFromRedis().catch(() => ({mappings: {} as Record<string, string[]>, totalBarcodes: 0})),
+        getAllItemBaselinesFromRedis().catch(() => ({})),
+        listPriceHistoryFromRedis().catch(() => [] as PriceHistoryRecord[]),
+        listPromoHistoryFromRedis().catch(() => [] as PromoHistoryRecord[]),
+      ]);
+
+      const redis = getRedis();
+      const cmpMap = await redis
+        .hgetall<Record<string, unknown>>('d1:price_comparisons')
+        .catch(() => null);
+      const priceComparisons: PriceComparisonRecord[] = [];
+      if (cmpMap && typeof cmpMap === 'object') {
+        for (const raw of Object.values(cmpMap)) {
+          if (!raw) continue;
+          try {
+            const parsed =
+              typeof raw === 'string'
+                ? (JSON.parse(raw) as PriceComparisonRecord)
+                : (raw as PriceComparisonRecord);
+            if (parsed?.id && parsed?.itemCode) {
+              priceComparisons.push(parsed);
+            }
+          } catch {
+            // Skip malformed entry
+          }
+        }
+      }
+
+      const itemsByCode = new Map<string, CatalogItem>();
+      const pushOrMerge = (codeRaw: string, partial: Partial<CatalogItem>) => {
+        const code = normalizeCode(codeRaw);
+        if (!code) return;
+        const existing = itemsByCode.get(code);
+        const mergedBarcodes = mergeDistinctBarcodes(
+          code,
+          existing?.barcode,
+          existing?.barcodes,
+          partial.barcode,
+          partial.barcodes,
+          mappings[code],
+        );
+        itemsByCode.set(code, {
+          itemCode: code,
+          itemName: partial.itemName || existing?.itemName || code,
+          department: partial.department || existing?.department || '',
+          sellingPrice: partial.sellingPrice || existing?.sellingPrice || '',
+          promoPrice: partial.promoPrice ?? existing?.promoPrice ?? '',
+          promoStartDate: partial.promoStartDate ?? existing?.promoStartDate ?? '',
+          promoEndDate: partial.promoEndDate ?? existing?.promoEndDate ?? '',
+          packSize: partial.packSize || existing?.packSize || '',
+          type: partial.type || existing?.type || '',
+          grnDate: partial.grnDate || existing?.grnDate || '',
+          penPo: partial.penPo || existing?.penPo || '0',
+          wh: partial.wh || existing?.wh || '0',
+          shop: partial.shop || existing?.shop || '0',
+          sales: partial.sales || existing?.sales || '0',
+          barcode: mergedBarcodes[0],
+          barcodes: mergedBarcodes.length > 0 ? mergedBarcodes : undefined,
+          updatedAt: partial.updatedAt || existing?.updatedAt || new Date().toISOString(),
+          origin: 'live',
+        });
+      };
+
+      for (const p of products) {
+        const code = normalizeCode(p.code || p.id || '');
+        if (!code) continue;
+        pushOrMerge(code, {
+          itemName: p.name || p.title || code,
+          department: p.category || '',
+          sellingPrice: typeof p.price === 'number' && p.price > 0 ? p.price.toFixed(2) : '',
+          shop: typeof p.quantity === 'number' ? String(p.quantity) : '0',
+          barcode: p.barcode,
+          barcodes: Array.isArray(p.barcodes) ? p.barcodes : undefined,
+          updatedAt: p.updatedAt,
+        });
+      }
+
+      for (const [rawCode, baseline] of Object.entries(baselines)) {
+        const code = normalizeCode(baseline?.itemCode || rawCode);
+        if (!code || !baseline) continue;
+        pushOrMerge(code, {
+          sellingPrice:
+            typeof baseline.sellingPrice === 'number' && baseline.sellingPrice > 0
+              ? baseline.sellingPrice.toFixed(2)
+              : undefined,
+          promoPrice:
+            typeof baseline.promoPrice === 'number' && baseline.promoPrice > 0
+              ? baseline.promoPrice.toFixed(2)
+              : '',
+          promoStartDate: baseline.promoStartDate || '',
+          promoEndDate: baseline.promoEndDate || '',
+          updatedAt: baseline.updatedAt,
+        });
+      }
+
+      res.json({
+        ok: true,
+        checkedAt: new Date().toISOString(),
+        items: Array.from(itemsByCode.values()),
+        priceComparisons,
+        priceHistory,
+        promoHistory,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.post(
     '/api/catalog/sync-barcodes',
     requireApprovedUser,

@@ -107,6 +107,7 @@ import {
   syncBarcodesSnapshot,
   syncDailyHistoryFromServer,
   syncExpiryRegisterSnapshot,
+  syncOfflineBundleFromServer,
   syncPendingD1Scans,
   syncPendingStockReceipts,
   triggerServerDailySync,
@@ -1220,6 +1221,7 @@ export default function App() {
         if (navigator.onLine && authTokenRef.current) {
           await syncAppUsageWithServer(true);
           await syncBarcodesSnapshot();
+          await syncOfflineBundleFromServer();
           const expirySummary = await fetchExpiryRegisterSummary(true).catch(() => null);
           if (expirySummary?.available && !expirySummary.syncedOffline) {
             void syncExpiryRegisterSnapshot().then((res) => {

@@ -1582,6 +1582,156 @@ export async function syncBarcodesSnapshot(): Promise<number> {
   }
 }
 
+export async function syncOfflineBundleFromServer(): Promise<{
+  itemsSynced: number;
+  comparisonsSynced: number;
+  priceHistorySynced: number;
+  promoHistorySynced: number;
+}> {
+  const empty = {
+    itemsSynced: 0,
+    comparisonsSynced: 0,
+    priceHistorySynced: 0,
+    promoHistorySynced: 0,
+  };
+  if (!authTokenGetter() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return empty;
+  }
+  try {
+    await ensureCatalogSeeded();
+    const res = await authedFetch('/api/catalog/offline-bundle', {
+      skipUnauthorizedRedirect: true,
+    });
+    if (!res.ok) {
+      return empty;
+    }
+    const payload = (await res.json()) as {
+      items?: CatalogItem[];
+      priceComparisons?: PriceComparisonRecord[];
+      priceHistory?: PriceHistoryRecord[];
+      promoHistory?: PromoHistoryRecord[];
+    };
+    const db = await openDatabase();
+    const nowIso = new Date().toISOString();
+    let itemsSynced = 0;
+    let comparisonsSynced = 0;
+    let priceHistorySynced = 0;
+    let promoHistorySynced = 0;
+
+    if (Array.isArray(payload.items) && payload.items.length > 0) {
+      const readTx = db.transaction(STORE_ITEMS, 'readonly');
+      const existingAll = (await idbRequest(
+        readTx.objectStore(STORE_ITEMS).getAll(),
+      )) as StoredItemRecord[];
+      const existingMap = new Map(existingAll.map((r) => [r.itemCode, r]));
+
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([STORE_ITEMS, STORE_ALIASES], 'readwrite');
+        const itemStore = tx.objectStore(STORE_ITEMS);
+        const aliasStore = tx.objectStore(STORE_ALIASES);
+        for (const incoming of payload.items!) {
+          const code = normalizeCode(incoming?.itemCode || '');
+          if (!code) continue;
+          const prev = existingMap.get(code);
+          const mergedBarcodes = mergeBarcodes(
+            code,
+            prev?.barcode,
+            prev?.barcodes,
+            incoming.barcode,
+            incoming.barcodes,
+          );
+          const nextRec: StoredItemRecord = {
+            itemCode: code,
+            itemName: incoming.itemName || prev?.itemName || code,
+            department: incoming.department || prev?.department || '',
+            sellingPrice: incoming.sellingPrice || prev?.sellingPrice || '',
+            promoPrice: incoming.promoPrice ?? prev?.promoPrice ?? '',
+            promoStartDate: incoming.promoStartDate ?? prev?.promoStartDate ?? '',
+            promoEndDate: incoming.promoEndDate ?? prev?.promoEndDate ?? '',
+            packSize: incoming.packSize || prev?.packSize || '',
+            type: incoming.type || prev?.type || '',
+            grnDate: incoming.grnDate || prev?.grnDate || '',
+            penPo: incoming.penPo || prev?.penPo || '0',
+            wh: incoming.wh || prev?.wh || '0',
+            shop: incoming.shop || prev?.shop || '0',
+            sales: incoming.sales || prev?.sales || '0',
+            barcode: mergedBarcodes.barcode,
+            barcodes: mergedBarcodes.barcodes,
+            updatedAt: incoming.updatedAt || nowIso,
+            origin: 'live',
+          };
+          itemStore.put(nextRec);
+          writeAliasesForItem(aliasStore, code, nextRec.barcodes);
+          itemsSynced += 1;
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    if (
+      Array.isArray(payload.priceComparisons) &&
+      payload.priceComparisons.length > 0 &&
+      db.objectStoreNames.contains(STORE_PRICE_COMPARISONS)
+    ) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_PRICE_COMPARISONS, 'readwrite');
+        const store = tx.objectStore(STORE_PRICE_COMPARISONS);
+        for (const rec of payload.priceComparisons!) {
+          if (rec?.id && rec?.itemCode) {
+            store.put(rec);
+            comparisonsSynced += 1;
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    if (
+      Array.isArray(payload.priceHistory) &&
+      payload.priceHistory.length > 0 &&
+      db.objectStoreNames.contains(STORE_PRICE_HISTORY)
+    ) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_PRICE_HISTORY, 'readwrite');
+        const store = tx.objectStore(STORE_PRICE_HISTORY);
+        for (const rec of payload.priceHistory!) {
+          if (rec?.id && rec?.itemCode) {
+            store.put(rec);
+            priceHistorySynced += 1;
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    if (
+      Array.isArray(payload.promoHistory) &&
+      payload.promoHistory.length > 0 &&
+      db.objectStoreNames.contains(STORE_PROMO_HISTORY)
+    ) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_PROMO_HISTORY, 'readwrite');
+        const store = tx.objectStore(STORE_PROMO_HISTORY);
+        for (const rec of payload.promoHistory!) {
+          if (rec?.id && rec?.itemCode) {
+            store.put(rec);
+            promoHistorySynced += 1;
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    return {itemsSynced, comparisonsSynced, priceHistorySynced, promoHistorySynced};
+  } catch {
+    return empty;
+  }
+}
+
 export async function lookupItemSmart(
   rawCode: string,
   isOnline: boolean,

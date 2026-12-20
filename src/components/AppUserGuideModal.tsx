@@ -67,8 +67,8 @@ const GUIDE_STEPS: GuideStep[] = [
     summary:
       'The home menu uses three clear colour shades so you can jump straight to the task you need.',
     bullets: [
-      'Blue Tile — Stock Details: Check selling prices, promo prices, and shop/warehouse stock.',
-      'Amber Tile — Stock Receipt & Expiry date: Record deliveries and monitor Next 7 days / Next 14 days alerts.',
+      'Red Tile — Stock Details: Check selling prices, promo prices, and shop/warehouse stock.',
+      'Gold Tile — Stock Receipt & Expiry date: Record deliveries and monitor Next 7 days / Next 14 days alerts.',
       'Green Tile — Generate Report: Filter all 83,000+ expiry register lots and export PDF, Excel, or CSV.',
     ],
   },
