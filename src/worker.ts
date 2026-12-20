@@ -1016,17 +1016,32 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       });
     }
 
-    const row = await db
-      .prepare(
-        `SELECT p.item_code, p.barcode, p.barcodes_json, p.item_name, p.department, p.pack_size, p.type,
-                pr.selling_price, pr.promo_price, pr.promo_start_date, pr.promo_end_date, pr.wh_qty, pr.shop_qty, pr.sales_qty, pr.grn_date, pr.pen_po
-         FROM products p
-         LEFT JOIN prices pr ON upper(pr.item_code) = upper(p.item_code)
-         WHERE upper(p.item_code) = ? OR upper(p.barcode) = ? OR p.barcodes_json LIKE ?
-         LIMIT 1`,
-      )
-      .bind(code, code, `%${code}%`)
-      .first<Record<string, unknown>>();
+    const d1Candidates = [code];
+    const strippedCode = code.replace(/^0+/, '');
+    if (strippedCode && !d1Candidates.includes(strippedCode)) {
+      d1Candidates.push(strippedCode);
+    }
+    if (/^\d{12}$/.test(code)) {
+      d1Candidates.push(`0${code}`);
+    } else if (/^0\d{12}$/.test(code)) {
+      d1Candidates.push(code.slice(1));
+    }
+
+    let row: Record<string, unknown> | null = null;
+    for (const candidate of d1Candidates) {
+      row = await db
+        .prepare(
+          `SELECT p.item_code, p.barcode, p.barcodes_json, p.item_name, p.department, p.pack_size, p.type,
+                  pr.selling_price, pr.promo_price, pr.promo_start_date, pr.promo_end_date, pr.wh_qty, pr.shop_qty, pr.sales_qty, pr.grn_date, pr.pen_po
+           FROM products p
+           LEFT JOIN prices pr ON upper(pr.item_code) = upper(p.item_code)
+           WHERE upper(p.item_code) = ? OR upper(p.barcode) = ? OR p.barcodes_json LIKE ?
+           LIMIT 1`,
+        )
+        .bind(candidate, candidate, `%${candidate}%`)
+        .first<Record<string, unknown>>();
+      if (row) break;
+    }
 
     if (row) {
       const dbItemCode = String(row.item_code || code);
@@ -1056,7 +1071,12 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         queryCode: code,
         sourceUrl: 'Demaadi D1 Catalog',
         dataSource: 'database',
+        upstreamStatus: liveResult.upstreamStatus,
         checkedAt,
+        message:
+          liveResult.status === 'upstream_error'
+            ? 'Live catalog unavailable — served from local database.'
+            : 'Served from local database.',
         item: {
           itemCode: dbItemCode,
           itemName: String(row.item_name || ''),
@@ -1084,7 +1104,10 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       sourceUrl: 'Company Live Catalog',
       upstreamStatus: liveResult.upstreamStatus,
       checkedAt,
-      message: liveResult.message || 'Item not found in live or D1 catalog.',
+      message:
+        liveResult.status === 'upstream_error'
+          ? 'Live catalog unavailable right now and item was not found in the local database.'
+          : liveResult.message || 'Item not found in live or local database.',
     });
   }
 

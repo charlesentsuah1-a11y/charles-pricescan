@@ -79,8 +79,16 @@ export function PriceDisplayCard({
     setAssignBusyCode(null);
   }, [item?.itemCode, result?.queryCode, result?.status]);
 
+  const isSessionVerifyError =
+    result?.status === 'upstream_error' &&
+    (result.upstreamStatus === 401 || result.upstreamStatus === 403);
+  const canAssignBarcode =
+    (result?.status === 'not_found' ||
+      (result?.status === 'upstream_error' && !isSessionVerifyError)) &&
+    Boolean(onAssignBarcodeToItem);
+
   useEffect(() => {
-    if (result?.status !== 'not_found') {
+    if (!canAssignBarcode) {
       return;
     }
     const clean = assignQuery.trim();
@@ -114,13 +122,14 @@ export function PriceDisplayCard({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [assignQuery, result?.status]);
+  }, [assignQuery, canAssignBarcode]);
 
-  let descriptionMeta = isOnline ? 'Live Server · Ready' : 'Offline DB · Ready';
+  let descriptionMeta = isOnline ? 'Live Server · Ready' : 'Local DB · Ready';
   let descriptionTitle = 'READY FOR SCAN OR LOOKUP';
+  let statusHelperNote = '';
 
   if (isLoading) {
-    descriptionMeta = isOnline ? 'Querying · Live' : 'Checking · Offline DB';
+    descriptionMeta = isOnline ? 'Querying · Live / Local DB' : 'Checking · Local DB';
     descriptionTitle = `LOOKING UP ${barcode || 'ITEM'}...`;
   } else if (result?.status === 'found' && item) {
     const liveSuffix =
@@ -134,14 +143,32 @@ export function PriceDisplayCard({
     const metaParts = [item.department, item.packSize, sourceLabel].filter(Boolean);
     descriptionMeta = metaParts.join(' · ');
     descriptionTitle = item.itemName || 'UNNAMED CATALOG ITEM';
+    if (
+      result.dataSource !== 'live' &&
+      result.message &&
+      /unavailable|unreachable|timed out/i.test(result.message)
+    ) {
+      statusHelperNote = result.message;
+    }
   } else if (result?.status === 'not_found') {
-    descriptionMeta = isOnline ? 'Not Found · Live & DB' : 'Not Found · Offline DB';
+    descriptionMeta = isOnline ? 'Not Found · Live & Local DB' : 'Not Found · Local DB';
     descriptionTitle = 'ITEM NOT FOUND IN CATALOG';
   } else if (result?.status === 'upstream_error') {
-    descriptionMeta = result.upstreamStatus
-      ? `Live Server · HTTP ${result.upstreamStatus}`
-      : 'Live Server · Offline';
-    descriptionTitle = 'LIVE SERVER UNAVAILABLE';
+    if (isSessionVerifyError) {
+      descriptionMeta = `Session · HTTP ${result.upstreamStatus}`;
+      descriptionTitle = 'SESSION VERIFICATION REQUIRED';
+      statusHelperNote = result.message || 'Please refresh or sign in again to check live prices.';
+    } else {
+      descriptionMeta = isOnline
+        ? result.upstreamStatus
+          ? `Local DB Checked · HTTP ${result.upstreamStatus}`
+          : 'Live Unavailable · Local DB'
+        : 'Offline DB · Checked';
+      descriptionTitle = 'NOT FOUND IN LOCAL DB';
+      statusHelperNote =
+        result.message ||
+        'Live catalog is temporarily unavailable. Local database was checked — search below to link this barcode or retry.';
+    }
   }
 
   const displayedCode = item?.itemCode || result?.queryCode || barcode || '—';
@@ -182,7 +209,8 @@ export function PriceDisplayCard({
     !allBarcodes.includes(cleanPendingBarcode);
 
   const unmatchedScannedCode =
-    result?.status === 'not_found'
+    result?.status === 'not_found' ||
+    (result?.status === 'upstream_error' && !isSessionVerifyError)
       ? (result.queryCode || barcode || '').trim().toUpperCase()
       : '';
 
@@ -263,14 +291,21 @@ export function PriceDisplayCard({
         </div>
 
         <div className="mt-0.5 flex items-end justify-between gap-2 sm:mt-1.5">
-          <h2
-            className={`min-w-0 flex-1 font-display font-extrabold tracking-tight uppercase ${
-              textScale > 1.25 ? 'break-words' : 'line-clamp-2'
-            } ${isLoading ? 'text-slate-600' : 'text-[#0B1220]'}`}
-            style={scaledClampStyle(1.3, 4.3, 2, textScale, 1.15)}
-          >
-            {descriptionTitle}
-          </h2>
+          <div className="min-w-0 flex-1">
+            <h2
+              className={`font-display font-extrabold tracking-tight uppercase ${
+                textScale > 1.25 ? 'break-words' : 'line-clamp-2'
+              } ${isLoading ? 'text-slate-600' : 'text-[#0B1220]'}`}
+              style={scaledClampStyle(1.3, 4.3, 2, textScale, 1.15)}
+            >
+              {descriptionTitle}
+            </h2>
+            {statusHelperNote && (
+              <p className="mt-0.5 text-xs font-medium text-[#0B4A8A]/90">
+                {statusHelperNote}
+              </p>
+            )}
+          </div>
 
           {(result?.status === 'not_found' || result?.status === 'upstream_error') && (
             <button
@@ -407,7 +442,7 @@ export function PriceDisplayCard({
         )}
 
         {/* Inline assign flow when scanned barcode is not yet linked to any item */}
-        {result?.status === 'not_found' && unmatchedScannedCode && onAssignBarcodeToItem && (
+        {canAssignBarcode && unmatchedScannedCode && (
           <div className="mt-2 border-t border-[#ECD07E]/70 pt-2">
             <p className="text-xs font-bold text-[#7A3B08]">
               Link &amp; store barcode <span className="font-mono">{unmatchedScannedCode}</span>{' '}

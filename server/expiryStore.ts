@@ -746,3 +746,67 @@ export function getFilteredExpiryExportPayload(
     records,
   };
 }
+
+let cachedExpiryCodeIndexVersion: string | null = null;
+let cachedExpiryCodeIndex: Map<string, {tupleIndex: number; totalQty: number}> | null = null;
+
+function getExpiryCodeIndex(
+  dataset: ExpiryRegisterDataset,
+): Map<string, {tupleIndex: number; totalQty: number}> {
+  if (cachedExpiryCodeIndex && cachedExpiryCodeIndexVersion === dataset.version) {
+    return cachedExpiryCodeIndex;
+  }
+  const index = new Map<string, {tupleIndex: number; totalQty: number}>();
+  for (let i = 0; i < dataset.items.length; i += 1) {
+    const t = dataset.items[i];
+    const code = normalizeItemCodeNumber(t[10]);
+    if (!code) continue;
+    const stripped = code.replace(/^0+/, '') || '0';
+    const qty = Number(t[7]) || 0;
+    const existing = index.get(stripped);
+    if (!existing) {
+      index.set(stripped, {tupleIndex: i, totalQty: qty});
+    } else {
+      existing.totalQty += qty;
+    }
+  }
+  cachedExpiryCodeIndex = index;
+  cachedExpiryCodeIndexVersion = dataset.version;
+  return index;
+}
+
+export async function findItemInExpiryRegister(rawCode: string): Promise<{
+  itemCode: string;
+  itemName: string;
+  department: string;
+  sellingPrice: string;
+  shop: string;
+} | null> {
+  const clean = normalizeItemCodeNumber(rawCode);
+  if (!clean) {
+    return null;
+  }
+  const dataset = await loadExpiryRegisterDataset();
+  if (!dataset || dataset.items.length === 0) {
+    return null;
+  }
+  const stripped = clean.replace(/^0+/, '') || '0';
+  const entry = getExpiryCodeIndex(dataset).get(stripped);
+  if (!entry) {
+    return null;
+  }
+  const t = dataset.items[entry.tupleIndex];
+  const dept = dataset.departments[t[1]] || '';
+  const priceNum = Number(t[8]);
+  const sellingPrice =
+    Number.isFinite(priceNum) && priceNum > 0 ? priceNum.toFixed(2) : '';
+  const totalQty = Math.round(entry.totalQty * 1000) / 1000;
+  return {
+    itemCode: normalizeItemCodeNumber(t[10]) || clean,
+    itemName: t[4] || '',
+    department: dept === 'UNSPECIFIED' ? '' : dept,
+    sellingPrice,
+    shop: String(totalQty),
+  };
+}
+

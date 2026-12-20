@@ -1595,11 +1595,21 @@ export async function lookupItemSmart(
   let hitServerLookup = false;
 
   if (isOnline) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller
+      ? window.setTimeout(() => controller.abort(), 6500)
+      : null;
     try {
       const response = await authedFetch(
         `/api/catalog/lookup?code=${encodeURIComponent(normalized)}`,
-        {skipUnauthorizedRedirect: true},
+        {
+          skipUnauthorizedRedirect: true,
+          signal: controller?.signal,
+        },
       );
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
       if (response.status === 401 || response.status === 403) {
         // Fall through to local offline database rather than kicking the user out mid-lookup
         const localFallback = await lookupLocalItem(normalized).catch(() => null);
@@ -1754,14 +1764,26 @@ export async function lookupItemSmart(
           syncChange: 'unchanged',
           message:
             data.status === 'upstream_error'
-              ? 'Live catalog unreachable — served from offline database.'
-              : 'Served from internal offline database.',
+              ? 'Live catalog unavailable — served from local database.'
+              : 'Served from local database.',
+        };
+      }
+
+      if (data.status === 'upstream_error') {
+        return {
+          ...data,
+          message:
+            data.message ||
+            'Live catalog unavailable right now and item was not found in the local database.',
         };
       }
 
       return data;
     } catch {
-      // Network failed; fall through to offline database lookup
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
+      // Network failed or timed out; fall through to local database lookup
     }
   }
 

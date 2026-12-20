@@ -67,6 +67,7 @@ import {
   type ExpiryPresetFilter,
   type ExpiryQueryParams,
   type ExpirySortOption,
+  findItemInExpiryRegister,
   getExpiryRegisterSnapshotGzip,
   getFilteredExpiryExportPayload,
   loadExpiryRegisterDataset,
@@ -399,8 +400,21 @@ async function mapCatalogRow(
   });
 }
 
+const UPSTREAM_BACKOFF_MS = 30_000;
+let upstreamBackoffUntilMs = 0;
+let upstreamBackoffMessage = 'Live catalog is currently unreachable — using local database.';
+
 async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> {
   const checkedAt = new Date().toISOString();
+  if (Date.now() < upstreamBackoffUntilMs) {
+    return {
+      status: 'upstream_error',
+      queryCode,
+      sourceUrl: PUBLIC_SOURCE_LABEL,
+      message: upstreamBackoffMessage,
+      checkedAt,
+    };
+  }
   const targetUrl = resolveSafeLookupUrl();
   targetUrl.searchParams.set('itemCode', queryCode);
 
@@ -443,6 +457,8 @@ async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> 
       };
     }
 
+    upstreamBackoffUntilMs = 0;
+
     if (
       Array.isArray(parsed) &&
       parsed.length > 0 &&
@@ -472,13 +488,16 @@ async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> 
   } catch (error) {
     const isTimeout =
       error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    const message = isTimeout
+      ? 'Connection to the live catalog timed out — using local database.'
+      : 'Live catalog is currently unreachable — using local database.';
+    upstreamBackoffUntilMs = Date.now() + UPSTREAM_BACKOFF_MS;
+    upstreamBackoffMessage = message;
     return {
       status: 'upstream_error',
       queryCode,
       sourceUrl: PUBLIC_SOURCE_LABEL,
-      message: isTimeout
-        ? 'Connection to the live catalog portal timed out.'
-        : 'Unable to reach the live catalog portal from the server right now.',
+      message,
       checkedAt,
     };
   }
@@ -2297,7 +2316,10 @@ export async function createExpressApp(options?: {
           sourceUrl: PUBLIC_SOURCE_LABEL,
           upstreamStatus: upstreamResult.upstreamStatus,
           item: await enrichItemWithBarcodes(productAsItem),
-          message: upstreamResult.message,
+          message:
+            upstreamResult.status === 'upstream_error'
+              ? 'Live catalog unavailable — served from local database.'
+              : upstreamResult.message,
           checkedAt,
           dataSource: 'database',
         });
@@ -2321,12 +2343,57 @@ export async function createExpressApp(options?: {
             sourceUrl: PUBLIC_SOURCE_LABEL,
             upstreamStatus: upstreamResult.upstreamStatus,
             item: await enrichItemWithBarcodes(fallbackItem),
-            message: upstreamResult.message,
+            message:
+              upstreamResult.status === 'upstream_error'
+                ? 'Live catalog unavailable — served from local database.'
+                : upstreamResult.message,
             checkedAt,
             dataSource: 'database',
           });
           return;
         }
+      }
+
+      if (canFallbackToStoredCatalog) {
+        const expiryFallback = await findItemInExpiryRegister(mappedItemCode || queryCode).catch(
+          () => null,
+        );
+        if (expiryFallback) {
+          const expiryAsItem: CatalogItem = {
+            itemCode: expiryFallback.itemCode,
+            itemName: expiryFallback.itemName,
+            sellingPrice: expiryFallback.sellingPrice,
+            promoPrice: '',
+            department: expiryFallback.department,
+            packSize: '',
+            type: '',
+            grnDate: '',
+            penPo: '0',
+            wh: '0',
+            shop: expiryFallback.shop || '0',
+            sales: '0',
+            origin: 'embedded',
+          };
+          await recordAndRespond({
+            status: 'found',
+            queryCode,
+            sourceUrl: PUBLIC_SOURCE_LABEL,
+            upstreamStatus: upstreamResult.upstreamStatus,
+            item: await enrichItemWithBarcodes(expiryAsItem),
+            message: 'Live catalog unavailable — served from local expiry database.',
+            checkedAt,
+            dataSource: 'database',
+          });
+          return;
+        }
+      }
+
+      if (upstreamResult.status === 'upstream_error') {
+        res.json({
+          ...upstreamResult,
+          message: 'Live catalog unavailable right now and item was not found in the local database.',
+        });
+        return;
       }
 
       res.json(upstreamResult);

@@ -913,14 +913,14 @@ export function ScanHistoryList({
                       ? entry.item.itemName
                       : entry.status === 'not_found'
                         ? 'Item not found'
-                        : 'Lookup unavailable';
+                        : 'Not in local DB';
 
                   const priceText =
                     entry.status === 'found' && entry.item?.sellingPrice
                       ? `GH₵ ${entry.item.sellingPrice}`
                       : entry.status === 'not_found'
                         ? 'Not found'
-                        : 'Unavailable';
+                        : 'Local DB';
 
                   const itemCode = entry.item?.itemCode;
 
@@ -939,7 +939,7 @@ export function ScanHistoryList({
                             <span className="font-mono">{entry.barcode}</span>
                             {itemCode && itemCode !== entry.barcode ? ` · Code ${itemCode}` : ''}
                             {' · '}
-                            <span>{entry.dataSource === 'live' ? 'Live' : 'Offline DB'}</span>
+                            <span>{entry.dataSource === 'live' ? 'Live' : 'Local DB'}</span>
                             {' · '}
                             <span>{formatTime(entry.scannedAt)}</span>
                           </p>
