@@ -1,5 +1,6 @@
 import type {ExpiryRegisterRecord, ExpiryRegisterSummary} from '../types/catalog.ts';
 import {normalizeItemCodeNumber} from './itemCode.ts';
+import {formatConsistentDate, getExpiryRemark} from './reportStandards.ts';
 
 export type ReportExportFormat = 'pdf' | 'xlsx' | 'xls' | 'ods' | 'csv';
 
@@ -9,8 +10,9 @@ export interface ReportColumn<T> {
   pdfMaxChars: number;
   pdfRatio: number; // relative column width share
   type?: 'string' | 'number';
-  getValue: (row: T) => string | number;
-  getPdfTextColor?: (row: T) => string | null;
+  format?: 'integer' | 'decimal';
+  getValue: (row: T, rowIndex: number) => string | number;
+  getPdfTextColor?: (row: T, rowIndex: number) => string | null;
 }
 
 export interface TabularExportOptions<T> {
@@ -63,7 +65,7 @@ export function buildTabularCsvBlob<T>(options: TabularExportOptions<T>): Blob {
   ];
   for (let i = 0; i < options.rows.length; i += 1) {
     const row = options.rows[i];
-    lines.push(options.columns.map((c) => escapeCsvCell(c.getValue(row))).join(','));
+    lines.push(options.columns.map((c) => escapeCsvCell(c.getValue(row, i))).join(','));
   }
   if (options.totalsRow && Object.keys(options.totalsRow).length > 0) {
     const totalCells: string[] = [];
@@ -273,9 +275,9 @@ export async function buildTabularXlsxBlob<T>(options: TabularExportOptions<T>):
     rowsXml.push(
       `<row r="${rowNum}">${options.columns
         .map((c, ci) => {
-          const val = c.getValue(rec);
+          const val = c.getValue(rec, i);
           if (c.type === 'number' && typeof val === 'number') {
-            return xmlNumCell(ci, rowNum, val, 2);
+            return xmlNumCell(ci, rowNum, val, c.format === 'integer' ? 6 : 2);
           }
           return xmlStrCell(ci, rowNum, String(val ?? ''), 0);
         })
@@ -344,13 +346,14 @@ export async function buildTabularXlsxBlob<T>(options: TabularExportOptions<T>):
     </border>
   </borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="6">
+  <cellXfs count="7">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
     <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/>
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="164" fontId="2" fillId="0" borderId="1" xfId="0" applyFont="1" applyNumberFormat="1" applyBorder="1"/>
+    <xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
   </cellXfs>
 </styleSheet>`;
 
@@ -423,10 +426,11 @@ export function buildTabularXlsBlob<T>(options: TabularExportOptions<T>): Blob {
   for (let i = 0; i < options.rows.length; i += 1) {
     const rec = options.rows[i];
     const cells = options.columns.map((c) => {
-      const val = c.getValue(rec);
+      const val = c.getValue(rec, i);
       if (c.type === 'number' && typeof val === 'number') {
         const safeNum = Number.isFinite(val) ? val : 0;
-        return `<Cell ss:StyleID="Num"><Data ss:Type="Number">${safeNum}</Data></Cell>`;
+        const styleId = c.format === 'integer' ? 'Int' : 'Num';
+        return `<Cell ss:StyleID="${styleId}"><Data ss:Type="Number">${safeNum}</Data></Cell>`;
       }
       return `<Cell><Data ss:Type="String">${escapeXml(val)}</Data></Cell>`;
     });
@@ -472,6 +476,9 @@ export function buildTabularXlsBlob<T>(options: TabularExportOptions<T>): Blob {
     <Style ss:ID="Header">
       <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#FFFFFF"/>
       <Interior ss:Color="#0B1220" ss:Pattern="Solid"/>
+    </Style>
+    <Style ss:ID="Int">
+      <NumberFormat ss:Format="0"/>
     </Style>
     <Style ss:ID="Num">
       <NumberFormat ss:Format="#,##0.00"/>
@@ -535,7 +542,7 @@ export async function buildTabularOdsBlob<T>(options: TabularExportOptions<T>): 
   for (let i = 0; i < options.rows.length; i += 1) {
     const rec = options.rows[i];
     const cells = options.columns.map((c) => {
-      const val = c.getValue(rec);
+      const val = c.getValue(rec, i);
       if (c.type === 'number' && typeof val === 'number') {
         return odsNumCell(val);
       }
@@ -776,22 +783,24 @@ export function buildTabularPdfBlob<T>(options: TabularExportOptions<T>): Blob {
         ),
       );
     } else {
+      const pageStartIndex = p === 0 ? 0 : firstPageRows + (p - 1) * nextPageRows;
       for (let rIdx = 0; rIdx < slice.length; rIdx += 1) {
         const rec = slice[rIdx];
+        const globalIdx = pageStartIndex + rIdx;
         if (rIdx % 2 === 1) {
           cmds.push(`0.97 0.975 0.985 rg ${marginX} ${cursorY - 4} ${tableWidth} 15.5 re f`);
         }
 
         for (let ci = 0; ci < colPositions.length; ci += 1) {
           const {x, col} = colPositions[ci];
-          const val = col.getValue(rec);
+          const val = col.getValue(rec, globalIdx);
           const textStr =
             typeof val === 'number' && col.type === 'number'
-              ? Number.isInteger(val)
-                ? String(val)
+              ? col.format === 'integer' || Number.isInteger(val)
+                ? String(Math.round(val))
                 : val.toFixed(2)
               : String(val ?? '');
-          const customColor = col.getPdfTextColor ? col.getPdfTextColor(rec) : null;
+          const customColor = col.getPdfTextColor ? col.getPdfTextColor(rec, globalIdx) : null;
           const color = customColor || '0.08 0.11 0.16';
           const font = customColor ? 'F2' : 'F1';
           cmds.push(pdfTextOp(font, 7, x, cursorY, color, pdfSafeText(textStr, col.pdfMaxChars)));
@@ -937,16 +946,7 @@ function diffDaysIso(targetIso: string, baseIso: string): number {
 }
 
 function formatExpiryStatusShort(expiryDate: string, todayStr: string): string {
-  const daysLeft = diffDaysIso(expiryDate, todayStr);
-  if (daysLeft === 999999) return 'Unknown';
-  if (daysLeft < 0) {
-    const overdue = Math.abs(daysLeft);
-    return `Expired (${overdue} ${overdue === 1 ? 'day' : 'days'} ago)`;
-  }
-  if (daysLeft === 0) return 'Expires Today';
-  if (daysLeft === 1) return '1 day left';
-  if (daysLeft <= 30) return `Close (${daysLeft} days left)`;
-  return `${daysLeft} days left`;
+  return getExpiryRemark(expiryDate, todayStr).label;
 }
 
 export async function exportExpiryRegisterOffline(
@@ -961,100 +961,90 @@ export async function exportExpiryRegisterOffline(
   },
 ): Promise<void> {
   const columns: ReportColumn<ExpiryRegisterRecord>[] = [
-    {header: 'Store', excelWidth: 20, pdfMaxChars: 14, pdfRatio: 10, getValue: (r) => r.store},
-    {header: 'Zone', excelWidth: 28, pdfMaxChars: 19, pdfRatio: 13, getValue: (r) => r.zone},
-    {header: 'Department', excelWidth: 20, pdfMaxChars: 13, pdfRatio: 9, getValue: (r) => r.department},
     {
-      header: 'Group',
-      excelWidth: 22,
-      pdfMaxChars: 15,
-      pdfRatio: 10,
-      getValue: (r) => r.group,
-    },
-    {
-      header: 'Sub Group',
-      excelWidth: 22,
-      pdfMaxChars: 14,
-      pdfRatio: 9,
-      getValue: (r) => r.subGroup,
+      header: 'S/No',
+      excelWidth: 8,
+      pdfMaxChars: 6,
+      pdfRatio: 4,
+      type: 'number',
+      format: 'integer',
+      getValue: (_r, idx) => idx + 1,
     },
     {
       header: 'Item Code',
-      excelWidth: 16,
-      pdfMaxChars: 12,
-      pdfRatio: 8,
+      excelWidth: 14,
+      pdfMaxChars: 9,
+      pdfRatio: 7,
       getValue: (r) => normalizeItemCodeNumber(r.itemCode),
     },
     {
       header: 'Item Description',
       excelWidth: 44,
-      pdfMaxChars: 28,
-      pdfRatio: 18,
+      pdfMaxChars: 32,
+      pdfRatio: 20,
       getValue: (r) => r.itemName,
     },
-    {header: 'Lot No.', excelWidth: 14, pdfMaxChars: 10, pdfRatio: 7, getValue: (r) => r.lotNo},
     {
-      header: 'Balance Qty',
+      header: 'Price',
       excelWidth: 14,
-      pdfMaxChars: 9,
-      pdfRatio: 6,
-      type: 'number',
-      getValue: (r) => r.balanceQty,
-    },
-    {
-      header: 'Price (GHS)',
-      excelWidth: 14,
-      pdfMaxChars: 9,
+      pdfMaxChars: 8,
       pdfRatio: 6,
       type: 'number',
       getValue: (r) => r.price,
-    },
-    {
-      header: 'Value (GHS)',
-      excelWidth: 18,
-      pdfMaxChars: 11,
-      pdfRatio: 7,
-      type: 'number',
-      getValue: (r) => r.valueOfGoods,
     },
     {
       header: 'Expiry Date',
       excelWidth: 14,
       pdfMaxChars: 10,
       pdfRatio: 7,
-      getValue: (r) => r.expiryDate,
+      getValue: (r) => formatConsistentDate(r.expiryDate) || r.expiryDate,
     },
     {
-      header: 'Status',
-      excelWidth: 20,
-      pdfMaxChars: 14,
+      header: 'Quantity',
+      excelWidth: 14,
+      pdfMaxChars: 8,
+      pdfRatio: 6,
+      type: 'number',
+      getValue: (r) => r.balanceQty,
+    },
+    {
+      header: 'Remark',
+      excelWidth: 18,
+      pdfMaxChars: 13,
       pdfRatio: 9,
       getValue: (r) => formatExpiryStatusShort(r.expiryDate, payload.todayStr),
-      getPdfTextColor: (r) => {
-        const d = diffDaysIso(r.expiryDate, payload.todayStr);
-        if (d <= 0) return '0.784 0.086 0.114';
-        if (d <= 30) return '0.78 0.42 0.04';
-        return '0.06 0.54 0.29';
-      },
+      getPdfTextColor: (r) => getExpiryRemark(r.expiryDate, payload.todayStr).pdfRgb,
+    },
+    {header: 'Store', excelWidth: 20, pdfMaxChars: 11, pdfRatio: 8, getValue: (r) => r.store},
+    {header: 'Zone', excelWidth: 26, pdfMaxChars: 15, pdfRatio: 11, getValue: (r) => r.zone},
+    {header: 'Department', excelWidth: 20, pdfMaxChars: 11, pdfRatio: 8, getValue: (r) => r.department},
+    {header: 'Lot No.', excelWidth: 14, pdfMaxChars: 9, pdfRatio: 6, getValue: (r) => r.lotNo},
+    {
+      header: 'Value (GHS)',
+      excelWidth: 18,
+      pdfMaxChars: 12,
+      pdfRatio: 8,
+      type: 'number',
+      getValue: (r) => r.valueOfGoods,
     },
   ];
 
   await exportTabularReport(format, {
-    title: 'Item Expiry Register Report',
+    title: 'Expiry Report',
     reportDate: payload.reportDate || payload.todayStr,
     todayStr: payload.todayStr,
     filtersSummary: payload.filtersSummary,
     sortLabel: payload.sortLabel,
-    summaryLine: `Lots: ${payload.summary.matchingRecords.toLocaleString()} | Qty: ${payload.summary.totalQty.toLocaleString()} | Value: GHS ${payload.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${payload.summary.expiredCount.toLocaleString()} | Close <=30 days: ${payload.summary.expiring30DaysCount.toLocaleString()}`,
-    filenameBase: `expiry-register-${payload.todayStr}`,
-    sheetName: 'Expiry Register',
+    summaryLine: `Lots: ${payload.summary.matchingRecords.toLocaleString()} | Qty: ${payload.summary.totalQty.toLocaleString()} | Value: GHS ${payload.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${payload.summary.expiredCount.toLocaleString()} | Expiring/Near <=30d: ${payload.summary.expiring30DaysCount.toLocaleString()}`,
+    filenameBase: `expiry-report-${payload.todayStr}`,
+    sheetName: 'Expiry Report',
     columns,
     rows: payload.records,
     totalsRow: {
       0: 'TOTAL',
-      1: `${payload.records.length.toLocaleString()} lots`,
-      8: payload.summary.totalQty,
-      10: payload.summary.totalValue,
+      2: `${payload.records.length.toLocaleString()} lots`,
+      5: payload.summary.totalQty,
+      11: payload.summary.totalValue,
     },
   });
 }

@@ -37,6 +37,9 @@ interface ScanHistoryListProps {
   isAdmin?: boolean;
   isSyncing: boolean;
   isOnline: boolean;
+  networkOnline?: boolean;
+  syncNotice?: {ok: boolean; text: string} | null;
+  onRefreshDailySyncStatus?: () => void;
   onSyncNow: () => void;
   onSelectEntry: (barcode: string) => void;
   onClearHistory: () => void;
@@ -78,12 +81,16 @@ export function ScanHistoryList({
   isAdmin = true,
   isSyncing,
   isOnline,
+  networkOnline,
+  syncNotice = null,
+  onRefreshDailySyncStatus,
   onSyncNow,
   onSelectEntry,
   onClearHistory,
   onLinkBarcode,
   onOpenExpiryRegister,
 }: ScanHistoryListProps) {
+  const canTriggerSync = networkOnline ?? isOnline;
   const [activeTab, setActiveTab] = useState<DbTab>('overview');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<CatalogItem[]>([]);
@@ -108,6 +115,13 @@ export function ScanHistoryList({
   useEffect(() => {
     void refreshExpirySummary();
   }, [refreshExpirySummary]);
+
+  const didRefreshSyncRef = useRef(false);
+  useEffect(() => {
+    if (didRefreshSyncRef.current) return;
+    didRefreshSyncRef.current = true;
+    onRefreshDailySyncStatus?.();
+  }, [onRefreshDailySyncStatus]);
 
   const handleSyncExpiryOffline = async () => {
     if (!isOnline || isSyncingExpiry) return;
@@ -462,7 +476,7 @@ export function ScanHistoryList({
                       {isAdmin && (
                         <button
                           type="button"
-                          disabled={isActive || !isOnline}
+                          disabled={isActive || !canTriggerSync}
                           onClick={onSyncNow}
                           data-testid="daily-sync-manual-trigger"
                           className="inline-flex min-h-8 items-center gap-1.5 rounded-xl bg-[#0B63B8] px-3 py-1 text-[11px] font-bold text-white transition-colors hover:bg-[#094e91] disabled:opacity-50 whitespace-nowrap"
@@ -478,6 +492,18 @@ export function ScanHistoryList({
                       Last run: <span className="font-semibold text-slate-700">{formatGmtDateTime(dailySyncStatus?.lastSyncAt ?? null)}</span> · Source: <span className="font-semibold text-slate-700">{triggerLabel}</span>
                     </p>
                   )}
+                  {syncNotice && (
+                    <p
+                      role="status"
+                      className={`mt-2 rounded-xl border px-3 py-1.5 text-[11px] font-semibold ${
+                        syncNotice.ok
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : 'border-red-200 bg-red-50 text-red-800'
+                      }`}
+                    >
+                      {syncNotice.text}
+                    </p>
+                  )}
 
                   {/* Real-time progress bar */}
                   <div className="mt-2 space-y-1">
@@ -489,7 +515,9 @@ export function ScanHistoryList({
                             : phaseLabel
                           : dailySyncStatus?.lastSyncAt
                             ? `Last completed: ${processedCount.toLocaleString()} items scanned`
-                            : 'Waiting for first daily sync'}
+                            : dbStats?.lastDailySyncAt
+                              ? `Last recorded: ${formatGmtDateTime(dbStats.lastDailySyncAt)}`
+                              : 'Waiting for first daily sync'}
                       </span>
                       <span className="font-mono font-bold text-slate-800 tabular-nums">
                         {isActive && (!live || live.phase === 'loading') && totalCount === 0 ? '…' : `${pct}%`}

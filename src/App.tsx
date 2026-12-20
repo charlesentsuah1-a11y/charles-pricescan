@@ -105,10 +105,12 @@ import {
   setCatalogAuthCallbacks,
   syncAppUsageWithServer,
   syncBarcodesSnapshot,
+  syncDailyHistoryFromServer,
   syncExpiryRegisterSnapshot,
   syncPendingD1Scans,
   syncPendingStockReceipts,
   triggerServerDailySync,
+  triggerServerDailySyncWithResult,
 } from './db/catalogDb.ts';
 import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
 import {getMonitorDateString} from './utils/pricePromoMonitor.ts';
@@ -293,6 +295,7 @@ export default function App() {
   const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
   const [dbStats, setDbStats] = useState<DatabaseStats | null>(null);
   const [dailySyncStatus, setDailySyncStatus] = useState<DailySyncStatusResponse | null>(null);
+  const [manualSyncNotice, setManualSyncNotice] = useState<{ok: boolean; text: string} | null>(null);
   const [reportSyncActive, setReportSyncActive] = useState(false);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -317,6 +320,7 @@ export default function App() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeRequestIdRef = useRef(0);
   const syncDoneTimerRef = useRef<number | null>(null);
+  const wasServerSyncRunningRef = useRef(false);
   const hasRecordedSessionUseRef = useRef(false);
   const prevOnlineRef = useRef(isOnline);
   const lastPendingCountRef = useRef<number | null>(null);
@@ -910,10 +914,10 @@ export default function App() {
           }
         }
         void syncPendingD1Scans();
+        void fetchDailySyncStatus().then((status) => {
+          if (status) setDailySyncStatus(status);
+        });
         if (authTokenRef.current) {
-          void fetchDailySyncStatus().then((status) => {
-            if (status) setDailySyncStatus(status);
-          });
           void triggerDailySyncIfDue(false);
           void syncBarcodesSnapshot();
           void syncPendingStockReceipts().then(() => {
@@ -1016,6 +1020,15 @@ export default function App() {
     },
     [isOfflineSession, momoUser],
   );
+
+  const handleAdminReauthenticated = useCallback((token: string, user: AuthUser) => {
+    authTokenRef.current = token;
+    setAuthToken(token);
+    setOnlineSessionFlag(true);
+    setIsOfflineSession(false);
+    setCurrentUser(user);
+    void saveOnlineAuthSession(user);
+  }, []);
 
   const handleLogout = useCallback(async () => {
     const tokenToRevoke = authTokenRef.current;
@@ -1239,6 +1252,47 @@ export default function App() {
     };
   }, [isApprovedSession, authToken, triggerDailySyncIfDue]);
 
+  const tryUpgradeOnlineSession = useCallback(async (): Promise<boolean> => {
+    if (authTokenRef.current && !isOfflineSession) {
+      return true;
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return false;
+    }
+    try {
+      const sessionRes = await fetchWithTimeout(
+        '/api/auth/session',
+        {method: 'GET', credentials: 'include'},
+        5000,
+      );
+      if (sessionRes.ok) {
+        const data = (await sessionRes.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
+        if (data.token && data.user && data.user.status === 'approved') {
+          authTokenRef.current = data.token;
+          setAuthToken(data.token);
+          setCurrentUser(data.user);
+          setIsOfflineSession(false);
+          setOnlineSessionFlag(true);
+          void saveOnlineAuthSession(data.user);
+          return true;
+        }
+      }
+    } catch {
+      // Server unreachable or no active cookie
+    }
+    return false;
+  }, [isOfflineSession]);
+
+  const refreshDailySyncStatus = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return;
+    }
+    const status = await fetchDailySyncStatus();
+    if (status) {
+      setDailySyncStatus(status);
+    }
+  }, []);
+
   // Refresh app usage & daily 00:00 sync status whenever opening the Database view
   useEffect(() => {
     if (!isApprovedSession || activePanel !== 'database') {
@@ -1246,12 +1300,19 @@ export default function App() {
     }
     let active = true;
     async function refreshDbAndUsage() {
-      if (isOnline && authTokenRef.current) {
+      if (isOnline) {
         await Promise.all([
-          syncAppUsageWithServer(true),
           fetchDailySyncStatus().then((status) => {
             if (active && status) setDailySyncStatus(status);
           }),
+          (async () => {
+            if (!authTokenRef.current || isOfflineSession) {
+              await tryUpgradeOnlineSession();
+            }
+            if (authTokenRef.current) {
+              await syncAppUsageWithServer(true);
+            }
+          })(),
         ]);
       }
       const stats = await getDatabaseStats().catch(() => null);
@@ -1263,7 +1324,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [isApprovedSession, activePanel, isOnline]);
+  }, [isApprovedSession, activePanel, isOnline, isOfflineSession, tryUpgradeOnlineSession]);
 
   // Client-side daily 00:00:05 GMT auto-sync scheduler (strictly once per GMT day, never forces duplicates)
   useEffect(() => {
@@ -1311,7 +1372,7 @@ export default function App() {
       timerId = window.setTimeout(() => runScheduledTick(targetMs), delayMs);
     };
 
-    if (isOnline && authTokenRef.current) {
+    if (isOnline) {
       void fetchDailySyncStatus().then((status) => {
         if (!cancelled && status) setDailySyncStatus(status);
       });
@@ -1328,7 +1389,7 @@ export default function App() {
   useEffect(() => {
     const handleSyncStarted = () => {
       setReportSyncActive(true);
-      if (navigator.onLine && authTokenRef.current) {
+      if (navigator.onLine) {
         void fetchDailySyncStatus().then((status) => {
           if (status) setDailySyncStatus(status);
         });
@@ -1339,7 +1400,7 @@ export default function App() {
       const customEv = ev as CustomEvent<DailySyncStatusResponse | undefined>;
       if (customEv.detail) {
         setDailySyncStatus(customEv.detail);
-      } else if (navigator.onLine && authTokenRef.current) {
+      } else if (navigator.onLine) {
         void fetchDailySyncStatus().then((status) => {
           if (status) setDailySyncStatus(status);
         });
@@ -1360,11 +1421,37 @@ export default function App() {
     if (!shouldPoll) return;
     let active = true;
     const poll = () => {
-      if (!active || !authTokenRef.current) return;
+      if (!active) return;
       void fetchDailySyncStatus().then((status) => {
         if (!active || !status) return;
         setDailySyncStatus(status);
-        if (!status.running && reportSyncActive) {
+        if (status.running) {
+          wasServerSyncRunningRef.current = true;
+          return;
+        }
+        if (wasServerSyncRunningRef.current) {
+          wasServerSyncRunningRef.current = false;
+          setIsSyncing(false);
+          setReportSyncActive(false);
+          setManualSyncNotice({
+            ok: (status.failedCount ?? 0) === 0,
+            text:
+              status.lastSyncSummary ||
+              `Daily sync complete — ${status.checkedCount.toLocaleString()} item(s) scanned.`,
+          });
+          showSyncCompletionNotice(
+            status.lastSyncSummary ||
+              `Daily sync complete — ${status.checkedCount.toLocaleString()} item(s) scanned.`,
+          );
+          void syncDailyHistoryFromServer().then(() =>
+            getDatabaseStats().then((s) => {
+              if (active) setDbStats(s);
+            }).catch(() => {}),
+          );
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('demaadi:daily-sync-updated', {detail: status}));
+          }
+        } else if (reportSyncActive) {
           setReportSyncActive(false);
         }
       });
@@ -1375,7 +1462,14 @@ export default function App() {
       active = false;
       window.clearInterval(intervalId);
     };
-  }, [isApprovedSession, isOnline, dailySyncStatus?.running, isSyncing, reportSyncActive]);
+  }, [
+    isApprovedSession,
+    isOnline,
+    dailySyncStatus?.running,
+    isSyncing,
+    reportSyncActive,
+    showSyncCompletionNotice,
+  ]);
 
   // Load receipt metrics for landing tiles when authenticated or returning home
   useEffect(() => {
@@ -1400,11 +1494,9 @@ export default function App() {
           void refreshReceiptSummary();
         });
         void syncAppUsageWithServer(true);
-        if (authTokenRef.current) {
-          void fetchDailySyncStatus().then((status) => {
-            if (status) setDailySyncStatus(status);
-          });
-        }
+        void fetchDailySyncStatus().then((status) => {
+          if (status) setDailySyncStatus(status);
+        });
         void triggerDailySyncIfDue(false);
       }
     };
@@ -1555,20 +1647,75 @@ export default function App() {
   );
 
   const handleManualSync = useCallback(async () => {
-    if (!isApprovedSession || currentUser?.role !== 'admin' || isSyncing || !isOnline) {
+    if (!isApprovedSession || currentUser?.role !== 'admin' || isSyncing) {
       return;
     }
+    const onlineNow =
+      isOnline || (typeof navigator !== 'undefined' && navigator.onLine);
+    if (!onlineNow) {
+      setManualSyncNotice({
+        ok: false,
+        text: 'No internet connection detected. Reconnect to run a manual sync.',
+      });
+      return;
+    }
+    setManualSyncNotice(null);
     setIsSyncing(true);
     try {
-      const serverStatus = await triggerServerDailySync({force: true});
-      if (serverStatus) {
-        setDailySyncStatus(serverStatus);
+      if (!authTokenRef.current || isOfflineSession) {
+        await tryUpgradeOnlineSession();
       }
-    } finally {
+      const result = await triggerServerDailySyncWithResult({
+        force: true,
+        async: true,
+      });
+      if (!result.ok || !result.status) {
+        setIsSyncing(false);
+        setManualSyncNotice({
+          ok: false,
+          text:
+            result.error ||
+            'Unable to start manual sync. Check your connection and sign-in status.',
+        });
+        return;
+      }
+      setDailySyncStatus(result.status);
+      if (result.status.running) {
+        wasServerSyncRunningRef.current = true;
+        setManualSyncNotice({
+          ok: true,
+          text: 'Manual sync started — live progress will update automatically.',
+        });
+        return;
+      }
       setIsSyncing(false);
+      setManualSyncNotice({
+        ok: (result.status.failedCount ?? 0) === 0,
+        text:
+          result.status.lastSyncSummary ||
+          `Manual sync complete — ${result.status.checkedCount.toLocaleString()} item(s) scanned.`,
+      });
+      void getDatabaseStats().then(setDbStats).catch(() => {});
+      void triggerDailySyncIfDue(true);
+    } catch (err) {
+      setIsSyncing(false);
+      setManualSyncNotice({
+        ok: false,
+        text:
+          err instanceof Error && err.message
+            ? err.message
+            : 'Manual sync failed unexpectedly.',
+      });
     }
-    await triggerDailySyncIfDue(true);
-  }, [isApprovedSession, currentUser?.role, isOnline, isSyncing, triggerDailySyncIfDue]);
+  }, [
+    isApprovedSession,
+    currentUser?.role,
+    isOnline,
+    isOfflineSession,
+    isSyncing,
+    tryUpgradeOnlineSession,
+    triggerDailySyncIfDue,
+  ]);
 
   const handleLinkBarcode = useCallback(
     async (itemCode: string, newBarcode: string) => {
@@ -2607,6 +2754,9 @@ export default function App() {
                 isAdmin={currentUser.role === 'admin'}
                 isSyncing={isSyncing}
                 isOnline={effectiveOnline}
+                networkOnline={isOnline}
+                syncNotice={manualSyncNotice}
+                onRefreshDailySyncStatus={refreshDailySyncStatus}
                 onSyncNow={() => void handleManualSync()}
                 onSelectEntry={(selectedBarcode) => {
                   setActivePanel('scanner');
@@ -2664,6 +2814,7 @@ export default function App() {
                 currentUser={currentUser}
                 isOnline={effectiveOnline}
                 onPendingCountChange={setPendingAdminCount}
+                onReauthenticated={handleAdminReauthenticated}
               />
             </div>
           ) : (

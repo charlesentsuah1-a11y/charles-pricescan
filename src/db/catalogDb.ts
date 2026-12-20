@@ -665,7 +665,9 @@ function evaluatePromoHistoryEntry(
   const liveEnd = (liveItem.promoEndDate || '').trim();
   const isExpiredByDate = Boolean(liveEnd && liveEnd < reportDate);
   const livePromo = rawLivePromo > 0 && !isExpiredByDate ? rawLivePromo : 0;
-  const normalPrice = parseNumericPrice(liveItem.sellingPrice || existingItem?.sellingPrice);
+  const prevNormal = parseNumericPrice(existingItem?.sellingPrice);
+  const newNormal = parseNumericPrice(liveItem.sellingPrice || existingItem?.sellingPrice);
+  const normalPrice = newNormal;
 
   const nextStart = livePromo > 0 ? liveStart || prevStart : '';
   const nextEnd = livePromo > 0 ? liveEnd || prevEnd : liveEnd || prevEnd;
@@ -683,6 +685,13 @@ function evaluatePromoHistoryEntry(
     livePromo > 0 &&
     ((Boolean(liveStart) && liveStart !== prevStart) ||
       (Boolean(liveEnd) && liveEnd !== prevEnd));
+  const regularPriceChangedDuringPromo =
+    Boolean(existingItem) &&
+    prevPromo > 0 &&
+    livePromo > 0 &&
+    prevNormal > 0 &&
+    newNormal > 0 &&
+    Math.abs(newNormal - prevNormal) >= 0.005;
 
   // Deduplication: if nothing changed against the latest verified baseline, do NOT create duplicate promo record
   let changeReason: PromoHistoryRecord['changeReason'] | null = null;
@@ -694,6 +703,8 @@ function evaluatePromoHistoryEntry(
     changeReason = 'price_changed';
   } else if (periodChanged) {
     changeReason = 'period_changed';
+  } else if (regularPriceChangedDuringPromo) {
+    changeReason = 'regular_price_changed';
   } else {
     return null;
   }
@@ -723,8 +734,11 @@ function evaluatePromoHistoryEntry(
     itemName: liveItem.itemName || itemCode,
     department: liveItem.department || 'GENERAL',
     normalPrice,
+    previousNormalPrice: prevNormal > 0 ? prevNormal : normalPrice,
+    newNormalPrice: normalPrice,
     promoPrice: isEndedPromo ? prevPromo : livePromo,
     previousPromoPrice: prevPromo > 0 ? prevPromo : undefined,
+    newPromoPrice: isEndedPromo ? 0 : livePromo,
     promoDiscount,
     promoDiscountPct,
     promoStartDate: isEndedPromo ? prevStart : nextStart || (isNewPromo ? reportDate : ''),
@@ -2979,6 +2993,27 @@ async function getOfflineCatalogCodeIndex(): Promise<CatalogCodeNameIndex> {
   return index;
 }
 
+export async function getCatalogSellingPriceMap(): Promise<Map<string, number>> {
+  const prices = new Map<string, number>();
+  try {
+    const db = await openDatabase();
+    const tx = db.transaction(STORE_ITEMS, 'readonly');
+    const allItems = (await idbRequest(
+      tx.objectStore(STORE_ITEMS).getAll(),
+    )) as StoredItemRecord[];
+    for (const item of allItems) {
+      const code = normalizeItemCodeNumber(item.itemCode);
+      const price = parseNumericPrice(item.sellingPrice);
+      if (code && price > 0) {
+        prices.set(code, price);
+      }
+    }
+  } catch {
+    // Fallback to empty map when IndexedDB is unavailable
+  }
+  return prices;
+}
+
 function resolveLocalExpiryItemCode(
   t: ExpiryRegisterDataset['items'][number],
   codeIndex?: CatalogCodeNameIndex,
@@ -4215,29 +4250,84 @@ export async function fetchDailySyncStatus(): Promise<DailySyncStatusResponse | 
   }
 }
 
-export async function triggerServerDailySync(options?: {
-  force?: boolean;
-}): Promise<DailySyncStatusResponse | null> {
+export interface TriggerServerDailySyncResult {
+  ok: boolean;
+  status: DailySyncStatusResponse | null;
+  httpStatus?: number;
+  error?: string;
+}
+
+export async function syncDailyHistoryFromServer(): Promise<void> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return null;
+    return;
+  }
+  await Promise.all([
+    listPriceComparisonRecords(getMonitorDateString(), {syncFromServer: true}).catch(() => []),
+    listPriceHistoryRecords(undefined, {syncFromServer: true}).catch(() => []),
+    listPromoHistoryRecords(undefined, {syncFromServer: true}).catch(() => []),
+  ]);
+}
+
+export async function triggerServerDailySyncWithResult(options?: {
+  force?: boolean;
+  async?: boolean;
+}): Promise<TriggerServerDailySyncResult> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      status: null,
+      error: 'No internet connection detected. Reconnect to run a manual sync.',
+    };
   }
   const force = options?.force ?? true;
+  const runAsync = Boolean(options?.async);
   try {
     const res = await authedFetch('/api/catalog/daily-sync/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({force}),
+      body: JSON.stringify({force, async: runAsync}),
       skipUnauthorizedRedirect: true,
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as DailySyncStatusResponse;
-    await Promise.all([
-      listPriceComparisonRecords(getMonitorDateString(), {syncFromServer: true}).catch(() => []),
-      listPriceHistoryRecords(undefined, {syncFromServer: true}).catch(() => []),
-      listPromoHistoryRecords(undefined, {syncFromServer: true}).catch(() => []),
-    ]);
-    return data;
-  } catch {
-    return null;
+    const rawBody = (await res.json().catch(() => ({}))) as Partial<DailySyncStatusResponse> & {
+      message?: string;
+    };
+    if (!res.ok) {
+      const errorMsg =
+        res.status === 401
+          ? 'Please sign in online to trigger a manual sync.'
+          : res.status === 403
+            ? rawBody.message || 'You do not have permission to run a manual sync.'
+            : rawBody.message || `Manual sync failed (HTTP ${res.status}).`;
+      return {
+        ok: false,
+        status: null,
+        httpStatus: res.status,
+        error: errorMsg,
+      };
+    }
+    const data = rawBody as DailySyncStatusResponse;
+    if (!data.running) {
+      await syncDailyHistoryFromServer();
+    }
+    return {ok: true, status: data, httpStatus: res.status};
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      error:
+        err instanceof Error && err.message
+          ? `Could not reach sync server: ${err.message}`
+          : 'Could not reach sync server. Please try again.',
+    };
   }
+}
+
+export async function triggerServerDailySync(options?: {
+  force?: boolean;
+}): Promise<DailySyncStatusResponse | null> {
+  const result = await triggerServerDailySyncWithResult({
+    force: options?.force ?? true,
+    async: false,
+  });
+  return result.status;
 }

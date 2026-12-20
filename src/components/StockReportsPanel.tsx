@@ -24,6 +24,14 @@ import {
 import {mergeDepartmentOptions, normalizeDepartmentLabel} from '../constants/departments.ts';
 import {normalizeItemCodeNumber} from '../utils/itemCode.ts';
 import {
+  computePriceDifference,
+  describePromoChange,
+  formatConsistentDate,
+  formatPromoPeriod,
+  getExpiryRemark,
+  resolvePromoPrices,
+} from '../utils/reportStandards.ts';
+import {
   DEFAULT_STORE_BRANCHES,
   resolveKnownOrCustomBranch,
 } from '../constants/storeBranches.ts';
@@ -34,6 +42,7 @@ import {
   downloadExpiryRegisterFile,
   fetchExpiryRegisterQuery,
   fetchStockReceipts,
+  getCatalogSellingPriceMap,
   getKnownCatalogDepartments,
   getPriceComparisonDates,
   getPriceComparisonRunSummary,
@@ -307,7 +316,12 @@ export function StockReportsPanel({
   const [priceChangeFilter, setPriceChangeFilter] = useState<'all' | 'increase' | 'reduction'>('all');
   const [promoStatusFilter, setPromoStatusFilter] = useState<'all' | PromoLifecycleStatus>('all');
   const [promoReasonFilter, setPromoReasonFilter] = useState<
-    'all' | 'new_promo' | 'price_changed' | 'period_changed' | 'ended'
+    | 'all'
+    | 'new_promo'
+    | 'price_changed'
+    | 'regular_price_changed'
+    | 'period_changed'
+    | 'ended'
   >('all');
   const [promoReportKind, setPromoReportKind] = useState<
     Exclude<PriceComparisonCategory, 'price_change'>
@@ -321,6 +335,7 @@ export function StockReportsPanel({
   const [compareSearch, setCompareSearch] = useState('');
   const [compareSortBy, setCompareSortBy] = useState<PriceCompareSortBy>('diffDesc');
   const [catalogDepts, setCatalogDepts] = useState<string[]>([]);
+  const [catalogPriceMap, setCatalogPriceMap] = useState<Map<string, number>>(() => new Map());
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareRunning, setCompareRunning] = useState(false);
   const compareAbortRef = useRef<AbortController | null>(null);
@@ -337,12 +352,16 @@ export function StockReportsPanel({
   const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await fetchStockReceipts(isOnline, {
-        userStoreBranch: assignedStore,
-        isAdmin,
-      });
+      const [res, priceMap] = await Promise.all([
+        fetchStockReceipts(isOnline, {
+          userStoreBranch: assignedStore,
+          isAdmin,
+        }),
+        getCatalogSellingPriceMap(),
+      ]);
       setReceipts(res.receipts);
       setBranches(res.branches);
+      setCatalogPriceMap(priceMap);
       setDepartments(
         mergeDepartmentOptions(
           res.departments,
@@ -912,10 +931,13 @@ export function StockReportsPanel({
     const deptSet = new Set(compareDepts.map((d) => normalizeDepartmentLabel(d).toLowerCase()));
 
     const filtered = priceHistoryRecords.filter((rec) => {
+      const diff = computePriceDifference(rec.previousPrice, rec.newPrice);
+      if (Math.abs(diff) < 0.005) return false;
+      const resolvedChangeType = diff > 0 ? 'increase' : 'reduction';
       if (historyDateFilter && rec.dateRecorded !== historyDateFilter) return false;
       if (priceFromDate && rec.dateRecorded < priceFromDate) return false;
       if (priceToDate && rec.dateRecorded > priceToDate) return false;
-      if (priceChangeFilter !== 'all' && rec.changeType !== priceChangeFilter) return false;
+      if (priceChangeFilter !== 'all' && resolvedChangeType !== priceChangeFilter) return false;
       if (deptSet.size > 0) {
         const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
         if (!deptSet.has(recDept)) return false;
@@ -1259,25 +1281,67 @@ export function StockReportsPanel({
 
         const columns: ReportColumn<PriceHistoryRecord>[] = [
           {
-            header: 'Date Recorded',
-            excelWidth: 14,
-            pdfMaxChars: 10,
-            pdfRatio: 9,
-            getValue: (r) => r.dateRecorded,
+            header: 'S/No',
+            excelWidth: 8,
+            pdfMaxChars: 6,
+            pdfRatio: 4,
+            type: 'number',
+            format: 'integer',
+            getValue: (_r, idx) => idx + 1,
           },
           {
             header: 'Item Code',
             excelWidth: 14,
-            pdfMaxChars: 12,
-            pdfRatio: 9,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
             getValue: (r) => normalizeItemCodeNumber(r.itemCode),
           },
           {
-            header: 'Item Description',
-            excelWidth: 40,
-            pdfMaxChars: 30,
-            pdfRatio: 22,
+            header: 'Description',
+            excelWidth: 42,
+            pdfMaxChars: 34,
+            pdfRatio: 24,
             getValue: (r) => r.itemName,
+          },
+          {
+            header: 'Old Price',
+            excelWidth: 14,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            type: 'number',
+            getValue: (r) => r.previousPrice,
+          },
+          {
+            header: 'New Price',
+            excelWidth: 14,
+            pdfMaxChars: 10,
+            pdfRatio: 8,
+            type: 'number',
+            getValue: (r) => r.newPrice,
+          },
+          {
+            header: 'Price Difference',
+            excelWidth: 16,
+            pdfMaxChars: 12,
+            pdfRatio: 10,
+            type: 'number',
+            getValue: (r) => computePriceDifference(r.previousPrice, r.newPrice),
+            getPdfTextColor: (r) =>
+              computePriceDifference(r.previousPrice, r.newPrice) > 0
+                ? '0.784 0.086 0.114'
+                : '0.06 0.54 0.29',
+          },
+          {
+            header: 'Change Type',
+            excelWidth: 14,
+            pdfMaxChars: 11,
+            pdfRatio: 8,
+            getValue: (r) =>
+              computePriceDifference(r.previousPrice, r.newPrice) > 0 ? 'Increase' : 'Reduction',
+            getPdfTextColor: (r) =>
+              computePriceDifference(r.previousPrice, r.newPrice) > 0
+                ? '0.784 0.086 0.114'
+                : '0.06 0.54 0.29',
           },
           {
             header: 'Department',
@@ -1287,68 +1351,41 @@ export function StockReportsPanel({
             getValue: (r) => r.department || 'GENERAL',
           },
           {
-            header: 'Previous Price (GHS)',
-            excelWidth: 16,
-            pdfMaxChars: 11,
-            pdfRatio: 9,
-            type: 'number',
-            getValue: (r) => r.previousPrice,
-          },
-          {
-            header: 'New Price (GHS)',
-            excelWidth: 16,
-            pdfMaxChars: 11,
-            pdfRatio: 9,
-            type: 'number',
-            getValue: (r) => r.newPrice,
-          },
-          {
-            header: 'Price Difference (GHS)',
-            excelWidth: 18,
-            pdfMaxChars: 12,
-            pdfRatio: 9,
-            type: 'number',
-            getValue: (r) => r.priceDiff,
-            getPdfTextColor: (r) =>
-              r.priceDiff > 0 ? '0.784 0.086 0.114' : '0.06 0.54 0.29',
-          },
-          {
-            header: 'Change Type',
+            header: 'Date Recorded',
             excelWidth: 14,
-            pdfMaxChars: 11,
-            pdfRatio: 8,
-            getValue: (r) => (r.changeType === 'increase' ? 'Increase' : 'Reduction'),
-            getPdfTextColor: (r) =>
-              r.changeType === 'increase' ? '0.784 0.086 0.114' : '0.06 0.54 0.29',
-          },
-          {
-            header: 'Detected At',
-            excelWidth: 20,
-            pdfMaxChars: 16,
-            pdfRatio: 11,
-            getValue: (r) => (r.detectedAt || '').slice(0, 19).replace('T', ' '),
+            pdfMaxChars: 10,
+            pdfRatio: 9,
+            getValue: (r) => formatConsistentDate(r.dateRecorded) || r.dateRecorded,
           },
         ];
 
-        const totalDiff = Math.round(rows.reduce((acc, r) => acc + r.priceDiff, 0) * 100) / 100;
-        const incCount = rows.filter((r) => r.changeType === 'increase').length;
-        const decCount = rows.filter((r) => r.changeType === 'reduction').length;
+        const totalDiff =
+          Math.round(
+            rows.reduce((acc, r) => acc + computePriceDifference(r.previousPrice, r.newPrice), 0) *
+              100,
+          ) / 100;
+        const incCount = rows.filter(
+          (r) => computePriceDifference(r.previousPrice, r.newPrice) > 0,
+        ).length;
+        const decCount = rows.filter(
+          (r) => computePriceDifference(r.previousPrice, r.newPrice) < 0,
+        ).length;
 
         await exportTabularReport(format, {
-          title: 'Daily Price Monitoring Report',
+          title: 'Price Change Report',
           reportDate: historyDateFilter || today,
           todayStr: today,
           filtersSummary: filterParts.join(' | '),
           sortLabel: PRICE_COMPARE_SORT_LABELS[compareSortBy],
           summaryLine: `Records: ${rows.length.toLocaleString()} | Increases: ${incCount.toLocaleString()} | Reductions: ${decCount.toLocaleString()} | Net Price Diff: ${formatDiff(totalDiff)}`,
-          filenameBase: `daily-price-monitoring-${historyDateFilter || today}`,
-          sheetName: 'Price Monitoring',
+          filenameBase: `price-change-report-${historyDateFilter || today}`,
+          sheetName: 'Price Change Report',
           columns,
           rows,
           totalsRow: {
             0: 'TOTAL',
             2: `${rows.length.toLocaleString()} change(s)`,
-            6: totalDiff,
+            5: totalDiff,
           },
         });
         return;
@@ -1377,68 +1414,85 @@ export function StockReportsPanel({
 
         const columns: ReportColumn<PromoHistoryRecord>[] = [
           {
+            header: 'S/No',
+            excelWidth: 8,
+            pdfMaxChars: 6,
+            pdfRatio: 4,
+            type: 'number',
+            format: 'integer',
+            getValue: (_r, idx) => idx + 1,
+          },
+          {
             header: 'Item Code',
             excelWidth: 14,
-            pdfMaxChars: 12,
-            pdfRatio: 8,
+            pdfMaxChars: 9,
+            pdfRatio: 7,
             getValue: (r) => normalizeItemCodeNumber(r.itemCode),
           },
           {
             header: 'Item Description',
-            excelWidth: 36,
-            pdfMaxChars: 26,
-            pdfRatio: 19,
+            excelWidth: 38,
+            pdfMaxChars: 28,
+            pdfRatio: 18,
             getValue: (r) => r.itemName,
           },
           {
-            header: 'Department',
-            excelWidth: 18,
-            pdfMaxChars: 14,
-            pdfRatio: 10,
-            getValue: (r) => r.department || 'GENERAL',
-          },
-          {
-            header: 'Normal Price (GHS)',
-            excelWidth: 15,
-            pdfMaxChars: 10,
-            pdfRatio: 8,
+            header: 'Old Price',
+            excelWidth: 13,
+            pdfMaxChars: 9,
+            pdfRatio: 7,
             type: 'number',
-            getValue: (r) => r.normalPrice,
+            getValue: (r) => resolvePromoPrices(r).oldPrice,
           },
           {
-            header: 'Promo Price (GHS)',
-            excelWidth: 15,
-            pdfMaxChars: 10,
-            pdfRatio: 8,
+            header: 'New Price',
+            excelWidth: 13,
+            pdfMaxChars: 9,
+            pdfRatio: 7,
             type: 'number',
-            getValue: (r) => r.promoPrice,
+            getValue: (r) => resolvePromoPrices(r).newPrice,
           },
           {
-            header: 'Promo Start Date',
+            header: 'Old Promo Price',
             excelWidth: 15,
             pdfMaxChars: 10,
-            pdfRatio: 8,
-            getValue: (r) => r.promoStartDate || '—',
+            pdfRatio: 7,
+            type: 'number',
+            getValue: (r) => resolvePromoPrices(r).oldPromoPrice,
           },
           {
-            header: 'Promo End Date',
+            header: 'New Promo Price',
             excelWidth: 15,
             pdfMaxChars: 10,
-            pdfRatio: 8,
-            getValue: (r) => r.promoEndDate || '—',
+            pdfRatio: 7,
+            type: 'number',
+            getValue: (r) => resolvePromoPrices(r).newPromoPrice,
           },
           {
-            header: 'Date Recorded',
-            excelWidth: 14,
+            header: 'Promo Start Date - End Date',
+            excelWidth: 26,
+            pdfMaxChars: 23,
+            pdfRatio: 14,
+            getValue: (r) => formatPromoPeriod(r.promoStartDate, r.promoEndDate),
+          },
+          {
+            header: 'Promo Change',
+            excelWidth: 24,
+            pdfMaxChars: 19,
+            pdfRatio: 11,
+            getValue: (r) => describePromoChange(r, today),
+            getPdfTextColor: (r) =>
+              r.promoStatus === 'Ended' || r.changeReason === 'ended'
+                ? '0.784 0.086 0.114'
+                : r.changeReason === 'new_promo'
+                  ? '0.043 0.388 0.722'
+                  : '0.06 0.54 0.29',
+          },
+          {
+            header: 'Status',
+            excelWidth: 13,
             pdfMaxChars: 10,
-            pdfRatio: 8,
-            getValue: (r) => r.dateRecorded,
-          },
-          {
-            header: 'Promo Status',
-            excelWidth: 14,
-            pdfMaxChars: 12,
-            pdfRatio: 9,
+            pdfRatio: 7,
             getValue: (r) => formatPromoStatusDisplay(r.promoStatus),
             getPdfTextColor: (r) =>
               r.promoStatus === 'Ended'
@@ -1447,6 +1501,20 @@ export function StockReportsPanel({
                   ? '0.043 0.388 0.722'
                   : '0.06 0.54 0.29',
           },
+          {
+            header: 'Department',
+            excelWidth: 18,
+            pdfMaxChars: 13,
+            pdfRatio: 8,
+            getValue: (r) => r.department || 'GENERAL',
+          },
+          {
+            header: 'Date Recorded',
+            excelWidth: 14,
+            pdfMaxChars: 10,
+            pdfRatio: 7,
+            getValue: (r) => formatConsistentDate(r.dateRecorded) || r.dateRecorded,
+          },
         ];
 
         const activeC = rows.filter((r) => r.promoStatus === 'Active').length;
@@ -1454,20 +1522,20 @@ export function StockReportsPanel({
         const endedC = rows.filter((r) => r.promoStatus === 'Ended').length;
 
         await exportTabularReport(format, {
-          title: 'Daily Promo Monitoring Report',
+          title: 'Promo Price Report',
           reportDate: historyDateFilter || today,
           todayStr: today,
           filtersSummary: filterParts.join(' | '),
           sortLabel: PRICE_COMPARE_SORT_LABELS[compareSortBy],
           summaryLine: `Promos: ${rows.length.toLocaleString()} | Active: ${activeC} | Upcoming: ${upcomingC} | ${formatPromoStatusDisplay('Ended')}: ${endedC}`,
-          filenameBase: `daily-promo-monitoring-${historyDateFilter || today}`,
-          sheetName: 'Promo Monitoring',
+          filenameBase: `promo-price-report-${historyDateFilter || today}`,
+          sheetName: 'Promo Price Report',
           columns,
           rows,
           totalsRow: {
             0: 'TOTAL',
-            1: `${rows.length.toLocaleString()} promo record(s)`,
-            8: `${activeC} Active / ${endedC} ${formatPromoStatusDisplay('Ended')}`,
+            2: `${rows.length.toLocaleString()} promo record(s)`,
+            9: `${activeC} Active / ${endedC} Ended`,
           },
         });
         return;
@@ -1482,16 +1550,18 @@ export function StockReportsPanel({
 
         const columns: ReportColumn<PriceComparisonRecord>[] = [
           {
-            header: 'Report Date',
-            excelWidth: 13,
-            pdfMaxChars: 10,
-            pdfRatio: 8,
-            getValue: (r) => r.reportDate,
+            header: 'S/No',
+            excelWidth: 8,
+            pdfMaxChars: 6,
+            pdfRatio: 4,
+            type: 'number',
+            format: 'integer',
+            getValue: (_r, idx) => idx + 1,
           },
           {
             header: 'Item Code',
             excelWidth: 14,
-            pdfMaxChars: 12,
+            pdfMaxChars: 10,
             pdfRatio: 8,
             getValue: (r) => normalizeItemCodeNumber(r.itemCode),
           },
@@ -1504,43 +1574,45 @@ export function StockReportsPanel({
           },
           {
             header: 'Department',
-            excelWidth: 20,
-            pdfMaxChars: 15,
-            pdfRatio: 11,
+            excelWidth: 18,
+            pdfMaxChars: 14,
+            pdfRatio: 10,
             getValue: (r) => r.department || 'GENERAL',
           },
           {
-            header: 'DB Price (GHS)',
-            excelWidth: 15,
-            pdfMaxChars: 10,
-            pdfRatio: 8,
+            header: 'Old Price',
+            excelWidth: 13,
+            pdfMaxChars: 9,
+            pdfRatio: 7,
             type: 'number',
             getValue: (r) => r.dbSellingPrice,
           },
           {
-            header: 'Demaadi Live Price',
-            excelWidth: 18,
-            pdfMaxChars: 11,
-            pdfRatio: 9,
+            header: 'New Price',
+            excelWidth: 13,
+            pdfMaxChars: 9,
+            pdfRatio: 7,
             type: 'number',
             getValue: (r) => r.liveSellingPrice,
           },
           {
-            header: 'Price Diff (GHS)',
+            header: 'Price Difference',
             excelWidth: 16,
             pdfMaxChars: 10,
             pdfRatio: 8,
             type: 'number',
-            getValue: (r) => r.priceDiff,
-            getPdfTextColor: (r) =>
-              r.priceDiff > 0
+            getValue: (r) => computePriceDifference(r.dbSellingPrice, r.liveSellingPrice),
+            getPdfTextColor: (r) => {
+              const d = computePriceDifference(r.dbSellingPrice, r.liveSellingPrice);
+              return d > 0
                 ? '0.784 0.086 0.114'
-                : r.priceDiff < 0
+                : d < 0
                   ? '0.06 0.54 0.29'
-                  : '0.2 0.25 0.33',
+                  : '0.2 0.25 0.33';
+            },
           },
           {
-            header: 'DB Promo (GHS)',
+            header: 'Old Promo Price',
             excelWidth: 15,
             pdfMaxChars: 10,
             pdfRatio: 8,
@@ -1548,8 +1620,8 @@ export function StockReportsPanel({
             getValue: (r) => r.dbPromoPrice,
           },
           {
-            header: 'Live Promo (GHS)',
-            excelWidth: 16,
+            header: 'New Promo Price',
+            excelWidth: 15,
             pdfMaxChars: 10,
             pdfRatio: 8,
             type: 'number',
@@ -1559,7 +1631,7 @@ export function StockReportsPanel({
             header: 'Promo Diff / Status',
             excelWidth: 20,
             pdfMaxChars: 16,
-            pdfRatio: 12,
+            pdfRatio: 11,
             getValue: (r) => {
               if (r.isNewPromo) return `NEW (${r.livePromoPrice.toFixed(2)})`;
               if (r.isEndedPromo) {
@@ -1579,14 +1651,20 @@ export function StockReportsPanel({
           },
           {
             header: 'Checked At',
-            excelWidth: 22,
+            excelWidth: 20,
             pdfMaxChars: 16,
-            pdfRatio: 10,
+            pdfRatio: 9,
             getValue: (r) => r.checkedAt.slice(0, 19).replace('T', ' '),
           },
         ];
 
-        const totalPriceDiff = Math.round(rows.reduce((acc, r) => acc + r.priceDiff, 0) * 100) / 100;
+        const totalPriceDiff =
+          Math.round(
+            rows.reduce(
+              (acc, r) => acc + computePriceDifference(r.dbSellingPrice, r.liveSellingPrice),
+              0,
+            ) * 100,
+          ) / 100;
         const totalPromoDiff = Math.round(rows.reduce((acc, r) => acc + r.promoDiff, 0) * 100) / 100;
 
         await exportTabularReport(format, {
@@ -1659,93 +1737,192 @@ export function StockReportsPanel({
       if (searchUsed) {
         filterParts.push(`Search: "${searchUsed}"`);
       }
-      const columns: ReportColumn<StockReceiptRecord>[] = [
-        {
-          header: 'Store',
-          excelWidth: 20,
-          pdfMaxChars: 16,
-          pdfRatio: 10,
-          getValue: (r) => r.storeBranch || assignedStore || '',
-        },
-        {
-          header: 'Department',
-          excelWidth: 20,
-          pdfMaxChars: 15,
-          pdfRatio: 10,
-          getValue: (r) => r.department || 'GENERAL',
-        },
-        {
-          header: 'Item Code',
-          excelWidth: 14,
-          pdfMaxChars: 12,
-          pdfRatio: 8,
-          getValue: (r) => normalizeItemCodeNumber(r.itemCode),
-        },
-        {
-          header: 'Item Description',
-          excelWidth: 40,
-          pdfMaxChars: 30,
-          pdfRatio: 20,
-          getValue: (r) => r.itemName,
-        },
-        {
-          header: 'Barcode',
-          excelWidth: 18,
-          pdfMaxChars: 15,
-          pdfRatio: 10,
-          getValue: (r) => r.barcode || '',
-        },
-        {
-          header: 'Cartons',
-          excelWidth: 12,
-          pdfMaxChars: 8,
-          pdfRatio: 6,
-          type: 'number',
-          getValue: (r) => (typeof r.cartons === 'number' && r.cartons > 0 ? r.cartons : r.quantity),
-        },
-        {
-          header: 'Qty',
-          excelWidth: 12,
-          pdfMaxChars: 8,
-          pdfRatio: 6,
-          type: 'number',
-          getValue: (r) => r.quantity,
-        },
-        {
-          header: 'Received Date',
-          excelWidth: 14,
-          pdfMaxChars: 10,
-          pdfRatio: 8,
-          getValue: (r) => r.receivedDate,
-        },
-        {
-          header: 'Expiry Date',
-          excelWidth: 14,
-          pdfMaxChars: 10,
-          pdfRatio: 8,
-          getValue: (r) => r.expiryDate,
-        },
-        {
-          header: 'Expiry Status',
-          excelWidth: 24,
-          pdfMaxChars: 18,
-          pdfRatio: 11,
-          getValue: (r) => formatExpiryStatus(diffDaysFromToday(r.expiryDate, today)).label,
-          getPdfTextColor: (r) => {
-            const d = diffDaysFromToday(r.expiryDate, today);
-            if (d !== null && d <= 0) return '0.784 0.086 0.114';
-            if (d !== null && d <= 30) return '0.78 0.42 0.04';
-            return '0.06 0.54 0.29';
-          },
-        },
-        {
-          header: 'Received By',
-          excelWidth: 18,
-          pdfMaxChars: 14,
-          pdfRatio: 8,
-          getValue: (r) => r.receivedByName || r.receivedBy,
-        },
-      ];
+
+      const getStoreItemPrice = (r: StockReceiptRecord): number | string => {
+        const code = normalizeItemCodeNumber(r.itemCode);
+        const p = code ? catalogPriceMap.get(code) : undefined;
+        return typeof p === 'number' && p > 0 ? p : '';
+      };
+
+      const columns: ReportColumn<StockReceiptRecord>[] = isStoreExpiry
+        ? [
+            {
+              header: 'S/No',
+              excelWidth: 8,
+              pdfMaxChars: 6,
+              pdfRatio: 4,
+              type: 'number',
+              format: 'integer',
+              getValue: (_r, idx) => idx + 1,
+            },
+            {
+              header: 'Item Code',
+              excelWidth: 14,
+              pdfMaxChars: 10,
+              pdfRatio: 8,
+              getValue: (r) => normalizeItemCodeNumber(r.itemCode),
+            },
+            {
+              header: 'Item Description',
+              excelWidth: 42,
+              pdfMaxChars: 32,
+              pdfRatio: 22,
+              getValue: (r) => r.itemName,
+            },
+            {
+              header: 'Price',
+              excelWidth: 13,
+              pdfMaxChars: 9,
+              pdfRatio: 7,
+              type: 'number',
+              getValue: (r) => getStoreItemPrice(r),
+            },
+            {
+              header: 'Expiry Date',
+              excelWidth: 14,
+              pdfMaxChars: 10,
+              pdfRatio: 8,
+              getValue: (r) => formatConsistentDate(r.expiryDate) || r.expiryDate,
+            },
+            {
+              header: 'Quantity',
+              excelWidth: 12,
+              pdfMaxChars: 8,
+              pdfRatio: 7,
+              type: 'number',
+              getValue: (r) => r.quantity,
+            },
+            {
+              header: 'Remark',
+              excelWidth: 16,
+              pdfMaxChars: 13,
+              pdfRatio: 9,
+              getValue: (r) => getExpiryRemark(r.expiryDate, today).label,
+              getPdfTextColor: (r) => getExpiryRemark(r.expiryDate, today).pdfRgb,
+            },
+            {
+              header: 'Store',
+              excelWidth: 20,
+              pdfMaxChars: 15,
+              pdfRatio: 10,
+              getValue: (r) => r.storeBranch || assignedStore || '',
+            },
+            {
+              header: 'Department',
+              excelWidth: 18,
+              pdfMaxChars: 14,
+              pdfRatio: 9,
+              getValue: (r) => r.department || 'GENERAL',
+            },
+            {
+              header: 'Cartons',
+              excelWidth: 11,
+              pdfMaxChars: 7,
+              pdfRatio: 6,
+              type: 'number',
+              getValue: (r) =>
+                typeof r.cartons === 'number' && r.cartons > 0 ? r.cartons : r.quantity,
+            },
+            {
+              header: 'Received Date',
+              excelWidth: 14,
+              pdfMaxChars: 10,
+              pdfRatio: 8,
+              getValue: (r) => formatConsistentDate(r.receivedDate) || r.receivedDate,
+            },
+          ]
+        : [
+            {
+              header: 'Date Received',
+              excelWidth: 14,
+              pdfMaxChars: 10,
+              pdfRatio: 8,
+              getValue: (r) => formatConsistentDate(r.receivedDate) || r.receivedDate,
+            },
+            {
+              header: 'S/No',
+              excelWidth: 8,
+              pdfMaxChars: 6,
+              pdfRatio: 4,
+              type: 'number',
+              format: 'integer',
+              getValue: (_r, idx) => idx + 1,
+            },
+            {
+              header: 'Item Code',
+              excelWidth: 14,
+              pdfMaxChars: 10,
+              pdfRatio: 8,
+              getValue: (r) => normalizeItemCodeNumber(r.itemCode),
+            },
+            {
+              header: 'Item Description',
+              excelWidth: 40,
+              pdfMaxChars: 30,
+              pdfRatio: 20,
+              getValue: (r) => r.itemName,
+            },
+            {
+              header: 'Quantity Received',
+              excelWidth: 16,
+              pdfMaxChars: 9,
+              pdfRatio: 7,
+              type: 'number',
+              getValue: (r) => r.quantity,
+            },
+            {
+              header: 'Cartons',
+              excelWidth: 11,
+              pdfMaxChars: 7,
+              pdfRatio: 6,
+              type: 'number',
+              getValue: (r) =>
+                typeof r.cartons === 'number' && r.cartons > 0 ? r.cartons : r.quantity,
+            },
+            {
+              header: 'Expiry Date',
+              excelWidth: 14,
+              pdfMaxChars: 10,
+              pdfRatio: 8,
+              getValue: (r) => formatConsistentDate(r.expiryDate) || r.expiryDate,
+            },
+            {
+              header: 'Store',
+              excelWidth: 18,
+              pdfMaxChars: 14,
+              pdfRatio: 9,
+              getValue: (r) => r.storeBranch || assignedStore || '',
+            },
+            {
+              header: 'Department',
+              excelWidth: 18,
+              pdfMaxChars: 13,
+              pdfRatio: 8,
+              getValue: (r) => r.department || 'GENERAL',
+            },
+            {
+              header: 'Barcode',
+              excelWidth: 16,
+              pdfMaxChars: 14,
+              pdfRatio: 9,
+              getValue: (r) => r.barcode || '',
+            },
+            {
+              header: 'Received By',
+              excelWidth: 16,
+              pdfMaxChars: 13,
+              pdfRatio: 7,
+              getValue: (r) => r.receivedByName || r.receivedBy,
+            },
+            {
+              header: 'Remark',
+              excelWidth: 16,
+              pdfMaxChars: 13,
+              pdfRatio: 8,
+              getValue: (r) => getExpiryRemark(r.expiryDate, today).label,
+              getPdfTextColor: (r) => getExpiryRemark(r.expiryDate, today).pdfRgb,
+            },
+          ];
 
       const totalCartons = rows.reduce(
         (acc, r) => acc + (typeof r.cartons === 'number' && r.cartons > 0 ? r.cartons : r.quantity),
@@ -1766,12 +1943,19 @@ export function StockReportsPanel({
         sheetName: isStoreExpiry ? 'Store Expiry' : 'Stock Receipt',
         columns,
         rows,
-        totalsRow: {
-          0: 'TOTAL',
-          1: `${rows.length.toLocaleString()} entries`,
-          5: Math.round(totalCartons * 100) / 100,
-          6: Math.round(totalQty * 100) / 100,
-        },
+        totalsRow: isStoreExpiry
+          ? {
+              0: 'TOTAL',
+              2: `${rows.length.toLocaleString()} entries`,
+              5: Math.round(totalQty * 100) / 100,
+              9: Math.round(totalCartons * 100) / 100,
+            }
+          : {
+              0: 'TOTAL',
+              3: `${rows.length.toLocaleString()} entries`,
+              4: Math.round(totalQty * 100) / 100,
+              5: Math.round(totalCartons * 100) / 100,
+            },
       });
     } catch (err) {
       setRegNotice({
@@ -1958,55 +2142,62 @@ export function StockReportsPanel({
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                  <th className="px-3.5 py-3">Date Recorded</th>
-                  <th className="px-3.5 py-3">Item Code</th>
-                  <th className="px-3.5 py-3">Item Description</th>
-                  <th className="px-3.5 py-3">Department</th>
-                  <th className="px-3.5 py-3 text-right">Previous Price</th>
-                  <th className="px-3.5 py-3 text-right">New Price</th>
-                  <th className="px-3.5 py-3 text-right">Price Difference</th>
-                  <th className="px-3.5 py-3">Change</th>
+                  <th className="px-3 py-3 text-right">S/No</th>
+                  <th className="px-3 py-3">Item Code</th>
+                  <th className="px-3 py-3">Description</th>
+                  <th className="px-3 py-3 text-right">Old Price</th>
+                  <th className="px-3 py-3 text-right">New Price</th>
+                  <th className="px-3 py-3 text-right">Price Difference</th>
+                  <th className="px-3 py-3">Change Type</th>
+                  <th className="px-3 py-3">Department</th>
+                  <th className="px-3 py-3">Date Recorded</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredPriceHistoryRows.map((rec) => {
-                  const isInc = rec.changeType === 'increase' || rec.priceDiff > 0;
+                {filteredPriceHistoryRows.map((rec, idx) => {
+                  const diff = computePriceDifference(rec.previousPrice, rec.newPrice);
+                  const isInc = diff > 0;
                   const diffTone = isInc ? 'text-[#C8161D]' : 'text-[#0F8A4B]';
+                  const pct =
+                    rec.previousPrice > 0
+                      ? Math.round((diff / rec.previousPrice) * 10000) / 100
+                      : null;
                   return (
                     <tr key={rec.id} className="hover:bg-slate-50/70">
-                      <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
-                        {rec.dateRecorded}
+                      <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">
+                        {idx + 1}
                       </td>
-                      <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
+                      <td className="px-3 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
                         {normalizeItemCodeNumber(rec.itemCode) || '—'}
                       </td>
-                      <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
+                      <td className="max-w-xs px-3 py-2.5 font-semibold text-slate-900">
                         {rec.itemName}
                       </td>
-                      <td className="px-3.5 py-2.5 text-slate-600">
-                        {rec.department || 'GENERAL'}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                      <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
                         {formatGhs(rec.previousPrice)}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                      <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
                         {formatGhs(rec.newPrice)}
                       </td>
-                      <td className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${diffTone}`}>
+                      <td className={`px-3 py-2.5 text-right font-mono font-bold tabular-nums ${diffTone}`}>
                         <span className="inline-flex items-center justify-end gap-0.5">
                           {isInc ? (
                             <ArrowUpRight className="h-3.5 w-3.5" />
                           ) : (
                             <ArrowDownRight className="h-3.5 w-3.5" />
                           )}
-                          {formatDiff(rec.priceDiff)}
-                          {rec.priceDiffPct !== null
-                            ? ` (${rec.priceDiffPct > 0 ? '+' : ''}${rec.priceDiffPct}%)`
-                            : ''}
+                          {formatDiff(diff)}
+                          {pct !== null ? ` (${pct > 0 ? '+' : ''}${pct}%)` : ''}
                         </span>
                       </td>
-                      <td className={`px-3.5 py-2.5 font-bold ${diffTone}`}>
+                      <td className={`px-3 py-2.5 font-bold ${diffTone}`}>
                         {isInc ? 'Increase' : 'Reduction'}
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-600">
+                        {rec.department || 'GENERAL'}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-slate-700 tabular-nums">
+                        {formatConsistentDate(rec.dateRecorded) || rec.dateRecorded}
                       </td>
                     </tr>
                   );
@@ -2016,25 +2207,30 @@ export function StockReportsPanel({
           </div>
 
           <ul className="divide-y divide-slate-100 md:hidden">
-            {filteredPriceHistoryRows.map((rec) => {
-              const isInc = rec.changeType === 'increase' || rec.priceDiff > 0;
+            {filteredPriceHistoryRows.map((rec, idx) => {
+              const diff = computePriceDifference(rec.previousPrice, rec.newPrice);
+              const isInc = diff > 0;
               return (
                 <li key={rec.id} className="px-4 py-3 text-xs">
                   <div className="flex items-start justify-between gap-2">
-                    <p className="font-display text-sm font-bold text-slate-900">{rec.itemName}</p>
-                    <span className="shrink-0 font-mono font-bold text-slate-800">
+                    <p className="font-display text-sm font-bold text-slate-900">
+                      <span className="mr-1.5 font-mono text-xs text-slate-400">#{idx + 1}</span>
+                      {rec.itemName}
+                    </p>
+                    <span className="shrink-0 font-mono font-bold text-[#0B4EA2] tabular-nums">
                       {normalizeItemCodeNumber(rec.itemCode) || '—'}
                     </span>
                   </div>
                   <p className="mt-0.5 text-slate-500">
-                    {rec.department || 'GENERAL'} · Recorded {rec.dateRecorded}
+                    {rec.department || 'GENERAL'} · Recorded{' '}
+                    {formatConsistentDate(rec.dateRecorded) || rec.dateRecorded}
                   </p>
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 p-2 font-mono tabular-nums">
                     <span className="font-bold text-slate-900">
-                      GH₵ {formatGhs(rec.previousPrice)} → GH₵ {formatGhs(rec.newPrice)}
+                      Old: GH₵ {formatGhs(rec.previousPrice)} → New: GH₵ {formatGhs(rec.newPrice)}
                     </span>
                     <span className={`font-bold ${isInc ? 'text-[#C8161D]' : 'text-[#0F8A4B]'}`}>
-                      {isInc ? 'Increase' : 'Reduction'} ({formatDiff(rec.priceDiff)})
+                      {isInc ? 'Increase' : 'Reduction'} ({formatDiff(diff)})
                     </span>
                   </div>
                 </li>
@@ -2090,18 +2286,25 @@ export function StockReportsPanel({
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                  <th className="px-3.5 py-3">Item Code</th>
-                  <th className="px-3.5 py-3">Item Description</th>
-                  <th className="px-3.5 py-3 text-right">Normal Price</th>
-                  <th className="px-3.5 py-3 text-right">Promo Price</th>
-                  <th className="px-3.5 py-3">Promo Start Date</th>
-                  <th className="px-3.5 py-3">Promo End Date</th>
-                  <th className="px-3.5 py-3">Date Recorded</th>
-                  <th className="px-3.5 py-3">Promo Status</th>
+                  <th className="px-3 py-3 text-right">S/No</th>
+                  <th className="px-3 py-3">Item Code</th>
+                  <th className="px-3 py-3">Item Description</th>
+                  <th className="px-3 py-3 text-right">Old Price</th>
+                  <th className="px-3 py-3 text-right">New Price</th>
+                  <th className="px-3 py-3 text-right">Old Promo Price</th>
+                  <th className="px-3 py-3 text-right">New Promo Price</th>
+                  <th className="px-3 py-3">Promo Start Date - End Date</th>
+                  <th className="px-3 py-3">Promo Change</th>
+                  <th className="px-3 py-3">Status</th>
+                  <th className="px-3 py-3">Department</th>
+                  <th className="px-3 py-3">Date Recorded</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredPromoHistoryRows.map((rec) => {
+                {filteredPromoHistoryRows.map((rec, idx) => {
+                  const prices = resolvePromoPrices(rec);
+                  const periodLabel = formatPromoPeriod(rec.promoStartDate, rec.promoEndDate);
+                  const changeLabel = describePromoChange(rec, today);
                   const statusTone =
                     rec.promoStatus === 'Ended'
                       ? 'text-[#C8161D]'
@@ -2110,32 +2313,39 @@ export function StockReportsPanel({
                         : 'text-[#0F8A4B]';
                   return (
                     <tr key={rec.id} className="hover:bg-slate-50/70">
-                      <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
+                      <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">
+                        {idx + 1}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
                         {normalizeItemCodeNumber(rec.itemCode) || '—'}
                       </td>
-                      <td className="max-w-xs px-3.5 py-2.5 font-semibold text-slate-900">
-                        <span className="line-clamp-1">{rec.itemName}</span>
-                        <span className="block text-[11px] font-normal text-slate-500">
-                          {rec.department || 'GENERAL'} · {rec.changeReason.replace(/_/g, ' ')}
-                        </span>
+                      <td className="max-w-xs px-3 py-2.5 font-semibold text-slate-900">
+                        {rec.itemName}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
-                        {formatGhs(rec.normalPrice)}
+                      <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                        {formatGhs(prices.oldPrice)}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                        {formatGhs(rec.promoPrice)}
+                      <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                        {formatGhs(prices.newPrice)}
                       </td>
-                      <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
-                        {rec.promoStartDate || '—'}
+                      <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                        {prices.oldPromoPrice > 0 ? formatGhs(prices.oldPromoPrice) : '—'}
                       </td>
-                      <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
-                        {rec.promoEndDate || '—'}
+                      <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                        {prices.newPromoPrice > 0 ? formatGhs(prices.newPromoPrice) : '—'}
                       </td>
-                      <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
-                        {rec.dateRecorded}
+                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-700 tabular-nums">
+                        {periodLabel || '—'}
                       </td>
-                      <td className={`px-3.5 py-2.5 font-bold ${statusTone}`}>
+                      <td className={`px-3 py-2.5 font-bold ${statusTone}`}>{changeLabel}</td>
+                      <td className={`px-3 py-2.5 font-bold ${statusTone}`}>
                         {formatPromoStatusDisplay(rec.promoStatus)}
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-600">
+                        {rec.department || 'GENERAL'}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-slate-700 tabular-nums">
+                        {formatConsistentDate(rec.dateRecorded) || rec.dateRecorded}
                       </td>
                     </tr>
                   );
@@ -2145,7 +2355,10 @@ export function StockReportsPanel({
           </div>
 
           <ul className="divide-y divide-slate-100 md:hidden">
-            {filteredPromoHistoryRows.map((rec) => {
+            {filteredPromoHistoryRows.map((rec, idx) => {
+              const prices = resolvePromoPrices(rec);
+              const periodLabel = formatPromoPeriod(rec.promoStartDate, rec.promoEndDate);
+              const changeLabel = describePromoChange(rec, today);
               const statusTone =
                 rec.promoStatus === 'Ended'
                   ? 'text-[#C8161D]'
@@ -2155,28 +2368,41 @@ export function StockReportsPanel({
               return (
                 <li key={rec.id} className="px-4 py-3 text-xs">
                   <div className="flex items-start justify-between gap-2">
-                    <p className="font-display text-sm font-bold text-slate-900">{rec.itemName}</p>
+                    <p className="font-display text-sm font-bold text-slate-900">
+                      <span className="mr-1.5 font-mono text-xs text-slate-400">#{idx + 1}</span>
+                      {rec.itemName}
+                    </p>
                     <span className={`shrink-0 font-bold ${statusTone}`}>
                       {formatPromoStatusDisplay(rec.promoStatus)}
                     </span>
                   </div>
                   <p className="mt-0.5 font-mono text-slate-500">
-                    {normalizeItemCodeNumber(rec.itemCode) || '—'} · {rec.department || 'GENERAL'} · Recorded {rec.dateRecorded}
+                    <strong className="text-[#0B4EA2]">
+                      {normalizeItemCodeNumber(rec.itemCode) || '—'}
+                    </strong>{' '}
+                    · {changeLabel} · {rec.department || 'GENERAL'} · Recorded{' '}
+                    {formatConsistentDate(rec.dateRecorded) || rec.dateRecorded}
                   </p>
                   <div className="mt-2 grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-2 font-mono tabular-nums">
                     <div>
-                      <span className="block text-[11px] text-slate-500">Normal → Promo</span>
+                      <span className="block text-[11px] text-slate-500">Regular (Old → New)</span>
                       <span className="font-bold text-slate-900">
-                        {formatGhs(rec.normalPrice)} → {formatGhs(rec.promoPrice)}
+                        {formatGhs(prices.oldPrice)} → {formatGhs(prices.newPrice)}
                       </span>
                     </div>
-                    <div className="space-y-0.5">
-                      <span className="block text-[11px] text-slate-500">Promo Dates</span>
-                      <span className="block text-[11px] font-bold text-slate-900">
-                        Start: {rec.promoStartDate || '—'}
+                    <div>
+                      <span className="block text-[11px] text-slate-500">Promo (Old → New)</span>
+                      <span className="font-bold text-slate-900">
+                        {prices.oldPromoPrice > 0 ? formatGhs(prices.oldPromoPrice) : '—'} →{' '}
+                        {prices.newPromoPrice > 0 ? formatGhs(prices.newPromoPrice) : '—'}
+                      </span>
+                    </div>
+                    <div className="col-span-2">
+                      <span className="block text-[11px] text-slate-500">
+                        Promo Start Date - End Date
                       </span>
                       <span className="block text-[11px] font-bold text-slate-900">
-                        End: {rec.promoEndDate || '—'}
+                        {periodLabel || '—'}
                       </span>
                     </div>
                   </div>
@@ -2227,23 +2453,26 @@ export function StockReportsPanel({
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                  <th className="px-3.5 py-3">Item Code</th>
-                  <th className="px-3.5 py-3">Item Description</th>
-                  <th className="px-3.5 py-3">Department</th>
-                  <th className="px-3.5 py-3 text-right">DB Price</th>
-                  <th className="px-3.5 py-3 text-right">Demaadi Live</th>
-                  <th className="px-3.5 py-3 text-right">Price Diff</th>
-                  <th className="px-3.5 py-3 text-right">DB Promo</th>
-                  <th className="px-3.5 py-3 text-right">Live Promo</th>
-                  <th className="px-3.5 py-3 text-right">Promo Status / Diff</th>
+                  <th className="px-3 py-3 text-right">S/No</th>
+                  <th className="px-3 py-3">Item Code</th>
+                  <th className="px-3 py-3">Item Description</th>
+                  <th className="px-3 py-3">Department</th>
+                  <th className="px-3 py-3 text-right">Old Price</th>
+                  <th className="px-3 py-3 text-right">New Price</th>
+                  <th className="px-3 py-3 text-right">Price Difference</th>
+                  <th className="px-3 py-3 text-right">Old Promo Price</th>
+                  <th className="px-3 py-3 text-right">New Promo Price</th>
+                  <th className="px-3 py-3 text-right">Promo Diff / Status</th>
+                  <th className="px-3 py-3">Checked At</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {activePriceReportRows.map((rec) => {
+                {activePriceReportRows.map((rec, idx) => {
+                  const pDiff = computePriceDifference(rec.dbSellingPrice, rec.liveSellingPrice);
                   const priceDiffTone =
-                    rec.priceDiff > 0
+                    pDiff > 0
                       ? 'text-[#C8161D]'
-                      : rec.priceDiff < 0
+                      : pDiff < 0
                         ? 'text-[#0F8A4B]'
                         : 'text-slate-500';
                   const promoStatusText = rec.isNewPromo
@@ -2264,32 +2493,35 @@ export function StockReportsPanel({
                           : 'text-slate-500';
                   return (
                     <tr key={rec.id} className="hover:bg-slate-50/70">
-                      <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
+                      <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">
+                        {idx + 1}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
                         {normalizeItemCodeNumber(rec.itemCode) || '—'}
                       </td>
-                      <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
+                      <td className="max-w-xs px-3 py-2.5 font-semibold text-slate-900">
                         {rec.itemName}
                       </td>
-                      <td className="px-3.5 py-2.5 text-slate-600">
+                      <td className="px-3 py-2.5 text-slate-600">
                         {rec.department || 'GENERAL'}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                      <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
                         {formatGhs(rec.dbSellingPrice)}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                      <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
                         {formatGhs(rec.liveSellingPrice)}
                       </td>
                       <td
-                        className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${priceDiffTone}`}
+                        className={`px-3 py-2.5 text-right font-mono font-bold tabular-nums ${priceDiffTone}`}
                       >
-                        {rec.hasPriceChange ? (
+                        {Math.abs(pDiff) >= 0.005 ? (
                           <span className="inline-flex items-center justify-end gap-0.5">
-                            {rec.priceDiff > 0 ? (
+                            {pDiff > 0 ? (
                               <ArrowUpRight className="h-3.5 w-3.5" />
                             ) : (
                               <ArrowDownRight className="h-3.5 w-3.5" />
                             )}
-                            {formatDiff(rec.priceDiff)}
+                            {formatDiff(pDiff)}
                             {rec.priceDiffPct !== null
                               ? ` (${rec.priceDiffPct > 0 ? '+' : ''}${rec.priceDiffPct}%)`
                               : ''}
@@ -2298,16 +2530,19 @@ export function StockReportsPanel({
                           '—'
                         )}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                      <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
                         {formatGhs(rec.dbPromoPrice)}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                      <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
                         {formatGhs(rec.livePromoPrice)}
                       </td>
                       <td
-                        className={`px-3.5 py-2.5 text-right font-mono font-bold tabular-nums ${promoTone}`}
+                        className={`px-3 py-2.5 text-right font-mono font-bold tabular-nums ${promoTone}`}
                       >
                         {promoStatusText}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-600 tabular-nums">
+                        {rec.checkedAt.slice(0, 19).replace('T', ' ')}
                       </td>
                     </tr>
                   );
@@ -2317,11 +2552,14 @@ export function StockReportsPanel({
           </div>
 
           <ul className="divide-y divide-slate-100 md:hidden">
-            {activePriceReportRows.map((rec) => (
+            {activePriceReportRows.map((rec, idx) => (
               <li key={rec.id} className="px-4 py-3 text-xs">
                 <div className="flex items-start justify-between gap-2">
-                  <p className="font-display text-sm font-bold text-slate-900">{rec.itemName}</p>
-                  <span className="shrink-0 font-mono font-bold text-slate-800">
+                  <p className="font-display text-sm font-bold text-slate-900">
+                    <span className="mr-1.5 font-mono text-xs text-slate-400">#{idx + 1}</span>
+                    {rec.itemName}
+                  </p>
+                  <span className="shrink-0 font-mono font-bold text-[#0B4EA2] tabular-nums">
                     {normalizeItemCodeNumber(rec.itemCode) || '—'}
                   </span>
                 </div>
@@ -3388,6 +3626,7 @@ export function StockReportsPanel({
                       | 'all'
                       | 'new_promo'
                       | 'price_changed'
+                      | 'regular_price_changed'
                       | 'period_changed'
                       | 'ended',
                   )
@@ -3397,6 +3636,7 @@ export function StockReportsPanel({
                 <option value="all">All Changes</option>
                 <option value="new_promo">New Promotion</option>
                 <option value="price_changed">Promo Price Change</option>
+                <option value="regular_price_changed">Regular Price Change</option>
                 <option value="period_changed">Promo Period Change</option>
                 <option value="ended">Promo Ended</option>
               </select>
@@ -4333,34 +4573,29 @@ export function StockReportsPanel({
                   <table className="w-full border-collapse text-left text-xs">
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                        <th className="px-3.5 py-3">Store / Zone / Dept</th>
-                        <th className="px-3.5 py-3">Group / Sub Group</th>
+                        <th className="px-3 py-3 text-right">S/No</th>
                         <th className="px-3.5 py-3">Item Code</th>
                         <th className="px-3.5 py-3">Item Description</th>
-                        <th className="px-3.5 py-3">Lot No.</th>
-                        <th className="px-3.5 py-3 text-right">Bal. Qty</th>
                         <th className="px-3.5 py-3 text-right">Price</th>
-                        <th className="px-3.5 py-3 text-right">Value</th>
                         <th className="px-3.5 py-3">Expiry Date</th>
-                        <th className="px-3.5 py-3">Status</th>
+                        <th className="px-3.5 py-3 text-right">Quantity</th>
+                        <th className="px-3.5 py-3">Remark</th>
+                        <th className="px-3.5 py-3">Store</th>
+                        <th className="px-3.5 py-3">Zone</th>
+                        <th className="px-3.5 py-3">Department</th>
+                        <th className="px-3.5 py-3">Lot No.</th>
+                        <th className="px-3.5 py-3 text-right">Value (GHS)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {regData.records.map((rec) => {
-                        const daysLeft = diffDaysFromToday(rec.expiryDate, today);
-                        const status = formatExpiryStatus(daysLeft);
+                      {regData.records.map((rec, idx) => {
+                        const serialNo = (regData.page - 1) * regData.pageSize + idx + 1;
+                        const remark = getExpiryRemark(rec.expiryDate, today);
+                        const formattedExp = formatConsistentDate(rec.expiryDate) || rec.expiryDate;
                         return (
                           <tr key={rec.id} className="hover:bg-slate-50/70">
-                            <td className="px-3.5 py-2.5 text-slate-700">
-                              <span className="font-bold text-[#0B1220]">{rec.store}</span>
-                              <span className="block text-xs font-medium text-slate-700">
-                                {rec.zone}
-                              </span>
-                              <span className="block text-xs text-slate-500">{rec.department}</span>
-                            </td>
-                            <td className="px-3.5 py-2.5 text-slate-700">
-                              <span className="font-semibold text-slate-800">{rec.group}</span>
-                              <span className="block text-xs text-slate-500">{rec.subGroup}</span>
+                            <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">
+                              {serialNo}
                             </td>
                             <td className="px-3.5 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
                               {normalizeItemCodeNumber(rec.itemCode) || '—'}
@@ -4368,8 +4603,14 @@ export function StockReportsPanel({
                             <td className="max-w-xs px-3.5 py-2.5 font-semibold text-slate-900">
                               <span className="line-clamp-2">{rec.itemName}</span>
                             </td>
-                            <td className="px-3.5 py-2.5 font-mono font-semibold text-slate-700">
-                              {rec.lotNo}
+                            <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                              {rec.price.toLocaleString(undefined, {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                              {formattedExp}
                             </td>
                             <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
                               {rec.balanceQty.toLocaleString(undefined, {
@@ -4377,23 +4618,26 @@ export function StockReportsPanel({
                                 maximumFractionDigits: 2,
                               })}
                             </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
-                              {rec.price.toLocaleString(undefined, {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
+                            <td className={`px-3.5 py-2.5 font-bold whitespace-nowrap ${remark.toneClass}`}>
+                              {remark.label || '—'}
+                            </td>
+                            <td className="px-3.5 py-2.5 font-bold text-[#0B1220] whitespace-nowrap">
+                              {rec.store}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-slate-700 whitespace-nowrap">
+                              {rec.zone}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-slate-600 whitespace-nowrap">
+                              {rec.department}
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono font-semibold text-slate-700">
+                              {rec.lotNo}
                             </td>
                             <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
                               {rec.valueOfGoods.toLocaleString(undefined, {
                                 minimumFractionDigits: 2,
                                 maximumFractionDigits: 2,
                               })}
-                            </td>
-                            <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900 tabular-nums">
-                              {rec.expiryDate}
-                            </td>
-                            <td className={`px-3.5 py-2.5 font-bold ${status.toneClass}`}>
-                              {status.label}
                             </td>
                           </tr>
                         );
@@ -4403,21 +4647,23 @@ export function StockReportsPanel({
                 </div>
 
                 <ul className="divide-y divide-slate-100 md:hidden">
-                  {regData.records.map((rec) => {
-                    const daysLeft = diffDaysFromToday(rec.expiryDate, today);
-                    const status = formatExpiryStatus(daysLeft);
+                  {regData.records.map((rec, idx) => {
+                    const serialNo = (regData.page - 1) * regData.pageSize + idx + 1;
+                    const remark = getExpiryRemark(rec.expiryDate, today);
+                    const formattedExp = formatConsistentDate(rec.expiryDate) || rec.expiryDate;
                     return (
                       <li key={rec.id} className="px-4 py-3 text-xs">
                         <div className="flex items-start justify-between gap-2">
-                          <p className="font-display text-sm font-bold text-slate-900">
-                            {rec.itemName}
-                          </p>
-                          <span className="shrink-0 font-mono text-sm font-extrabold text-slate-900 tabular-nums">
-                            GH₵{' '}
-                            {rec.valueOfGoods.toLocaleString(undefined, {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                            })}
+                          <div className="min-w-0">
+                            <span className="font-mono text-[11px] font-bold text-slate-400 tabular-nums">
+                              #{serialNo}
+                            </span>
+                            <p className="font-display text-sm font-bold text-slate-900">
+                              {rec.itemName}
+                            </p>
+                          </div>
+                          <span className={`shrink-0 font-bold whitespace-nowrap ${remark.toneClass}`}>
+                            {remark.label || '—'}
                           </span>
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
@@ -4425,23 +4671,43 @@ export function StockReportsPanel({
                             Item Code: {normalizeItemCodeNumber(rec.itemCode) || '—'}
                           </span>
                           <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            Price{' '}
+                            {rec.price.toLocaleString(undefined, {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono font-semibold text-slate-800">
+                            Exp {formattedExp}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono font-bold text-slate-900 tabular-nums">
+                            Qty{' '}
+                            {rec.balanceQty.toLocaleString(undefined, {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                          </span>
+                          <span aria-hidden="true">·</span>
                           <span className="font-bold text-[#0B1220]">{rec.store}</span>
                           <span aria-hidden="true">·</span>
                           <span className="font-semibold text-slate-800">{rec.zone}</span>
                           <span aria-hidden="true">·</span>
-                          <span>{rec.subGroup}</span>
+                          <span>{rec.department}</span>
                           <span aria-hidden="true">·</span>
                           <span>
                             Lot <strong className="font-mono">{rec.lotNo}</strong>
                           </span>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono">Qty {rec.balanceQty}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono font-semibold text-slate-800">
-                            Exp {rec.expiryDate}
+                          <span className="font-mono font-bold text-slate-900 tabular-nums">
+                            Val GH₵{' '}
+                            {rec.valueOfGoods.toLocaleString(undefined, {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
                           </span>
-                          <span aria-hidden="true">·</span>
-                          <span className={`font-bold ${status.toneClass}`}>{status.label}</span>
                         </div>
                       </li>
                     );
@@ -4505,54 +4771,62 @@ export function StockReportsPanel({
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                      <th className="px-3.5 py-3">Date Received</th>
-                      <th className="px-3.5 py-3">Store / Dept</th>
-                      <th className="px-3.5 py-3">Item Code</th>
-                      <th className="px-3.5 py-3">Description</th>
-                      <th className="px-3.5 py-3 text-right">Cartons</th>
-                      <th className="px-3.5 py-3 text-right">Qty</th>
-                      <th className="px-3.5 py-3">Expiry Date</th>
-                      <th className="px-3.5 py-3">Expiry Status</th>
+                      <th className="px-3 py-3 text-right">S/No</th>
+                      <th className="px-3 py-3">Item Code</th>
+                      <th className="px-3 py-3">Item Description</th>
+                      <th className="px-3 py-3 text-right">Price</th>
+                      <th className="px-3 py-3">Expiry Date</th>
+                      <th className="px-3 py-3 text-right">Quantity</th>
+                      <th className="px-3 py-3">Remark</th>
+                      <th className="px-3 py-3">Store</th>
+                      <th className="px-3 py-3">Department</th>
+                      <th className="px-3 py-3 text-right">Cartons</th>
+                      <th className="px-3 py-3">Received Date</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {expiryFiltered.map((rec) => {
-                      const daysLeft = diffDaysFromToday(rec.expiryDate, today);
-                      const status = formatExpiryStatus(daysLeft);
+                    {expiryFiltered.map((rec, idx) => {
+                      const code = normalizeItemCodeNumber(rec.itemCode);
+                      const price = code ? catalogPriceMap.get(code) : undefined;
+                      const remark = getExpiryRemark(rec.expiryDate, today);
                       const cartons =
                         typeof rec.cartons === 'number' && rec.cartons > 0
                           ? rec.cartons
                           : rec.quantity;
                       return (
                         <tr key={rec.id} className="hover:bg-slate-50/70">
-                          <td className="px-3.5 py-2.5 font-mono text-slate-700 tabular-nums">
-                            {rec.receivedDate}
+                          <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">
+                            {idx + 1}
                           </td>
-                          <td className="px-3.5 py-2.5 text-slate-700">
-                            <span className="font-semibold text-slate-900">
-                              {rec.storeBranch || assignedStore}
-                            </span>
-                            <span className="block text-xs text-slate-500">
-                              {rec.department || 'GENERAL'}
-                            </span>
+                          <td className="px-3 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
+                            {code || '—'}
                           </td>
-                          <td className="px-3.5 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
-                            {normalizeItemCodeNumber(rec.itemCode) || '—'}
-                          </td>
-                          <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
+                          <td className="max-w-xs px-3 py-2.5 font-semibold text-slate-900">
                             {rec.itemName}
                           </td>
-                          <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                            {cartons}
+                          <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                            {typeof price === 'number' && price > 0 ? price.toFixed(2) : '—'}
                           </td>
-                          <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono font-bold text-slate-900 tabular-nums">
+                            {formatConsistentDate(rec.expiryDate) || rec.expiryDate}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
                             {rec.quantity}
                           </td>
-                          <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900 tabular-nums">
-                            {rec.expiryDate}
+                          <td className={`px-3 py-2.5 font-bold ${remark.toneClass}`}>
+                            {remark.label || '—'}
                           </td>
-                          <td className={`px-3.5 py-2.5 font-bold ${status.toneClass}`}>
-                            {status.label}
+                          <td className="px-3 py-2.5 font-semibold text-slate-900">
+                            {rec.storeBranch || assignedStore}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-600">
+                            {rec.department || 'GENERAL'}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                            {cartons}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-700 tabular-nums">
+                            {formatConsistentDate(rec.receivedDate) || rec.receivedDate}
                           </td>
                         </tr>
                       );
@@ -4562,9 +4836,10 @@ export function StockReportsPanel({
               </div>
 
               <ul className="divide-y divide-slate-100 md:hidden">
-                {expiryFiltered.map((rec) => {
-                  const daysLeft = diffDaysFromToday(rec.expiryDate, today);
-                  const status = formatExpiryStatus(daysLeft);
+                {expiryFiltered.map((rec, idx) => {
+                  const code = normalizeItemCodeNumber(rec.itemCode);
+                  const price = code ? catalogPriceMap.get(code) : undefined;
+                  const remark = getExpiryRemark(rec.expiryDate, today);
                   const cartons =
                     typeof rec.cartons === 'number' && rec.cartons > 0
                       ? rec.cartons
@@ -4573,28 +4848,47 @@ export function StockReportsPanel({
                     <li key={rec.id} className="px-4 py-3 text-xs">
                       <div className="flex items-start justify-between gap-2">
                         <p className="font-display text-sm font-bold text-slate-900">
+                          <span className="mr-1.5 font-mono text-xs text-slate-400">
+                            #{idx + 1}
+                          </span>
                           {rec.itemName}
                         </p>
-                        <span className="shrink-0 font-mono text-sm font-extrabold text-slate-900 tabular-nums">
-                          {cartons} ctn · Qty {rec.quantity}
+                        <span className={`shrink-0 font-bold ${remark.toneClass}`}>
+                          {remark.label || '—'}
                         </span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
                         <span className="font-mono font-bold text-[#0B4EA2] tabular-nums">
-                          Item Code: {normalizeItemCodeNumber(rec.itemCode) || '—'}
+                          Item Code: {code || '—'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          Price:{' '}
+                          <strong className="font-mono text-slate-900">
+                            {typeof price === 'number' && price > 0 ? price.toFixed(2) : '—'}
+                          </strong>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          Exp:{' '}
+                          <strong className="font-mono text-slate-900">
+                            {formatConsistentDate(rec.expiryDate) || rec.expiryDate}
+                          </strong>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          Qty: <strong className="font-mono text-slate-900">{rec.quantity}</strong>{' '}
+                          ({cartons} ctn)
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{rec.department || 'GENERAL'}</span>
                         <span aria-hidden="true">·</span>
                         <span>
-                          Rec: <strong className="font-mono">{rec.receivedDate}</strong>
+                          Rec:{' '}
+                          <strong className="font-mono">
+                            {formatConsistentDate(rec.receivedDate) || rec.receivedDate}
+                          </strong>
                         </span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          Exp: <strong className="font-mono">{rec.expiryDate}</strong>
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className={`font-bold ${status.toneClass}`}>{status.label}</span>
                       </div>
                     </li>
                   );
@@ -4606,14 +4900,14 @@ export function StockReportsPanel({
       );
     }
 
-    // Stock Receipt preview (with explicit Item Code column in every table)
+    // Stock Receipt preview — EXACT mandatory sequence: Date Received | S/No | Item Code | Item Description | ...
     return (
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
         {isLoading ? (
           <p className="py-10 text-center text-xs font-medium text-slate-500">
             Loading stock receipt report...
           </p>
-        ) : itemDateBreakdown.length === 0 ? (
+        ) : receiptFiltered.length === 0 ? (
           <div className="px-4 py-10 text-center">
             <Calendar className="mx-auto h-7 w-7 text-slate-300" />
             <p className="mt-2 text-sm font-bold text-slate-700">
@@ -4624,67 +4918,131 @@ export function StockReportsPanel({
             </p>
           </div>
         ) : (
-          <ul className="divide-y divide-slate-100 px-3 sm:px-4">
-            {itemDateBreakdown.map((group) => (
-              <li key={`${group.itemCode}-${group.department}`} className="py-3.5">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="font-display text-sm font-bold text-slate-900">
-                      {group.itemName}
-                    </p>
-                    <p className="mt-0.5 font-mono text-xs text-slate-500">
-                      Item Code: <strong className="text-[#0B4EA2]">{normalizeItemCodeNumber(group.itemCode) || '—'}</strong> · Dept:{' '}
-                      {group.department}
-                      {group.storeBranch ? ` · Store: ${group.storeBranch}` : ''}
-                      {group.barcode ? ` · Barcode: ${group.barcode}` : ''}
-                    </p>
-                  </div>
-                  <p className="font-mono text-sm font-extrabold text-[#0B63B8] tabular-nums">
-                    {group.totalCartons} ctn · Qty {group.totalQty}
-                  </p>
-                </div>
-
-                <div className="mt-2 overflow-x-auto">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-100 bg-slate-50/70 text-xs font-bold text-slate-600">
-                        <th className="px-2.5 py-2">Item Code</th>
-                        <th className="px-2.5 py-2">Date Received</th>
-                        <th className="px-2.5 py-2">No. of Cartons</th>
-                        <th className="px-2.5 py-2">Qty</th>
-                        <th className="px-2.5 py-2">Expiry Date</th>
-                        <th className="px-2.5 py-2">Store</th>
+          <>
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
+                    <th className="px-3 py-3">Date Received</th>
+                    <th className="px-3 py-3 text-right">S/No</th>
+                    <th className="px-3 py-3">Item Code</th>
+                    <th className="px-3 py-3">Item Description</th>
+                    <th className="px-3 py-3 text-right">Quantity Received</th>
+                    <th className="px-3 py-3 text-right">Cartons</th>
+                    <th className="px-3 py-3">Expiry Date</th>
+                    <th className="px-3 py-3">Store</th>
+                    <th className="px-3 py-3">Department</th>
+                    <th className="px-3 py-3">Barcode</th>
+                    <th className="px-3 py-3">Received By</th>
+                    <th className="px-3 py-3">Remark</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {receiptFiltered.map((rec, idx) => {
+                    const code = normalizeItemCodeNumber(rec.itemCode);
+                    const remark = getExpiryRemark(rec.expiryDate, today);
+                    const cartons =
+                      typeof rec.cartons === 'number' && rec.cartons > 0
+                        ? rec.cartons
+                        : rec.quantity;
+                    return (
+                      <tr key={rec.id} className="hover:bg-slate-50/70">
+                        <td className="whitespace-nowrap px-3 py-2.5 font-mono font-semibold text-slate-800 tabular-nums">
+                          {formatConsistentDate(rec.receivedDate) || rec.receivedDate}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">
+                          {idx + 1}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
+                          {code || '—'}
+                        </td>
+                        <td className="max-w-xs px-3 py-2.5 font-semibold text-slate-900">
+                          {rec.itemName}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {rec.quantity}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {cartons}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-700 tabular-nums">
+                          {formatConsistentDate(rec.expiryDate) || rec.expiryDate}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-700">
+                          {rec.storeBranch || assignedStore || '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-600">
+                          {rec.department || 'GENERAL'}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-slate-600 tabular-nums">
+                          {rec.barcode || '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-600">
+                          {rec.receivedByName || rec.receivedBy || '—'}
+                        </td>
+                        <td className={`px-3 py-2.5 font-bold ${remark.toneClass}`}>
+                          {remark.label || '—'}
+                        </td>
                       </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-50">
-                      {group.entries.map((e) => (
-                        <tr key={e.id}>
-                          <td className="px-2.5 py-1.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
-                            {normalizeItemCodeNumber(group.itemCode) || '—'}
-                          </td>
-                          <td className="px-2.5 py-1.5 font-mono font-semibold text-slate-800 tabular-nums">
-                            {e.receivedDate}
-                          </td>
-                          <td className="px-2.5 py-1.5 font-mono font-bold text-slate-900 tabular-nums">
-                            {e.cartons}
-                          </td>
-                          <td className="px-2.5 py-1.5 font-mono font-bold text-slate-900 tabular-nums">
-                            {e.quantity}
-                          </td>
-                          <td className="px-2.5 py-1.5 font-mono text-slate-700 tabular-nums">
-                            {e.expiryDate}
-                          </td>
-                          <td className="px-2.5 py-1.5 text-slate-600">
-                            {e.storeBranch || assignedStore}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </li>
-            ))}
-          </ul>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <ul className="divide-y divide-slate-100 md:hidden">
+              {receiptFiltered.map((rec, idx) => {
+                const code = normalizeItemCodeNumber(rec.itemCode);
+                const remark = getExpiryRemark(rec.expiryDate, today);
+                const cartons =
+                  typeof rec.cartons === 'number' && rec.cartons > 0
+                    ? rec.cartons
+                    : rec.quantity;
+                return (
+                  <li key={rec.id} className="px-4 py-3 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="font-display text-sm font-bold text-slate-900">
+                        <span className="mr-1.5 font-mono text-xs text-slate-400">#{idx + 1}</span>
+                        {rec.itemName}
+                      </p>
+                      <span className="shrink-0 font-mono text-xs font-extrabold text-[#0B63B8] tabular-nums">
+                        {formatConsistentDate(rec.receivedDate) || rec.receivedDate}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
+                      <span className="font-mono font-bold text-[#0B4EA2] tabular-nums">
+                        Item Code: {code || '—'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Qty: <strong className="font-mono text-slate-900">{rec.quantity}</strong>{' '}
+                        ({cartons} ctn)
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Exp:{' '}
+                        <strong className="font-mono">
+                          {formatConsistentDate(rec.expiryDate) || rec.expiryDate}
+                        </strong>
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{rec.storeBranch || assignedStore}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{rec.department || 'GENERAL'}</span>
+                      {rec.barcode && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">BC: {rec.barcode}</span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span className={`font-bold ${remark.toneClass}`}>{remark.label || '—'}</span>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </>
         )}
       </div>
     );

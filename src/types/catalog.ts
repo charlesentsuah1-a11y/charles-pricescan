@@ -579,7 +579,12 @@ export interface PriceHistoryRecord {
 
 export type PromoLifecycleStatus = 'Upcoming' | 'Active' | 'Ended';
 
-export type PromoChangeReason = 'new_promo' | 'price_changed' | 'period_changed' | 'ended';
+export type PromoChangeReason =
+  | 'new_promo'
+  | 'price_changed'
+  | 'regular_price_changed'
+  | 'period_changed'
+  | 'ended';
 
 export interface PromoHistoryRecord {
   id: string;
@@ -590,8 +595,11 @@ export interface PromoHistoryRecord {
   itemName: string;
   department: string;
   normalPrice: number;
+  previousNormalPrice?: number;
+  newNormalPrice?: number;
   promoPrice: number;
   previousPromoPrice?: number;
+  newPromoPrice?: number;
   promoDiscount?: number;
   promoDiscountPct?: number | null;
   promoStartDate: string;

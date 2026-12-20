@@ -647,6 +647,9 @@ async function runServerDailyMidnightSync(options?: {
     return buildDailySyncStatusResponse();
   }
   const existingMeta = await readDailySyncMeta();
+  if (dailyServerSyncRunning) {
+    return buildDailySyncStatusResponse();
+  }
   if (!options?.force && existingMeta.lastSyncDate === today) {
     return buildDailySyncStatusResponse();
   }
@@ -1071,7 +1074,13 @@ async function runServerDailyMidnightSync(options?: {
           });
         }
 
-        if (isNewPromo || isEndedPromo || hasPromoChange || isPromoPeriodChanged) {
+        if (
+          isNewPromo ||
+          isEndedPromo ||
+          hasPromoChange ||
+          isPromoPeriodChanged ||
+          (hasPriceChange && hasValidLivePromo)
+        ) {
           const promoStatus = isEndedPromo
             ? 'Ended'
             : computePromoLifecycleStatus({
@@ -1087,8 +1096,11 @@ async function runServerDailyMidnightSync(options?: {
             barcode: live.barcode || existing?.barcode,
             department: live.department || existing?.category || 'GENERAL',
             normalPrice: resolvedSellingPrice,
+            previousNormalPrice: dbSellingPrice > 0 ? dbSellingPrice : resolvedSellingPrice,
+            newNormalPrice: resolvedSellingPrice,
             promoPrice: isEndedPromo ? dbPromoPrice : effectiveLivePromoPrice,
             previousPromoPrice: dbPromoPrice > 0 ? dbPromoPrice : undefined,
+            newPromoPrice: isEndedPromo ? 0 : effectiveLivePromoPrice,
             promoDiscount: isEndedPromo ? 0 : promoDiscount,
             promoDiscountPct: isEndedPromo ? null : promoDiscountPct,
             promoStartDate: isEndedPromo
@@ -1107,7 +1119,9 @@ async function runServerDailyMidnightSync(options?: {
                 ? 'ended'
                 : hasPromoChange
                   ? 'price_changed'
-                  : 'period_changed',
+                  : isPromoPeriodChanged
+                    ? 'period_changed'
+                    : 'regular_price_changed',
             endedDate: isEndedPromo ? livePromoEnd || prevPromoEnd || today : undefined,
             detectedAt: nowIso,
             syncRef,
@@ -2543,15 +2557,55 @@ export async function createExpressApp(options?: {
       }
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
         force?: unknown;
+        async?: unknown;
       };
       // Default to manual (force: true) for direct user triggers; automated clients send { force: false }.
       const force = body.force !== false;
+      const runAsync = body.async === true;
+      const triggerSource: 'scheduled' | 'manual' = force ? 'manual' : 'scheduled';
+      const triggeredBy = force
+        ? req.authUser?.username || req.authUser?.email || 'manual-user'
+        : 'auto-00:00-gmt';
+
+      if (runAsync) {
+        if (!dailyServerSyncRunning) {
+          void runServerDailyMidnightSync({force, triggerSource, triggeredBy}).catch((err) => {
+            console.error('[Demaadi Manual Sync] Async run failed:', err);
+          });
+          // Return immediate running snapshot so mobile clients stream progress via /status
+          const snapshot = await buildDailySyncStatusResponse();
+          res.status(202).json({
+            ...snapshot,
+            ok: true,
+            running: true,
+            progress: snapshot.progress ?? {
+              phase: 'loading',
+              syncRef: snapshot.syncRef || `SYNC-${getMonitorDateString().replace(/-/g, '')}-PENDING`,
+              totalCount: 0,
+              processedCount: 0,
+              percent: 0,
+              startedAt: new Date().toISOString(),
+              priceChangeCount: 0,
+              promoChangeCount: 0,
+              newPromoCount: 0,
+              promoUpdatedCount: 0,
+              endedPromoCount: 0,
+              updatedProductsCount: 0,
+              attentionCount: 0,
+              failedCount: 0,
+            },
+          });
+          return;
+        }
+        const status = await buildDailySyncStatusResponse();
+        res.status(202).json(status);
+        return;
+      }
+
       const status = await runServerDailyMidnightSync({
         force,
-        triggerSource: force ? 'manual' : 'scheduled',
-        triggeredBy: force
-          ? req.authUser?.username || req.authUser?.email || 'manual-user'
-          : 'auto-00:00-gmt',
+        triggerSource,
+        triggeredBy,
       });
       res.json(status);
     } catch (err) {
