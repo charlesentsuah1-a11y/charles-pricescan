@@ -17,6 +17,10 @@ import {
   lookupItemCodeByName,
   normalizeItemCodeNumber,
 } from '../src/utils/itemCode.ts';
+import {
+  consolidateExpiryRegisterRecords,
+  sortExpiryRegisterRecords,
+} from '../src/utils/reportStandards.ts';
 import {parseExpiryRegisterCsv} from './expiryCsvParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -631,55 +635,6 @@ function filterTupleIndices(
   };
 }
 
-function sortMatchedIndices(
-  dataset: ExpiryRegisterDataset,
-  zoneStores: string[],
-  matchedIndices: number[],
-  sortBy: ExpirySortOption = 'expiryAsc',
-): void {
-  const tuples = dataset.items;
-  if (sortBy === 'expiryAsc') {
-    matchedIndices.sort(
-      (ia, ib) => tuples[ia][6].localeCompare(tuples[ib][6]) || tuples[ib][9] - tuples[ia][9],
-    );
-  } else if (sortBy === 'expiryDesc') {
-    matchedIndices.sort(
-      (ia, ib) => tuples[ib][6].localeCompare(tuples[ia][6]) || tuples[ib][9] - tuples[ia][9],
-    );
-  } else if (sortBy === 'valueDesc') {
-    matchedIndices.sort((ia, ib) => tuples[ib][9] - tuples[ia][9]);
-  } else if (sortBy === 'valueAsc') {
-    matchedIndices.sort((ia, ib) => tuples[ia][9] - tuples[ib][9]);
-  } else if (sortBy === 'qtyDesc') {
-    matchedIndices.sort((ia, ib) => tuples[ib][7] - tuples[ia][7]);
-  } else if (sortBy === 'qtyAsc') {
-    matchedIndices.sort((ia, ib) => tuples[ia][7] - tuples[ib][7]);
-  } else if (sortBy === 'nameAsc') {
-    matchedIndices.sort((ia, ib) => tuples[ia][4].localeCompare(tuples[ib][4]));
-  } else if (sortBy === 'nameDesc') {
-    matchedIndices.sort((ia, ib) => tuples[ib][4].localeCompare(tuples[ia][4]));
-  } else if (sortBy === 'zoneAsc') {
-    matchedIndices.sort(
-      (ia, ib) =>
-        (dataset.zones[tuples[ia][0]] ?? '').localeCompare(dataset.zones[tuples[ib][0]] ?? '') ||
-        tuples[ia][6].localeCompare(tuples[ib][6]),
-    );
-  } else if (sortBy === 'storeAsc') {
-    matchedIndices.sort(
-      (ia, ib) =>
-        (zoneStores[tuples[ia][0]] ?? '').localeCompare(zoneStores[tuples[ib][0]] ?? '') ||
-        tuples[ia][6].localeCompare(tuples[ib][6]),
-    );
-  } else if (sortBy === 'deptAsc') {
-    matchedIndices.sort(
-      (ia, ib) =>
-        (dataset.departments[tuples[ia][1]] ?? '').localeCompare(
-          dataset.departments[tuples[ib][1]] ?? '',
-        ) || tuples[ia][6].localeCompare(tuples[ib][6]),
-    );
-  }
-}
-
 function hydrateRecord(
   dataset: ExpiryRegisterDataset,
   zoneStores: string[],
@@ -704,19 +659,46 @@ function hydrateRecord(
   };
 }
 
+function buildConsolidatedExpiryResult(
+  dataset: ExpiryRegisterDataset,
+  zoneStores: string[],
+  matchedIndices: number[],
+  todayStr: string,
+  sortBy: ExpirySortOption = 'expiryAsc',
+): {records: ExpiryRegisterRecord[]; summary: ExpiryRegisterSummary} {
+  const rawRecords = new Array<ExpiryRegisterRecord>(matchedIndices.length);
+  for (let i = 0; i < matchedIndices.length; i += 1) {
+    rawRecords[i] = hydrateRecord(dataset, zoneStores, matchedIndices[i]);
+  }
+  const consolidated = consolidateExpiryRegisterRecords(rawRecords, todayStr);
+  const sorted = sortExpiryRegisterRecords(consolidated.records, sortBy);
+  return {
+    records: sorted,
+    summary: {
+      totalRecords: dataset.count,
+      ...consolidated.summary,
+    },
+  };
+}
+
 export function queryExpiryRegister(
   dataset: ExpiryRegisterDataset,
   params: ExpiryQueryParams,
 ): ExpiryRegisterQueryResponse {
   const pageSize = Math.max(10, Math.min(200, Number(params.pageSize) || 50));
-  const {zoneStores, matchedIndices, summary, facets} = filterTupleIndices(dataset, params);
-  sortMatchedIndices(dataset, zoneStores, matchedIndices, params.sortBy || 'expiryAsc');
+  const {todayStr, zoneStores, matchedIndices, facets} = filterTupleIndices(dataset, params);
+  const {records: consolidatedRecords, summary} = buildConsolidatedExpiryResult(
+    dataset,
+    zoneStores,
+    matchedIndices,
+    todayStr,
+    params.sortBy || 'expiryAsc',
+  );
 
-  const totalPages = Math.max(1, Math.ceil(matchedIndices.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(consolidatedRecords.length / pageSize));
   const requestedPage = Math.max(1, Math.floor(Number(params.page) || 1));
   const page = Math.min(requestedPage, totalPages);
   const start = (page - 1) * pageSize;
-  const pageSlice = matchedIndices.slice(start, start + pageSize);
 
   return {
     ok: true,
@@ -727,7 +709,7 @@ export function queryExpiryRegister(
     page,
     pageSize,
     totalPages,
-    records: pageSlice.map((idx) => hydrateRecord(dataset, zoneStores, idx)),
+    records: consolidatedRecords.slice(start, start + pageSize),
     summary,
     facets,
   };
@@ -744,16 +726,17 @@ export function getFilteredExpiryExportPayload(
   records: ExpiryRegisterRecord[];
 } {
   const sortBy = params.sortBy || 'expiryAsc';
-  const {todayStr, zoneStores, matchedIndices, filtersSummary, summary} = filterTupleIndices(
+  const {todayStr, zoneStores, matchedIndices, filtersSummary} = filterTupleIndices(
     dataset,
     params,
   );
-  sortMatchedIndices(dataset, zoneStores, matchedIndices, sortBy);
-
-  const records = new Array<ExpiryRegisterRecord>(matchedIndices.length);
-  for (let i = 0; i < matchedIndices.length; i += 1) {
-    records[i] = hydrateRecord(dataset, zoneStores, matchedIndices[i]);
-  }
+  const {records, summary} = buildConsolidatedExpiryResult(
+    dataset,
+    zoneStores,
+    matchedIndices,
+    todayStr,
+    sortBy,
+  );
 
   return {
     todayStr,

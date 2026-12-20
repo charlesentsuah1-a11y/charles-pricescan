@@ -25,6 +25,8 @@ import {mergeDepartmentOptions, normalizeDepartmentLabel} from '../constants/dep
 import {normalizeItemCodeNumber} from '../utils/itemCode.ts';
 import {
   computePriceDifference,
+  consolidateStockReceiptRecords,
+  dedupeByKeyLatest,
   describePromoChange,
   formatConsistentDate,
   formatPromoPeriod,
@@ -720,7 +722,7 @@ export function StockReportsPanel({
       }
       return true;
     });
-    return sortReceiptRows(filtered, storeSortBy);
+    return sortReceiptRows(consolidateStockReceiptRecords(filtered), storeSortBy);
   }, [
     scopedReceipts,
     today,
@@ -757,9 +759,10 @@ export function StockReportsPanel({
   }, [expiryFiltered, today]);
 
   const expiryAlertTotals = useMemo(() => {
+    const consolidated = consolidateStockReceiptRecords(scopedReceipts);
     let expired = 0;
     let due30 = 0;
-    for (const r of scopedReceipts) {
+    for (const r of consolidated) {
       const d = diffDaysFromToday(r.expiryDate, today);
       if (d === null) continue;
       if (d < 0) expired += 1;
@@ -784,7 +787,7 @@ export function StockReportsPanel({
       }
       return true;
     });
-    return sortReceiptRows(filtered, storeSortBy);
+    return sortReceiptRows(consolidateStockReceiptRecords(filtered), storeSortBy);
   }, [scopedReceipts, receivedFrom, receivedTo, receiptSearch, sortReceiptRows, storeSortBy]);
 
   const activeRows =
@@ -953,7 +956,17 @@ export function StockReportsPanel({
       return true;
     });
 
-    const sorted = [...filtered];
+    const deduped = dedupeByKeyLatest(
+      filtered,
+      (rec) => {
+        const code = normalizeItemCodeNumber(rec.itemCode);
+        const itemKey = code || rec.itemName.trim().replace(/\s+/g, ' ').toUpperCase();
+        return `${itemKey}||${formatConsistentDate(rec.dateRecorded) || rec.dateRecorded}`;
+      },
+      (rec) => rec.detectedAt || rec.dateRecorded,
+    );
+
+    const sorted = [...deduped];
     if (compareSortBy === 'diffDesc') {
       sorted.sort((a, b) => Math.abs(b.priceDiff) - Math.abs(a.priceDiff));
     } else if (compareSortBy === 'increaseDesc') {
@@ -1068,7 +1081,17 @@ export function StockReportsPanel({
       return true;
     });
 
-    const sorted = [...filtered];
+    const deduped = dedupeByKeyLatest(
+      filtered,
+      (rec) => {
+        const code = normalizeItemCodeNumber(rec.itemCode);
+        const itemKey = code || rec.itemName.trim().replace(/\s+/g, ' ').toUpperCase();
+        return `${itemKey}||${formatConsistentDate(rec.dateRecorded) || rec.dateRecorded}||${rec.changeReason}`;
+      },
+      (rec) => rec.detectedAt || rec.dateRecorded,
+    );
+
+    const sorted = [...deduped];
     if (compareSortBy === 'diffDesc') {
       sorted.sort((a, b) => (b.normalPrice - b.promoPrice) - (a.normalPrice - a.promoPrice));
     } else if (compareSortBy === 'increaseDesc') {
@@ -1140,7 +1163,16 @@ export function StockReportsPanel({
       return -rec.dbPromoPrice;
     };
 
-    const sorted = [...filtered];
+    const deduped = dedupeByKeyLatest(
+      filtered,
+      (rec) => {
+        const code = normalizeItemCodeNumber(rec.itemCode);
+        return code || rec.itemName.trim().replace(/\s+/g, ' ').toUpperCase();
+      },
+      (rec) => rec.checkedAt || rec.reportDate,
+    );
+
+    const sorted = [...deduped];
     if (compareSortBy === 'diffDesc') {
       sorted.sort((a, b) => Math.abs(primaryDiff(b)) - Math.abs(primaryDiff(a)));
     } else if (compareSortBy === 'increaseDesc') {

@@ -60,6 +60,10 @@ import {
   type ReportExportFormat,
   triggerBlobDownload,
 } from '../utils/reportExporters.ts';
+import {
+  consolidateExpiryRegisterRecords,
+  sortExpiryRegisterRecords,
+} from '../utils/reportStandards.ts';
 
 const DB_NAME = 'demaadi_catalog_db';
 const DB_VERSION = 6;
@@ -3088,9 +3092,6 @@ function queryLocalExpiryDataset(
     maxExpiry = maxExpiry && maxExpiry < b ? maxExpiry : b;
   }
 
-  const plus7Str = addDaysToIsoString(todayStr, 7);
-  const plus14Str = addDaysToIsoString(todayStr, 14);
-  const plus30Str = addDaysToIsoString(todayStr, 30);
   const rawSearch = (params.q ?? '').trim().toUpperCase();
   const hasSearch = rawSearch.length > 0;
 
@@ -3100,14 +3101,6 @@ function queryLocalExpiryDataset(
   const subGroupBitmap = new Uint8Array(dataset.subGroups.length);
 
   const matchedIndices: number[] = [];
-  let totalQty = 0;
-  let totalValue = 0;
-  let expiredCount = 0;
-  let expiredValue = 0;
-  let expiring7DaysCount = 0;
-  let expiring14DaysCount = 0;
-  let expiring30DaysCount = 0;
-  let expiring30DaysValue = 0;
 
   const tuples = dataset.items;
   for (let i = 0; i < tuples.length; i += 1) {
@@ -3146,73 +3139,15 @@ function queryLocalExpiryDataset(
     }
 
     matchedIndices.push(i);
-    totalQty += t[7];
-    totalValue += t[9];
-    if (expDate < todayStr) {
-      expiredCount += 1;
-      expiredValue += t[9];
-    } else {
-      if (expDate <= plus7Str) expiring7DaysCount += 1;
-      if (expDate <= plus14Str) expiring14DaysCount += 1;
-      if (expDate <= plus30Str) {
-        expiring30DaysCount += 1;
-        expiring30DaysValue += t[9];
-      }
-    }
   }
 
-  const sortBy = params.sortBy || 'expiryAsc';
-  if (sortBy === 'expiryAsc') {
-    matchedIndices.sort(
-      (ia, ib) => tuples[ia][6].localeCompare(tuples[ib][6]) || tuples[ib][9] - tuples[ia][9],
-    );
-  } else if (sortBy === 'expiryDesc') {
-    matchedIndices.sort(
-      (ia, ib) => tuples[ib][6].localeCompare(tuples[ia][6]) || tuples[ib][9] - tuples[ia][9],
-    );
-  } else if (sortBy === 'valueDesc') {
-    matchedIndices.sort((ia, ib) => tuples[ib][9] - tuples[ia][9]);
-  } else if (sortBy === 'valueAsc') {
-    matchedIndices.sort((ia, ib) => tuples[ia][9] - tuples[ib][9]);
-  } else if (sortBy === 'qtyDesc') {
-    matchedIndices.sort((ia, ib) => tuples[ib][7] - tuples[ia][7]);
-  } else if (sortBy === 'qtyAsc') {
-    matchedIndices.sort((ia, ib) => tuples[ia][7] - tuples[ib][7]);
-  } else if (sortBy === 'nameAsc') {
-    matchedIndices.sort((ia, ib) => tuples[ia][4].localeCompare(tuples[ib][4]));
-  } else if (sortBy === 'nameDesc') {
-    matchedIndices.sort((ia, ib) => tuples[ib][4].localeCompare(tuples[ia][4]));
-  } else if (sortBy === 'zoneAsc') {
-    matchedIndices.sort(
-      (ia, ib) =>
-        (dataset.zones[tuples[ia][0]] ?? '').localeCompare(dataset.zones[tuples[ib][0]] ?? '') ||
-        tuples[ia][6].localeCompare(tuples[ib][6]),
-    );
-  } else if (sortBy === 'storeAsc') {
-    matchedIndices.sort(
-      (ia, ib) =>
-        (zoneStores[tuples[ia][0]] ?? '').localeCompare(zoneStores[tuples[ib][0]] ?? '') ||
-        tuples[ia][6].localeCompare(tuples[ib][6]),
-    );
-  } else if (sortBy === 'deptAsc') {
-    matchedIndices.sort(
-      (ia, ib) =>
-        (dataset.departments[tuples[ia][1]] ?? '').localeCompare(
-          dataset.departments[tuples[ib][1]] ?? '',
-        ) || tuples[ia][6].localeCompare(tuples[ib][6]),
-    );
-  }
-
-  const pageSize = Math.max(10, Math.min(200, Number(params.pageSize) || 50));
-  const totalPages = Math.max(1, Math.ceil(matchedIndices.length / pageSize));
-  const page = Math.min(Math.max(1, Math.floor(Number(params.page) || 1)), totalPages);
-  const start = (page - 1) * pageSize;
-
-  const records: ExpiryRegisterRecord[] = matchedIndices.slice(start, start + pageSize).map((idx) => {
+  const rawMatched: ExpiryRegisterRecord[] = new Array(matchedIndices.length);
+  for (let i = 0; i < matchedIndices.length; i += 1) {
+    const idx = matchedIndices[i];
     const t = tuples[idx];
     const zoneName = dataset.zones[t[0]] ?? 'UNSPECIFIED';
     const itemCode = resolveLocalExpiryItemCode(t, codeIndex) || undefined;
-    return {
+    rawMatched[i] = {
       id: `exp-${idx}`,
       itemCode,
       store: zoneStores[t[0]] ?? deriveStoreFromZone(zoneName),
@@ -3227,7 +3162,17 @@ function queryLocalExpiryDataset(
       price: t[8],
       valueOfGoods: t[9],
     };
-  });
+  }
+
+  const sortBy = params.sortBy || 'expiryAsc';
+  const consolidated = consolidateExpiryRegisterRecords(rawMatched, todayStr);
+  const sortedRecords = sortExpiryRegisterRecords(consolidated.records, sortBy);
+
+  const pageSize = Math.max(10, Math.min(200, Number(params.pageSize) || 50));
+  const totalPages = Math.max(1, Math.ceil(sortedRecords.length / pageSize));
+  const page = Math.min(Math.max(1, Math.floor(Number(params.page) || 1)), totalPages);
+  const start = (page - 1) * pageSize;
+  const records = sortedRecords.slice(start, start + pageSize);
 
   const collect = (arr: string[], bitmap?: Uint8Array) =>
     arr
@@ -3269,15 +3214,7 @@ function queryLocalExpiryDataset(
     filtersSummary: filterParts.length > 0 ? filterParts.join(' | ') : 'All Records',
     summary: {
       totalRecords: dataset.count,
-      matchingRecords: matchedIndices.length,
-      totalQty: Math.round(totalQty * 100) / 100,
-      totalValue: Math.round(totalValue * 100) / 100,
-      expiredCount,
-      expiredValue: Math.round(expiredValue * 100) / 100,
-      expiring7DaysCount,
-      expiring14DaysCount,
-      expiring30DaysCount,
-      expiring30DaysValue: Math.round(expiring30DaysValue * 100) / 100,
+      ...consolidated.summary,
     },
     facets: {
       stores: Array.from(storesSet).sort((a, b) => a.localeCompare(b)),
