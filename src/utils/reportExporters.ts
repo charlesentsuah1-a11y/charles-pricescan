@@ -1,4 +1,5 @@
 import type {ExpiryRegisterRecord, ExpiryRegisterSummary} from '../types/catalog.ts';
+import {normalizeItemCodeNumber} from './itemCode.ts';
 
 export type ReportExportFormat = 'pdf' | 'xlsx' | 'xls' | 'ods' | 'csv';
 
@@ -982,7 +983,7 @@ export async function exportExpiryRegisterOffline(
       excelWidth: 16,
       pdfMaxChars: 12,
       pdfRatio: 8,
-      getValue: (r) => r.itemCode || '',
+      getValue: (r) => normalizeItemCodeNumber(r.itemCode),
     },
     {
       header: 'Item Description',

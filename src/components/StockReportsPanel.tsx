@@ -22,6 +22,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {mergeDepartmentOptions, normalizeDepartmentLabel} from '../constants/departments.ts';
+import {normalizeItemCodeNumber} from '../utils/itemCode.ts';
 import {
   DEFAULT_STORE_BRANCHES,
   resolveKnownOrCustomBranch,
@@ -1269,7 +1270,7 @@ export function StockReportsPanel({
             excelWidth: 14,
             pdfMaxChars: 12,
             pdfRatio: 9,
-            getValue: (r) => r.itemCode,
+            getValue: (r) => normalizeItemCodeNumber(r.itemCode),
           },
           {
             header: 'Item Description',
@@ -1380,7 +1381,7 @@ export function StockReportsPanel({
             excelWidth: 14,
             pdfMaxChars: 12,
             pdfRatio: 8,
-            getValue: (r) => r.itemCode,
+            getValue: (r) => normalizeItemCodeNumber(r.itemCode),
           },
           {
             header: 'Item Description',
@@ -1492,7 +1493,7 @@ export function StockReportsPanel({
             excelWidth: 14,
             pdfMaxChars: 12,
             pdfRatio: 8,
-            getValue: (r) => r.itemCode,
+            getValue: (r) => normalizeItemCodeNumber(r.itemCode),
           },
           {
             header: 'Item Description',
@@ -1678,7 +1679,7 @@ export function StockReportsPanel({
           excelWidth: 14,
           pdfMaxChars: 12,
           pdfRatio: 8,
-          getValue: (r) => r.itemCode,
+          getValue: (r) => normalizeItemCodeNumber(r.itemCode),
         },
         {
           header: 'Item Description',
@@ -1977,7 +1978,7 @@ export function StockReportsPanel({
                         {rec.dateRecorded}
                       </td>
                       <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
-                        {rec.itemCode}
+                        {normalizeItemCodeNumber(rec.itemCode) || '—'}
                       </td>
                       <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
                         {rec.itemName}
@@ -2022,7 +2023,7 @@ export function StockReportsPanel({
                   <div className="flex items-start justify-between gap-2">
                     <p className="font-display text-sm font-bold text-slate-900">{rec.itemName}</p>
                     <span className="shrink-0 font-mono font-bold text-slate-800">
-                      {rec.itemCode}
+                      {normalizeItemCodeNumber(rec.itemCode) || '—'}
                     </span>
                   </div>
                   <p className="mt-0.5 text-slate-500">
@@ -2110,7 +2111,7 @@ export function StockReportsPanel({
                   return (
                     <tr key={rec.id} className="hover:bg-slate-50/70">
                       <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
-                        {rec.itemCode}
+                        {normalizeItemCodeNumber(rec.itemCode) || '—'}
                       </td>
                       <td className="max-w-xs px-3.5 py-2.5 font-semibold text-slate-900">
                         <span className="line-clamp-1">{rec.itemName}</span>
@@ -2160,7 +2161,7 @@ export function StockReportsPanel({
                     </span>
                   </div>
                   <p className="mt-0.5 font-mono text-slate-500">
-                    {rec.itemCode} · {rec.department || 'GENERAL'} · Recorded {rec.dateRecorded}
+                    {normalizeItemCodeNumber(rec.itemCode) || '—'} · {rec.department || 'GENERAL'} · Recorded {rec.dateRecorded}
                   </p>
                   <div className="mt-2 grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-2 font-mono tabular-nums">
                     <div>
@@ -2264,7 +2265,7 @@ export function StockReportsPanel({
                   return (
                     <tr key={rec.id} className="hover:bg-slate-50/70">
                       <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900">
-                        {rec.itemCode}
+                        {normalizeItemCodeNumber(rec.itemCode) || '—'}
                       </td>
                       <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
                         {rec.itemName}
@@ -2321,7 +2322,7 @@ export function StockReportsPanel({
                 <div className="flex items-start justify-between gap-2">
                   <p className="font-display text-sm font-bold text-slate-900">{rec.itemName}</p>
                   <span className="shrink-0 font-mono font-bold text-slate-800">
-                    {rec.itemCode}
+                    {normalizeItemCodeNumber(rec.itemCode) || '—'}
                   </span>
                 </div>
                 <p className="mt-0.5 text-slate-500">{rec.department || 'GENERAL'}</p>
@@ -4362,7 +4363,7 @@ export function StockReportsPanel({
                               <span className="block text-xs text-slate-500">{rec.subGroup}</span>
                             </td>
                             <td className="px-3.5 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
-                              {rec.itemCode || '—'}
+                              {normalizeItemCodeNumber(rec.itemCode) || '—'}
                             </td>
                             <td className="max-w-xs px-3.5 py-2.5 font-semibold text-slate-900">
                               <span className="line-clamp-2">{rec.itemName}</span>
@@ -4421,7 +4422,7 @@ export function StockReportsPanel({
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
                           <span className="font-mono font-extrabold text-[#0B4EA2] tabular-nums">
-                            Item Code: {rec.itemCode || '—'}
+                            Item Code: {normalizeItemCodeNumber(rec.itemCode) || '—'}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-bold text-[#0B1220]">{rec.store}</span>
@@ -4536,7 +4537,7 @@ export function StockReportsPanel({
                             </span>
                           </td>
                           <td className="px-3.5 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
-                            {rec.itemCode}
+                            {normalizeItemCodeNumber(rec.itemCode) || '—'}
                           </td>
                           <td className="max-w-xs truncate px-3.5 py-2.5 font-semibold text-slate-900">
                             {rec.itemName}
@@ -4580,7 +4581,7 @@ export function StockReportsPanel({
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600">
                         <span className="font-mono font-bold text-[#0B4EA2] tabular-nums">
-                          Item Code: {rec.itemCode}
+                          Item Code: {normalizeItemCodeNumber(rec.itemCode) || '—'}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{rec.department || 'GENERAL'}</span>
@@ -4632,7 +4633,7 @@ export function StockReportsPanel({
                       {group.itemName}
                     </p>
                     <p className="mt-0.5 font-mono text-xs text-slate-500">
-                      Item Code: <strong className="text-[#0B4EA2]">{group.itemCode}</strong> · Dept:{' '}
+                      Item Code: <strong className="text-[#0B4EA2]">{normalizeItemCodeNumber(group.itemCode) || '—'}</strong> · Dept:{' '}
                       {group.department}
                       {group.storeBranch ? ` · Store: ${group.storeBranch}` : ''}
                       {group.barcode ? ` · Barcode: ${group.barcode}` : ''}
@@ -4659,7 +4660,7 @@ export function StockReportsPanel({
                       {group.entries.map((e) => (
                         <tr key={e.id}>
                           <td className="px-2.5 py-1.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
-                            {group.itemCode}
+                            {normalizeItemCodeNumber(group.itemCode) || '—'}
                           </td>
                           <td className="px-2.5 py-1.5 font-mono font-semibold text-slate-800 tabular-nums">
                             {e.receivedDate}
@@ -4762,7 +4763,7 @@ export function StockReportsPanel({
             <p className="mt-1.5 text-xs font-medium text-slate-600">
               Choose a report below, set your filters, export in your preferred format, and check
               the summary and preview. Every report includes the{' '}
-              <strong className="text-[#0B4EA2]">Item Code</strong> column.
+              <strong className="text-[#0B4EA2]">Item Code</strong> column (the 6-or-less digit item code number).
             </p>
             {pendingCount > 0 &&
               (activeCategory === 'receipts' ||

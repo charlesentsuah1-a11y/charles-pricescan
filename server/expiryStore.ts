@@ -10,6 +10,13 @@ import type {
   ExpiryRegisterSummary,
 } from '../src/types/catalog.ts';
 import {deriveStoreFromZone} from '../src/utils/expiryStoreMapping.ts';
+import {
+  addCatalogCodeEntry,
+  type CatalogCodeNameIndex,
+  createCatalogCodeNameIndex,
+  lookupItemCodeByName,
+  normalizeItemCodeNumber,
+} from '../src/utils/itemCode.ts';
 import {parseExpiryRegisterCsv} from './expiryCsvParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -27,26 +34,13 @@ const BUNDLED_CSV_CANDIDATES = [
   path.resolve(ROOT_DIR, 'data/EXPIRY.csv'),
 ];
 
-interface CatalogCodeLookup {
-  exact: Map<string, string>;
-  normalized: Map<string, string>;
-}
+let cachedCatalogCodeLookup: CatalogCodeNameIndex | null = null;
 
-let cachedCatalogCodeLookup: CatalogCodeLookup | null = null;
-
-function normalizeItemNameKey(raw: string): string {
-  return raw
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, ' ')
-    .trim();
-}
-
-function getCatalogCodeLookup(): CatalogCodeLookup {
+function getCatalogCodeLookup(): CatalogCodeNameIndex {
   if (cachedCatalogCodeLookup) {
     return cachedCatalogCodeLookup;
   }
-  const exact = new Map<string, string>();
-  const normalized = new Map<string, string>();
+  const index = createCatalogCodeNameIndex();
   for (const candidate of CATALOG_FILE_CANDIDATES) {
     try {
       if (!fs.existsSync(candidate)) continue;
@@ -56,32 +50,21 @@ function getCatalogCodeLookup(): CatalogCodeLookup {
       if (!Array.isArray(parsed.items)) continue;
       for (const row of parsed.items) {
         if (!Array.isArray(row)) continue;
-        const code = String(row[0] ?? '').trim();
-        const name = String(row[1] ?? '').trim().toUpperCase();
-        if (!code || !name) continue;
-        if (!exact.has(name)) exact.set(name, code);
-        const normKey = normalizeItemNameKey(name);
-        if (normKey && !normalized.has(normKey)) normalized.set(normKey, code);
+        addCatalogCodeEntry(index, row[0], row[1], row[3]);
       }
       break;
     } catch {
       // Try next candidate
     }
   }
-  cachedCatalogCodeLookup = {exact, normalized};
+  cachedCatalogCodeLookup = index;
   return cachedCatalogCodeLookup;
 }
 
 function resolveExpiryItemCode(t: ExpiryRegisterDataset['items'][number]): string {
-  const explicit = typeof t[10] === 'string' ? t[10].trim() : '';
+  const explicit = normalizeItemCodeNumber(t[10]);
   if (explicit) return explicit;
-  const rawName = String(t[4] ?? '').trim().toUpperCase();
-  if (!rawName) return '';
-  const lookup = getCatalogCodeLookup();
-  const exactHit = lookup.exact.get(rawName);
-  if (exactHit) return exactHit;
-  const normHit = lookup.normalized.get(normalizeItemNameKey(rawName));
-  return normHit || '';
+  return lookupItemCodeByName(getCatalogCodeLookup(), t[4], t[8]);
 }
 
 const REDIS_META_KEY = 'expiry_register:meta';

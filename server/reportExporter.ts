@@ -1,5 +1,6 @@
 import zlib from 'zlib';
 import type {ExpiryRegisterRecord, ExpiryRegisterSummary} from '../src/types/catalog.ts';
+import {normalizeItemCodeNumber} from '../src/utils/itemCode.ts';
 
 export interface ExpiryExportMeta {
   title: string;
@@ -98,7 +99,7 @@ export function buildExpiryCsvBuffer(
         r.department,
         r.group,
         r.subGroup,
-        r.itemCode || '',
+        normalizeItemCodeNumber(r.itemCode),
         r.itemName,
         r.lotNo,
         r.expiryDate,
@@ -320,7 +321,7 @@ export function buildExpiryXlsxBuffer(
         xmlStrCell(2, rowNum, r.department, 0),
         xmlStrCell(3, rowNum, r.group, 0),
         xmlStrCell(4, rowNum, r.subGroup, 0),
-        xmlStrCell(5, rowNum, r.itemCode || '', 0),
+        xmlStrCell(5, rowNum, normalizeItemCodeNumber(r.itemCode), 0),
         xmlStrCell(6, rowNum, r.itemName, 0),
         xmlStrCell(7, rowNum, r.lotNo, 0),
         xmlStrCell(8, rowNum, r.expiryDate, 0),
@@ -488,7 +489,7 @@ export function buildExpiryXlsBuffer(
         `<Cell><Data ss:Type="String">${escapeXml(r.department)}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.group)}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.subGroup)}</Data></Cell>`,
-        `<Cell><Data ss:Type="String">${escapeXml(r.itemCode || '')}</Data></Cell>`,
+        `<Cell><Data ss:Type="String">${escapeXml(normalizeItemCodeNumber(r.itemCode))}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.itemName)}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.lotNo)}</Data></Cell>`,
         `<Cell><Data ss:Type="String">${escapeXml(r.expiryDate)}</Data></Cell>`,
@@ -593,7 +594,7 @@ export function buildExpiryOdsBuffer(
         odsStrCell(r.department),
         odsStrCell(r.group),
         odsStrCell(r.subGroup),
-        odsStrCell(r.itemCode || ''),
+        odsStrCell(normalizeItemCodeNumber(r.itemCode)),
         odsStrCell(r.itemName),
         odsStrCell(r.lotNo),
         odsStrCell(r.expiryDate),
@@ -824,7 +825,7 @@ export function buildExpiryPdfBuffer(
           rec.zone,
           rec.department,
           `${rec.group} / ${rec.subGroup}`,
-          rec.itemCode || '',
+          normalizeItemCodeNumber(rec.itemCode),
           rec.itemName,
           rec.lotNo,
           rec.balanceQty.toFixed(2),

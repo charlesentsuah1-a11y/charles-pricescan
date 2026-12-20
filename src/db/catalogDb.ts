@@ -43,6 +43,13 @@ import type {
 import {apiUrl} from '../utils/apiUrl.ts';
 import {deriveStoreFromZone} from '../utils/expiryStoreMapping.ts';
 import {
+  addCatalogCodeEntry,
+  type CatalogCodeNameIndex,
+  createCatalogCodeNameIndex,
+  lookupItemCodeByName,
+  normalizeItemCodeNumber,
+} from '../utils/itemCode.ts';
+import {
   computePromoLifecycleStatus,
   evaluatePromoHistoryRetention,
   getMonitorDateString,
@@ -2946,9 +2953,46 @@ async function saveOfflineExpiryDataset(dataset: ExpiryRegisterDataset): Promise
   }
 }
 
+let cachedOfflineCodeIndex: CatalogCodeNameIndex | null = null;
+let cachedOfflineCodeIndexAt = 0;
+
+async function getOfflineCatalogCodeIndex(): Promise<CatalogCodeNameIndex> {
+  const now = Date.now();
+  if (cachedOfflineCodeIndex && now - cachedOfflineCodeIndexAt < 60_000) {
+    return cachedOfflineCodeIndex;
+  }
+  const index = createCatalogCodeNameIndex();
+  try {
+    const db = await openDatabase();
+    const tx = db.transaction(STORE_ITEMS, 'readonly');
+    const allItems = (await idbRequest(
+      tx.objectStore(STORE_ITEMS).getAll(),
+    )) as StoredItemRecord[];
+    for (const item of allItems) {
+      addCatalogCodeEntry(index, item.itemCode, item.itemName, item.sellingPrice);
+    }
+  } catch {
+    // Fallback to empty index when IndexedDB is unavailable
+  }
+  cachedOfflineCodeIndex = index;
+  cachedOfflineCodeIndexAt = now;
+  return index;
+}
+
+function resolveLocalExpiryItemCode(
+  t: ExpiryRegisterDataset['items'][number],
+  codeIndex?: CatalogCodeNameIndex,
+): string {
+  const explicit = normalizeItemCodeNumber(t[10]);
+  if (explicit) return explicit;
+  if (!codeIndex) return '';
+  return lookupItemCodeByName(codeIndex, t[4], t[8]);
+}
+
 function queryLocalExpiryDataset(
   dataset: ExpiryRegisterDataset,
   params: ExpiryRegisterFilterParams,
+  codeIndex?: CatalogCodeNameIndex,
 ): ExpiryRegisterQueryResponse & {filtersSummary: string; todayStr: string} {
   const todayStr = getTodayDateString();
   const selectedStores = normalizeMultiFilterValues(params.store, params.stores);
@@ -3055,9 +3099,11 @@ function queryLocalExpiryDataset(
     if (maxExpiry && expDate > maxExpiry) continue;
 
     if (hasSearch) {
+      const resolvedCode = resolveLocalExpiryItemCode(t, codeIndex);
       const hit =
         t[4].toUpperCase().includes(rawSearch) ||
         t[5].toUpperCase().includes(rawSearch) ||
+        (resolvedCode ? resolvedCode.toUpperCase().includes(rawSearch) : false) ||
         (dataset.zones[zIdx]?.toUpperCase().includes(rawSearch) ?? false) ||
         (zoneStores[zIdx]?.toUpperCase().includes(rawSearch) ?? false) ||
         (dataset.subGroups[sgIdx]?.toUpperCase().includes(rawSearch) ?? false);
@@ -3130,8 +3176,10 @@ function queryLocalExpiryDataset(
   const records: ExpiryRegisterRecord[] = matchedIndices.slice(start, start + pageSize).map((idx) => {
     const t = tuples[idx];
     const zoneName = dataset.zones[t[0]] ?? 'UNSPECIFIED';
+    const itemCode = resolveLocalExpiryItemCode(t, codeIndex) || undefined;
     return {
       id: `exp-${idx}`,
+      itemCode,
       store: zoneStores[t[0]] ?? deriveStoreFromZone(zoneName),
       zone: zoneName,
       department: dataset.departments[t[1]] ?? 'UNSPECIFIED',
@@ -3321,7 +3369,8 @@ export async function fetchExpiryRegisterQuery(
 
   const offlineDs = await getOfflineExpiryDataset();
   if (offlineDs) {
-    return queryLocalExpiryDataset(offlineDs, params);
+    const codeIndex = await getOfflineCatalogCodeIndex();
+    return queryLocalExpiryDataset(offlineDs, params, codeIndex);
   }
 
   return {
@@ -3425,11 +3474,16 @@ export async function downloadExpiryRegisterFile(
   const offlineDs = await getOfflineExpiryDataset();
   if (!offlineDs) return;
 
-  const allMatched = queryLocalExpiryDataset(offlineDs, {
-    ...params,
-    page: 1,
-    pageSize: Math.max(100, offlineDs.count),
-  });
+  const codeIndex = await getOfflineCatalogCodeIndex();
+  const allMatched = queryLocalExpiryDataset(
+    offlineDs,
+    {
+      ...params,
+      page: 1,
+      pageSize: Math.max(100, offlineDs.count),
+    },
+    codeIndex,
+  );
   const sortKey = params.sortBy || 'expiryAsc';
   await exportExpiryRegisterOffline(format, {
     records: allMatched.records,
