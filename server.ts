@@ -720,6 +720,16 @@ async function runServerDailyMidnightSync(options?: {
   if (!options?.force && existingMeta.lastSyncDate === today) {
     return buildDailySyncStatusResponse();
   }
+  if (
+    !options?.force &&
+    options?.triggeredBy === 'boot-after-00:00-gmt' &&
+    existingMeta.lastSyncAt
+  ) {
+    const lastAttemptMs = Date.parse(existingMeta.lastSyncAt);
+    if (Number.isFinite(lastAttemptMs) && Date.now() - lastAttemptMs < 30 * 60_000) {
+      return buildDailySyncStatusResponse();
+    }
+  }
   const effectiveTriggerSource: 'scheduled' | 'manual' =
     options?.triggerSource ?? (options?.force ? 'manual' : 'scheduled');
   const effectiveTriggeredBy =
@@ -773,23 +783,13 @@ async function runServerDailyMidnightSync(options?: {
       }
     }
 
-    // Seed target list evenly across the full bundled catalog so every department is monitored
-    if (targetCodesSet.size < 300) {
-      const bundled = readBundledCatalogFile();
-      if (bundled && Array.isArray(bundled.parsed.items) && bundled.parsed.items.length > 0) {
-        const items = bundled.parsed.items;
-        const step = Math.max(1, Math.floor(items.length / 300));
-        for (let i = 0; i < items.length && targetCodesSet.size < 300; i += step) {
-          const code = normalizeCode(String(items[i][0] || ''));
-          if (!code || !BARCODE_PATTERN.test(code)) continue;
-          targetCodesSet.add(code);
-        }
-        // Top up from the beginning if stride left slots open
-        for (let i = 0; i < items.length && targetCodesSet.size < 300; i += 1) {
-          const code = normalizeCode(String(items[i][0] || ''));
-          if (!code || !BARCODE_PATTERN.test(code)) continue;
-          targetCodesSet.add(code);
-        }
+    // Include ALL items from the full bundled catalog so every item is scanned daily (no 300 cap)
+    const bundled = readBundledCatalogFile();
+    if (bundled && Array.isArray(bundled.parsed.items) && bundled.parsed.items.length > 0) {
+      for (const tuple of bundled.parsed.items) {
+        const code = normalizeCode(String(tuple?.[0] || ''));
+        if (!code || !BARCODE_PATTERN.test(code)) continue;
+        targetCodesSet.add(code);
       }
     }
 
@@ -802,7 +802,7 @@ async function runServerDailyMidnightSync(options?: {
       }
     }
 
-    const targetCodes = Array.from(targetCodesSet).slice(0, 300);
+    const targetCodes = Array.from(targetCodesSet);
     const nowIso = new Date().toISOString();
     const comparisonRecords: PriceComparisonRecord[] = [];
     const priceHistoryRecords: PriceHistoryRecord[] = [];
@@ -822,6 +822,8 @@ async function runServerDailyMidnightSync(options?: {
 
     const CONCURRENCY = 8;
     let cursor = 0;
+    let abortedDueToUpstream = false;
+    let lastProgressAt = 0;
 
     liveDailySyncProgress = {
       phase: 'scanning',
@@ -840,7 +842,12 @@ async function runServerDailyMidnightSync(options?: {
       failedCount: 0,
     };
 
-    const syncProgressSnapshot = (currentItemCode?: string) => {
+    const syncProgressSnapshot = (currentItemCode?: string, forceUpdate = false) => {
+      const nowMs = Date.now();
+      if (!forceUpdate && checkedCount % 25 !== 0 && nowMs - lastProgressAt < 250) {
+        return;
+      }
+      lastProgressAt = nowMs;
       const total = targetCodes.length;
       const pct = total > 0 ? Math.min(100, Math.round((checkedCount / total) * 100)) : 100;
       liveDailySyncProgress = {
@@ -862,14 +869,30 @@ async function runServerDailyMidnightSync(options?: {
       };
     };
 
+    // Fail fast with a single reachability probe before spawning workers over all catalog items
+    if (targetCodes.length > 0) {
+      const probe = await queryUpstreamCatalog(targetCodes[0]);
+      if (probe.status === 'upstream_error') {
+        abortedDueToUpstream = true;
+      }
+    }
+
     async function worker() {
       while (cursor < targetCodes.length) {
+        if (abortedDueToUpstream || Date.now() < upstreamBackoffUntilMs) {
+          abortedDueToUpstream = true;
+          break;
+        }
         const idx = cursor;
         cursor += 1;
         const code = targetCodes[idx];
         const lookup = await queryUpstreamCatalog(code);
         checkedCount += 1;
         syncProgressSnapshot(code);
+        if (lookup.status === 'upstream_error' && Date.now() < upstreamBackoffUntilMs) {
+          abortedDueToUpstream = true;
+          break;
+        }
         if (lookup.status !== 'found' || !lookup.item) {
           continue;
         }
@@ -978,10 +1001,18 @@ async function runServerDailyMidnightSync(options?: {
         const anyChange =
           hasPriceChange || isNewPromo || isEndedPromo || hasPromoChange || isPromoPeriodChanged;
         const needsBaselineInit = !existingBaseline && resolvedSellingPrice > 0;
+        const hasCatalogMetadataChange =
+          !existing ||
+          Boolean(live.itemName && live.itemName !== existing.name) ||
+          Boolean(live.department && live.department !== existing.category) ||
+          Boolean(live.barcode && live.barcode !== existing.barcode) ||
+          Boolean(
+            Array.isArray(live.barcodes) &&
+              live.barcodes.some((bc) => !existing.barcodes?.includes(bc)),
+          );
 
-        // If NO change against latest baseline AND baseline already exists, report NO CHANGE
-        // (No duplicate history entries, no duplicate promo records, no redundant writes)
-        if (!anyChange && !needsBaselineInit) {
+        // If NO change against latest baseline AND no new/changed catalog metadata, skip writes
+        if (!anyChange && !needsBaselineInit && !hasCatalogMetadataChange) {
           continue;
         }
 
@@ -1027,9 +1058,11 @@ async function runServerDailyMidnightSync(options?: {
             storeBranch: existing?.storeBranch || 'Demaadi',
             createdBy: existing?.createdBy || 'daily-00:00-sync',
           });
-          await saveItemBaselineInRedis(newBaseline);
-          existingBaselines[itemCode] = newBaseline;
-          if (anyChange) {
+          if (anyChange || needsBaselineInit) {
+            await saveItemBaselineInRedis(newBaseline);
+            existingBaselines[itemCode] = newBaseline;
+          }
+          if (anyChange || hasCatalogMetadataChange) {
             updatedProductsCount += 1;
           }
         } catch (err) {
@@ -1198,9 +1231,11 @@ async function runServerDailyMidnightSync(options?: {
       }
     }
 
-    await Promise.all(
-      Array.from({length: Math.min(CONCURRENCY, Math.max(1, targetCodes.length))}, () => worker()),
-    );
+    if (!abortedDueToUpstream && targetCodes.length > 0) {
+      await Promise.all(
+        Array.from({length: Math.min(CONCURRENCY, Math.max(1, targetCodes.length))}, () => worker()),
+      );
+    }
 
     liveDailySyncProgress = {
       phase: 'saving',
@@ -1221,17 +1256,21 @@ async function runServerDailyMidnightSync(options?: {
 
     if (comparisonRecords.length > 0) {
       const redis = getRedis();
-      const allMap: Record<string, string> = {};
-      const dayMap: Record<string, string> = {};
-      for (const rec of comparisonRecords) {
-        const serialized = JSON.stringify(rec);
-        allMap[rec.id] = serialized;
-        dayMap[rec.id] = serialized;
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < comparisonRecords.length; i += CHUNK_SIZE) {
+        const chunk = comparisonRecords.slice(i, i + CHUNK_SIZE);
+        const allMap: Record<string, string> = {};
+        const dayMap: Record<string, string> = {};
+        for (const rec of chunk) {
+          const serialized = JSON.stringify(rec);
+          allMap[rec.id] = serialized;
+          dayMap[rec.id] = serialized;
+        }
+        const pipe = redis.pipeline();
+        pipe.hset('d1:price_comparisons', allMap);
+        pipe.hset(`d1:price_comparisons:${today}`, dayMap);
+        await pipe.exec();
       }
-      const pipe = redis.pipeline();
-      pipe.hset('d1:price_comparisons', allMap);
-      pipe.hset(`d1:price_comparisons:${today}`, dayMap);
-      await pipe.exec();
     }
     if (priceHistoryRecords.length > 0) {
       await upsertPriceHistoryInRedis(priceHistoryRecords);
@@ -1240,7 +1279,7 @@ async function runServerDailyMidnightSync(options?: {
       await upsertPromoHistoryInRedis(promoHistoryRecords);
     }
 
-    const syncCompleted = reachableCount > 0 || targetCodes.length === 0;
+    const syncCompleted = !abortedDueToUpstream && (reachableCount > 0 || targetCodes.length === 0);
     if (syncCompleted) {
       // Status-sync only; permanent history records are NEVER deleted
       await runHistoryRetentionInRedis(today).catch(() => {});
@@ -1248,7 +1287,9 @@ async function runServerDailyMidnightSync(options?: {
 
     const summary = syncCompleted
       ? `Sync ${syncRef} complete — scanned ${checkedCount} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`
-      : `Sync ${syncRef} scanned ${checkedCount} item(s); live catalog portal was unreachable (existing database & baseline preserved).`;
+      : abortedDueToUpstream
+        ? `Sync ${syncRef} stopped early — live catalog portal unreachable (existing database & baseline preserved).`
+        : `Sync ${syncRef} scanned ${checkedCount} item(s); live catalog portal was unreachable (existing database & baseline preserved).`;
 
     const nextMeta: StoredDailySyncMeta = {
       syncRef,
@@ -1329,7 +1370,7 @@ function scheduleNextMidnightServerSync() {
 
 function startDailyMidnightScheduler() {
   scheduleNextMidnightServerSync();
-  // Run a non-blocking boot check only if today's GMT sync has not yet completed
+  // Defer boot check by 15s so initial page loads & mobile clients stay responsive
   const bootTimer = setTimeout(() => {
     void runServerDailyMidnightSync({
       force: false,
@@ -1338,7 +1379,7 @@ function startDailyMidnightScheduler() {
     }).catch((err) => {
       console.error('[Demaadi Boot Sync] Failed:', err);
     });
-  }, 4_000);
+  }, 15_000);
   bootTimer.unref?.();
 }
 

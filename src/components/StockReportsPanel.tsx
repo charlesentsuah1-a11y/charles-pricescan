@@ -316,7 +316,7 @@ export function StockReportsPanel({
   const [availableCompareDates, setAvailableCompareDates] = useState<string[]>([]);
   const [compareRecords, setCompareRecords] = useState<PriceComparisonRecord[]>([]);
   const [compareSummary, setCompareSummary] = useState<PriceComparisonRunSummary | null>(null);
-  const [compareScope, setCompareScope] = useState<PriceComparisonScope>('priority');
+  const [compareScope, setCompareScope] = useState<PriceComparisonScope>('all');
   const [compareDepts, setCompareDepts] = useState<string[]>([]);
   const [compareSearch, setCompareSearch] = useState('');
   const [compareSortBy, setCompareSortBy] = useState<PriceCompareSortBy>('diffDesc');

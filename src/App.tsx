@@ -1199,6 +1199,8 @@ export default function App() {
     }
     let active = true;
 
+    let deferredTimer: number | null = null;
+
     async function initDatabase() {
       try {
         await ensureCatalogSeeded();
@@ -1206,29 +1208,40 @@ export default function App() {
           hasRecordedSessionUseRef.current = true;
           await recordLocalAppUse('session', false);
         }
-        if (navigator.onLine && authTokenRef.current) {
-          await syncAppUsageWithServer(true);
-          await syncBarcodesSnapshot();
-          await syncOfflineBundleFromServer();
-          const expirySummary = await fetchExpiryRegisterSummary(true).catch(() => null);
-          if (expirySummary?.available && !expirySummary.syncedOffline) {
-            void syncExpiryRegisterSnapshot().then((res) => {
-              if (res.ok && active) {
-                setExpiryRegisterCount(res.count);
-              }
-            });
-          }
-        }
         const initialStats = await getDatabaseStats();
         if (active) {
           setDbStats(initialStats);
         }
-        if (
-          navigator.onLine &&
-          authTokenRef.current &&
-          initialStats.lastDailySyncDate !== getMonitorDateString()
-        ) {
-          await triggerDailySyncIfDue(false);
+        if (navigator.onLine && authTokenRef.current) {
+          deferredTimer = window.setTimeout(() => {
+            if (!active || !navigator.onLine || !authTokenRef.current) return;
+            void (async () => {
+              await syncAppUsageWithServer(true).catch(() => {});
+              await syncBarcodesSnapshot().catch(() => {});
+              await syncOfflineBundleFromServer().catch(() => {});
+              const expirySummary = await fetchExpiryRegisterSummary(true).catch(() => null);
+              if (active && expirySummary?.available && !expirySummary.syncedOffline) {
+                void syncExpiryRegisterSnapshot().then((res) => {
+                  if (res.ok && active) {
+                    setExpiryRegisterCount(res.count);
+                  }
+                });
+              }
+              const updatedStats = await getDatabaseStats().catch(() => null);
+              if (active && updatedStats) {
+                setDbStats(updatedStats);
+              }
+              if (
+                active &&
+                navigator.onLine &&
+                authTokenRef.current &&
+                (updatedStats?.lastDailySyncDate ?? initialStats.lastDailySyncDate) !==
+                  getMonitorDateString()
+              ) {
+                await triggerDailySyncIfDue(false);
+              }
+            })();
+          }, 2500);
         }
       } catch {
         // Ignore seed error on restricted storage contexts
@@ -1239,6 +1252,9 @@ export default function App() {
 
     return () => {
       active = false;
+      if (deferredTimer !== null) {
+        window.clearTimeout(deferredTimer);
+      }
     };
   }, [isApprovedSession, authToken, triggerDailySyncIfDue]);
 
@@ -1433,7 +1449,10 @@ export default function App() {
             status.lastSyncSummary ||
               `Daily sync complete — ${status.checkedCount.toLocaleString()} item(s) scanned.`,
           );
-          void syncDailyHistoryFromServer().then(() =>
+          void Promise.all([
+            syncOfflineBundleFromServer(),
+            syncDailyHistoryFromServer(),
+          ]).then(() =>
             getDatabaseStats().then((s) => {
               if (active) setDbStats(s);
             }).catch(() => {}),

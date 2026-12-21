@@ -3717,7 +3717,7 @@ export async function runDailyPriceComparison(options?: {
   await ensureCatalogSeeded();
   const db = await openDatabase();
   const today = getTodayDateString();
-  const scope: PriceComparisonScope = options?.scope ?? 'priority';
+  const scope: PriceComparisonScope = options?.scope ?? 'all';
   const batchSize = Math.max(10, Math.min(45, options?.batchSize ?? COMPARE_BATCH_SIZE));
 
   const readTx = db.transaction(STORE_ITEMS, 'readonly');
@@ -3734,9 +3734,7 @@ export async function runDailyPriceComparison(options?: {
     targetItems = allItems.filter((item) =>
       deptSet.has(normalizeDepartmentLabel(item.department || 'GENERAL').toLowerCase()),
     );
-  } else if (scope === 'all') {
-    targetItems = allItems;
-  } else {
+  } else if (scope === 'priority') {
     const cachedReceipts =
       ((await getMeta<StockReceiptRecord[]>(db, META_CACHED_RECEIPTS).catch(() => null)) ?? []);
     const pendingReceipts =
@@ -3751,18 +3749,9 @@ export async function runDailyPriceComparison(options?: {
         (Array.isArray(item.barcodes) && item.barcodes.length > 0) ||
         receiptCodes.has(item.itemCode),
     );
-    if (priority.length < 200) {
-      const seen = new Set(priority.map((i) => i.itemCode));
-      for (const item of allItems) {
-        if (seen.has(item.itemCode)) continue;
-        if (parseNumericPrice(item.sellingPrice) > 0) {
-          priority.push(item);
-          seen.add(item.itemCode);
-        }
-        if (priority.length >= 240) break;
-      }
-    }
-    targetItems = priority;
+    targetItems = priority.length > 0 ? priority : allItems;
+  } else {
+    targetItems = allItems;
   }
 
   const targetCodes = targetItems.map((i) => i.itemCode).filter(Boolean);
