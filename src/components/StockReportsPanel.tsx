@@ -38,6 +38,14 @@ import {
   resolveKnownOrCustomBranch,
 } from '../constants/storeBranches.ts';
 import {
+  ALL_DEMAADI_DEPARTMENT_AREAS,
+  DEMAADI_CSV_DEPARTMENT_AREAS,
+  DEMAADI_CSV_DEPARTMENTS,
+  getDemaadiItemAreaInfo,
+  getDepartmentForArea,
+  loadDemaadiItemAreaIndex,
+} from '../constants/csvDepartments.ts';
+import {
   EXPIRY_SORT_OPTION_LABELS,
   type ExpiryRegisterSortBy,
   type PriceComparisonScope,
@@ -257,8 +265,10 @@ export function StockReportsPanel({
   const [selectedStores, setSelectedStores] = useState<string[]>([]);
   const [selectedZones, setSelectedZones] = useState<string[]>([]);
   const [selectedDepartments, setSelectedDepartments] = useState<string[]>([]);
+  const [selectedDepartmentAreas, setSelectedDepartmentAreas] = useState<string[]>([]);
   const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
   const [selectedSubGroups, setSelectedSubGroups] = useState<string[]>([]);
+  const [areaIndexVersion, setAreaIndexVersion] = useState(0);
   const [storeSortBy, setStoreSortBy] = useState<StoreReceiptSortBy>('expiryAsc');
   const [isLoading, setIsLoading] = useState(true);
   const [pendingCount, setPendingCount] = useState(0);
@@ -375,6 +385,18 @@ export function StockReportsPanel({
       setIsLoading(false);
     }
   }, [isOnline, isAdmin, assignedStore]);
+
+  useEffect(() => {
+    let active = true;
+    loadDemaadiItemAreaIndex().then((loaded) => {
+      if (active && loaded) {
+        setAreaIndexVersion((v) => v + 1);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const loadComparisonData = useCallback(
     async (explicitDate?: string) => {
@@ -570,19 +592,56 @@ export function StockReportsPanel({
     for (const b of branches) addStore(b);
 
     const zoneSet = new Set<string>();
-    const deptSet = new Set<string>(departments);
+    const deptSet = new Set<string>(DEMAADI_CSV_DEPARTMENTS);
     const groupSet = new Set<string>();
     const subGroupSet = new Set<string>();
+    const extraAreas = new Set<string>();
+
+    // Map catalog department strings (which are often Department Areas like "FOOD CUPBOARD")
+    // into their parent top-level Department when recognized.
+    for (const d of departments) {
+      const parentDept = getDepartmentForArea(d);
+      if (parentDept) {
+        deptSet.add(parentDept);
+        if (d.trim().toLowerCase() !== parentDept.toLowerCase()) {
+          extraAreas.add(d.trim());
+        }
+      } else if (d.trim()) {
+        deptSet.add(d.trim());
+      }
+    }
 
     for (const r of receipts) {
       const storeVal = resolveKnownOrCustomBranch(r.storeBranch || assignedStore || '') || 'Unassigned';
-      const deptVal = normalizeDepartmentLabel(r.department || 'GENERAL') || 'GENERAL';
+      const deptInfo = getDemaadiItemAreaInfo(r.itemCode, r.department);
+      const deptVal = normalizeDepartmentLabel(deptInfo?.department || r.department || 'GENERAL') || 'GENERAL';
+      const areaVal = (deptInfo?.departmentArea || r.department || '').trim();
       if (storeVal !== 'Unassigned') addStore(storeVal);
       zoneSet.add(storeVal);
       deptSet.add(deptVal);
-      groupSet.add(deptVal);
+      if (areaVal && areaVal.toLowerCase() !== deptVal.toLowerCase()) {
+        extraAreas.add(areaVal);
+      }
+      groupSet.add(areaVal || deptVal);
       subGroupSet.add(deptVal);
     }
+
+    const departmentAreas = (() => {
+      const set = new Set<string>();
+      if (selectedDepartments.length > 0) {
+        for (const d of selectedDepartments) {
+          const matchedKey = DEMAADI_CSV_DEPARTMENTS.find(
+            (name) => name.toLowerCase() === d.trim().toLowerCase(),
+          );
+          const areas = matchedKey ? DEMAADI_CSV_DEPARTMENT_AREAS[matchedKey] || [] : [];
+          for (const a of areas) set.add(a);
+        }
+      } else {
+        for (const a of ALL_DEMAADI_DEPARTMENT_AREAS) set.add(a);
+        for (const a of extraAreas) set.add(a);
+      }
+      return Array.from(set).filter(Boolean).sort((a, b) => a.localeCompare(b));
+    })();
 
     const toSorted = (s: Set<string>) => Array.from(s).filter(Boolean).sort((a, b) => a.localeCompare(b));
     return {
@@ -591,8 +650,9 @@ export function StockReportsPanel({
       departments: toSorted(deptSet),
       groups: toSorted(groupSet),
       subGroups: toSorted(subGroupSet),
+      departmentAreas,
     };
-  }, [branches, departments, receipts, assignedStore]);
+  }, [branches, departments, receipts, assignedStore, selectedDepartments, areaIndexVersion]);
 
   const registerStoreOptions = useMemo(() => {
     const storeMap = new Map<string, string>();
@@ -614,6 +674,9 @@ export function StockReportsPanel({
     const deptFilterSet = new Set(
       selectedDepartments.map((d) => normalizeDepartmentLabel(d).toLowerCase()),
     );
+    const areaFilterSet = new Set(
+      selectedDepartmentAreas.map((a) => a.trim().toLowerCase()),
+    );
     const groupFilterSet = new Set(
       selectedGroups.map((g) => normalizeDepartmentLabel(g).toLowerCase()),
     );
@@ -623,11 +686,14 @@ export function StockReportsPanel({
 
     return receipts.filter((r) => {
       const storeVal = (r.storeBranch || assignedStore || 'Unassigned').trim().toLowerCase();
-      const deptVal = normalizeDepartmentLabel(r.department || 'GENERAL').toLowerCase();
+      const deptInfo = getDemaadiItemAreaInfo(r.itemCode, r.department);
+      const deptVal = normalizeDepartmentLabel(deptInfo?.department || r.department || 'GENERAL').toLowerCase();
+      const areaVal = (deptInfo?.departmentArea || r.department || '').trim().toLowerCase();
       if (isAdmin && storeFilterSet.size > 0 && !storeFilterSet.has(storeVal)) return false;
       if (zoneFilterSet.size > 0 && !zoneFilterSet.has(storeVal)) return false;
       if (deptFilterSet.size > 0 && !deptFilterSet.has(deptVal)) return false;
-      if (groupFilterSet.size > 0 && !groupFilterSet.has(deptVal)) return false;
+      if (areaFilterSet.size > 0 && !areaFilterSet.has(areaVal)) return false;
+      if (groupFilterSet.size > 0 && !groupFilterSet.has(areaVal) && !groupFilterSet.has(deptVal)) return false;
       if (subGroupFilterSet.size > 0 && !subGroupFilterSet.has(deptVal)) return false;
       return true;
     });
@@ -638,8 +704,10 @@ export function StockReportsPanel({
     selectedStores,
     selectedZones,
     selectedDepartments,
+    selectedDepartmentAreas,
     selectedGroups,
     selectedSubGroups,
+    areaIndexVersion,
   ]);
 
   const sortReceiptRows = useCallback(
@@ -1755,6 +1823,9 @@ export function StockReportsPanel({
       if (selectedDepartments.length > 0) {
         filterParts.push(`Dept: ${selectedDepartments.join(', ')}`);
       }
+      if (selectedDepartmentAreas.length > 0) {
+        filterParts.push(`Area: ${selectedDepartmentAreas.join(', ')}`);
+      }
       if (selectedGroups.length > 0) filterParts.push(`Groups: ${selectedGroups.join(', ')}`);
       if (selectedSubGroups.length > 0) {
         filterParts.push(`Sub Groups: ${selectedSubGroups.join(', ')}`);
@@ -2028,6 +2099,7 @@ export function StockReportsPanel({
     (isAdmin && selectedStores.length > 0) ||
     selectedZones.length > 0 ||
     selectedDepartments.length > 0 ||
+    selectedDepartmentAreas.length > 0 ||
     selectedGroups.length > 0 ||
     selectedSubGroups.length > 0 ||
     storeSortBy !== 'expiryAsc' ||
@@ -2040,6 +2112,7 @@ export function StockReportsPanel({
     setSelectedStores([]);
     setSelectedZones([]);
     setSelectedDepartments([]);
+    setSelectedDepartmentAreas([]);
     setSelectedGroups([]);
     setSelectedSubGroups([]);
     setStoreSortBy('expiryAsc');
@@ -2832,6 +2905,16 @@ export function StockReportsPanel({
         />
 
         <MultiSelectFilter
+          id="report-area-filter"
+          label="Department Areas"
+          allLabel="All Areas"
+          options={receiptFacetOptions.departmentAreas}
+          selected={selectedDepartmentAreas}
+          onChange={setSelectedDepartmentAreas}
+          className={FILTER_FIELD_CLASS}
+        />
+
+        <MultiSelectFilter
           id="report-group-filter"
           label="Groups"
           allLabel="All Groups"
@@ -3068,8 +3151,8 @@ export function StockReportsPanel({
 
           <MultiSelectFilter
             id="reg-group-filter"
-            label="Groups"
-            allLabel="All Groups"
+            label="Department Areas"
+            allLabel="All Areas"
             options={regData?.facets.groups ?? []}
             selected={regGroups}
             onChange={(next) => {
@@ -3247,6 +3330,16 @@ export function StockReportsPanel({
             options={receiptFacetOptions.departments}
             selected={selectedDepartments}
             onChange={setSelectedDepartments}
+            className={FILTER_FIELD_CLASS}
+          />
+
+          <MultiSelectFilter
+            id="expiry-area-filter"
+            label="Department Areas"
+            allLabel="All Areas"
+            options={receiptFacetOptions.departmentAreas}
+            selected={selectedDepartmentAreas}
+            onChange={setSelectedDepartmentAreas}
             className={FILTER_FIELD_CLASS}
           />
 

@@ -144,35 +144,68 @@ async function queryUpstreamCatalogWorker(
   upstreamStatus?: number;
   message?: string;
 }> {
-  const targetUrl = resolveWorkerLookupUrl(env);
-  targetUrl.searchParams.set('itemCode', queryCode);
-  try {
-    const res = await fetch(targetUrl.toString(), {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json, text/plain, */*',
-        Referer: INTERNAL_PORTAL_REFERER,
-        'X-Requested-With': 'XMLHttpRequest',
-        'User-Agent': 'Demaadi-Stock-Query/1.0',
-      },
-      signal: AbortSignal.timeout(4500),
-    });
-    const text = await res.text();
-    if (!res.ok) {
-      return {status: 'upstream_error', upstreamStatus: res.status, message: `Upstream HTTP ${res.status}`};
-    }
-    const parsed = JSON.parse(text) as unknown;
-    if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
-      return {
-        status: 'found',
-        upstreamStatus: res.status,
-        item: mapWorkerUpstreamRow(parsed[0] as Record<string, unknown>, queryCode),
-      };
-    }
-    return {status: 'not_found', upstreamStatus: res.status, message: 'Item not found on live catalog portal.'};
-  } catch {
-    return {status: 'upstream_error', message: 'Unable to reach Demaadi Live Catalog right now.'};
+  const primary = resolveWorkerLookupUrl(env);
+  const candidates: URL[] = [new URL(primary.toString())];
+  if (primary.protocol === 'http:') {
+    const httpsAlt = new URL(primary.toString());
+    httpsAlt.protocol = 'https:';
+    candidates.unshift(httpsAlt);
+  } else if (primary.protocol === 'https:') {
+    const httpAlt = new URL(primary.toString());
+    httpAlt.protocol = 'http:';
+    candidates.push(httpAlt);
   }
+
+  let lastStatus: number | undefined;
+  let lastMessage = 'Unable to reach Live Catalog right now.';
+
+  for (const candidate of candidates) {
+    const targetUrl = new URL(candidate.toString());
+    targetUrl.searchParams.set('itemCode', queryCode);
+    const headers = {
+      Accept: 'application/json, text/plain, */*',
+      Referer: `${candidate.protocol}//${candidate.host}/`,
+      'X-Requested-With': 'XMLHttpRequest',
+      'User-Agent': 'Mozilla/5.0 (compatible; Demaadi-Stock-Query/1.0)',
+    };
+    try {
+      let res = await fetch(targetUrl.toString(), {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(4500),
+      });
+      if (res.status === 405) {
+        res = await fetch(candidate.toString(), {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          },
+          body: new URLSearchParams({itemCode: queryCode}).toString(),
+          signal: AbortSignal.timeout(4500),
+        });
+      }
+      lastStatus = res.status;
+      const text = await res.text();
+      if (!res.ok) {
+        lastMessage = `Upstream HTTP ${res.status}`;
+        continue;
+      }
+      const parsed = JSON.parse(text) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
+        return {
+          status: 'found',
+          upstreamStatus: res.status,
+          item: mapWorkerUpstreamRow(parsed[0] as Record<string, unknown>, queryCode),
+        };
+      }
+      return {status: 'not_found', upstreamStatus: res.status, message: 'Item not found on live catalog portal.'};
+    } catch {
+      lastMessage = 'Unable to reach Live Catalog right now.';
+    }
+  }
+
+  return {status: 'upstream_error', upstreamStatus: lastStatus, message: lastMessage};
 }
 
 async function upsertD1CatalogItem(db: D1Database, item: CatalogItem): Promise<void> {
@@ -1093,6 +1126,23 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
           itemCode: dbItemCode,
           itemName: String(row.item_name || ''),
           barcode: row.barcode ? String(row.barcode) : undefined,
+          barcodes: (() => {
+            const set = new Set<string>();
+            if (row.barcode) set.add(String(row.barcode).trim().toUpperCase());
+            if (row.barcodes_json) {
+              try {
+                const parsed = JSON.parse(String(row.barcodes_json));
+                if (Array.isArray(parsed)) {
+                  for (const b of parsed) {
+                    if (typeof b === 'string' && b.trim()) set.add(b.trim().toUpperCase());
+                  }
+                }
+              } catch {
+                // ignore malformed JSON
+              }
+            }
+            return set.size > 0 ? Array.from(set) : undefined;
+          })(),
           sellingPrice: String(row.selling_price || ''),
           promoPrice: String(row.promo_price || ''),
           promoStartDate: row.promo_start_date ? String(row.promo_start_date) : undefined,
@@ -1784,7 +1834,9 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
 
   if (pathname === '/api/catalog/barcodes' && request.method === 'GET') {
     const {results} = await db
-      .prepare('SELECT item_code, barcode, barcodes_json FROM products WHERE barcode IS NOT NULL LIMIT 5000')
+      .prepare(
+        "SELECT item_code, barcode, barcodes_json FROM products WHERE (barcode IS NOT NULL AND barcode != '') OR (barcodes_json IS NOT NULL AND barcodes_json != '') LIMIT 20000",
+      )
       .all<{item_code: string; barcode: string | null; barcodes_json: string | null}>();
     const mappings: Record<string, string[]> = {};
     let totalBarcodes = 0;
@@ -1814,6 +1866,10 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
   }
 
   if (pathname === '/api/catalog/offline-bundle' && request.method === 'GET') {
+    const auth = await getSessionUser(db, request);
+    if (!auth) {
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+    }
     const [prodRes, cmpRes, phRes, prhRes] = await Promise.all([
       db
         .prepare(
@@ -1942,12 +1998,98 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
   }
 
   if (pathname === '/api/catalog/sync-barcodes' && request.method === 'POST') {
+    const auth = await getSessionUser(db, request);
+    if (!auth) {
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+    }
+    const body = (await request.json().catch(() => ({}))) as {mappings?: unknown};
+    const rawMappings = body?.mappings;
+    const nowIso = new Date().toISOString();
+    let linkedCount = 0;
+
+    if (rawMappings && typeof rawMappings === 'object' && !Array.isArray(rawMappings)) {
+      const entries = Object.entries(rawMappings as Record<string, unknown>).slice(0, 5000);
+      for (const [rawItemCode, rawVal] of entries) {
+        const itemCode = String(rawItemCode || '').trim().toUpperCase();
+        if (!itemCode || !/^[A-Z0-9-]{1,32}$/.test(itemCode)) continue;
+        const incoming = (Array.isArray(rawVal) ? rawVal : [rawVal])
+          .map((v) => (typeof v === 'string' ? v.trim().toUpperCase() : ''))
+          .filter((v) => v && v !== itemCode && /^[A-Z0-9-]{3,32}$/.test(v));
+        if (incoming.length === 0) continue;
+
+        const existing = await db
+          .prepare('SELECT item_code, barcode, barcodes_json FROM products WHERE upper(item_code) = ? LIMIT 1')
+          .bind(itemCode)
+          .first<{item_code: string; barcode: string | null; barcodes_json: string | null}>();
+
+        if (!existing) continue;
+
+        const merged = new Set<string>();
+        if (existing.barcode && existing.barcode.trim()) {
+          merged.add(existing.barcode.trim().toUpperCase());
+        }
+        if (existing.barcodes_json) {
+          try {
+            const parsed = JSON.parse(existing.barcodes_json);
+            if (Array.isArray(parsed)) {
+              for (const b of parsed) {
+                if (typeof b === 'string' && b.trim()) merged.add(b.trim().toUpperCase());
+              }
+            }
+          } catch {
+            // ignore malformed existing JSON
+          }
+        }
+        const beforeSize = merged.size;
+        for (const bc of incoming) merged.add(bc);
+
+        const list = Array.from(merged);
+        const primary = list[0] || existing.barcode || null;
+        if (merged.size > beforeSize || (!existing.barcode && primary)) {
+          await db
+            .prepare('UPDATE products SET barcode = ?, barcodes_json = ?, updated_at = ? WHERE item_code = ?')
+            .bind(primary, JSON.stringify(list), nowIso, existing.item_code)
+            .run();
+          linkedCount += 1;
+        }
+      }
+    }
+
+    const {results} = await db
+      .prepare(
+        "SELECT item_code, barcode, barcodes_json FROM products WHERE (barcode IS NOT NULL AND barcode != '') OR (barcodes_json IS NOT NULL AND barcodes_json != '') LIMIT 20000",
+      )
+      .all<{item_code: string; barcode: string | null; barcodes_json: string | null}>();
+
+    const mappings: Record<string, string[]> = {};
+    let totalBarcodes = 0;
+    for (const row of results || []) {
+      const list = new Set<string>();
+      if (row.barcode && row.barcode.trim()) list.add(row.barcode.trim().toUpperCase());
+      if (row.barcodes_json) {
+        try {
+          const parsed = JSON.parse(row.barcodes_json);
+          if (Array.isArray(parsed)) {
+            for (const b of parsed) {
+              if (typeof b === 'string' && b.trim()) list.add(b.trim().toUpperCase());
+            }
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+      if (list.size > 0) {
+        mappings[row.item_code] = Array.from(list);
+        totalBarcodes += list.size;
+      }
+    }
+
     return jsonResponse(request, {
       ok: true,
-      linkedCount: 0,
-      totalBarcodes: 0,
-      mappings: {},
-      checkedAt: new Date().toISOString(),
+      linkedCount,
+      totalBarcodes,
+      mappings,
+      checkedAt: nowIso,
     });
   }
 

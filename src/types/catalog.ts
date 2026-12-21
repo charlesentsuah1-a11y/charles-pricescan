@@ -16,6 +16,10 @@ export interface CatalogItem {
   shop: string;
   sales: string;
   updatedAt?: string;
+  lastLiveLookupAt?: string;
+  stockStatus?: string;
+  branchName?: string;
+  category?: string;
   origin?: 'embedded' | 'live';
 }
 
@@ -24,6 +28,12 @@ export type LookupStatus = 'found' | 'not_found' | 'upstream_error';
 export type LookupDataSource = 'live' | 'database';
 
 export type LookupSyncChange = 'unchanged' | 'updated' | 'added';
+
+export type LookupSyncStatus =
+  | 'online_updated'
+  | 'offline_cached'
+  | 'pending_sync'
+  | 'lookup_failed';
 
 export interface LookupResponse {
   status: LookupStatus;
@@ -35,6 +45,9 @@ export interface LookupResponse {
   checkedAt: string;
   dataSource?: LookupDataSource;
   syncChange?: LookupSyncChange;
+  syncStatus?: LookupSyncStatus;
+  lastLiveLookupAt?: string;
+  queuedForSync?: boolean;
 }
 
 export interface ScanHistoryEntry {
