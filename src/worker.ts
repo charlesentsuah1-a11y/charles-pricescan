@@ -12,6 +12,7 @@ import {
   jsonResponse,
   optionsResponse,
   verifyPasswordWorker,
+  verifyPaystackReference,
 } from '../functions/api/_d1.ts';
 import {handlePricesRequest} from '../functions/api/prices.ts';
 import {handleProductsRequest} from '../functions/api/products.ts';
@@ -837,6 +838,15 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         request,
         {ok: false, message: 'Please enter a valid Paystack reference.'},
         400,
+      );
+    }
+
+    const payCheck = await verifyPaystackReference(ref, env);
+    if (!payCheck.verified) {
+      return jsonResponse(
+        request,
+        {ok: false, message: payCheck.message || 'Payment verification failed.'},
+        payCheck.reason === 'unconfigured' ? 503 : 402,
       );
     }
 

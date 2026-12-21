@@ -47,6 +47,12 @@ import {
 } from './utils/offlineAuth.ts';
 import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from './utils/textScale.ts';
 import {
+  type AppThemeId,
+  applyAppTheme,
+  loadSavedThemeId,
+  saveThemeId,
+} from './utils/appTheme.ts';
+import {
   type ScanFeedbackMode,
   executeScanFeedback,
   loadScanFeedbackMode,
@@ -343,9 +349,16 @@ export default function App() {
   const effectiveOnline = isOnline && !isOfflineSession;
   const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
 
+  const [themeId, setThemeId] = useState<AppThemeId>(() => loadSavedThemeId());
+
   useEffect(() => {
     saveScaleIndex(scaleIndex);
   }, [scaleIndex]);
+
+  useEffect(() => {
+    applyAppTheme(themeId);
+    saveThemeId(themeId);
+  }, [themeId]);
 
   useEffect(() => {
     const syncScale = () => {
@@ -2168,19 +2181,19 @@ export default function App() {
       : 0;
 
   // Keep Home landing screen fixed without vertical overflow; allow responsive scroll on scanner & sub-pages so enlarged scanner + buttons + 6 cards remain reachable on all screens
-  const isViewportLocked = activePanel === 'home';
+  const isViewportLocked = activePanel === 'home' && textScale <= 1.25;
 
   return (
     <div
       style={{'--app-text-scale': String(textScale)} as CSSProperties}
       className={
         isViewportLocked
-          ? 'fixed inset-0 flex h-full w-full flex-col overflow-hidden bg-white text-[#0B1220]'
-          : 'min-h-screen-safe flex w-full flex-col overflow-x-clip bg-[#F6F7F9] text-[#0B1220]'
+          ? 'fixed inset-0 flex h-full w-full flex-col overflow-hidden bg-[var(--theme-surface)] text-[var(--theme-ink)]'
+          : 'min-h-screen-safe flex w-full flex-col overflow-x-clip bg-[var(--theme-workspace)] text-[var(--theme-ink)]'
       }
     >
-      {/* Crimson Red Top App Bar */}
-      <header className="sticky top-0 z-30 shrink-0 bg-[#C8161D] text-white shadow-sm">
+      {/* Themed Top App Bar */}
+      <header className="sticky top-0 z-30 shrink-0 bg-[var(--theme-header-bg)] text-[var(--theme-header-ink)] shadow-sm">
         <div className="mx-auto flex h-11 max-w-6xl items-center justify-between gap-1.5 px-2 sm:h-14 sm:gap-3 sm:px-6">
           <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
             {activePanel !== 'home' && (
@@ -2680,6 +2693,8 @@ export default function App() {
                 user={currentUser}
                 isOnline={effectiveOnline}
                 textScale={textScale}
+                themeId={themeId}
+                onThemeChange={setThemeId}
                 receiptsCount={receiptSummary.total}
                 expiryRegisterCount={expiryRegisterCount}
                 expiringSoonCount={receiptSummary.expiringSoon}
@@ -2791,6 +2806,8 @@ export default function App() {
                 latestVersionManifest={latestVersionManifest}
                 scaleIndex={scaleIndex}
                 onScaleIndexChange={setScaleIndex}
+                themeId={themeId}
+                onThemeChange={setThemeId}
                 onUserUpdated={handleUserUpdated}
                 onSelectCode={(selectedCode) => {
                   setActivePanel('scanner');

@@ -29,6 +29,7 @@ import {
   updateMomoProfile,
 } from '../utils/momoSubscription.ts';
 import {DEFAULT_TEXT_SCALE_INDEX, TEXT_SCALE_STEPS} from '../utils/textScale.ts';
+import {APP_THEMES, type AppThemeId, DEFAULT_APP_THEME_ID} from '../utils/appTheme.ts';
 import type {
   AppVersionManifest,
   AuthMessageResponse,
@@ -49,6 +50,8 @@ interface ProfileViewProps {
   latestVersionManifest?: AppVersionManifest | null;
   scaleIndex: number;
   onScaleIndexChange: (nextIndex: number) => void;
+  themeId?: AppThemeId;
+  onThemeChange?: (next: AppThemeId) => void;
   onUserUpdated: (user: AuthUser, nextToken?: string, updatedPassword?: string) => void;
   onSelectCode?: (code: string) => void;
   onOpenSubscription?: () => void;
@@ -69,6 +72,8 @@ export function ProfileView({
   latestVersionManifest,
   scaleIndex,
   onScaleIndexChange,
+  themeId = DEFAULT_APP_THEME_ID,
+  onThemeChange,
   onUserUpdated,
   onSelectCode,
   onOpenSubscription,
@@ -484,6 +489,65 @@ export function ProfileView({
               )}
             </div>
           </div>
+
+          {/* App Color Theme Settings */}
+          {onThemeChange && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-extrabold text-slate-500 uppercase">Color Theme</p>
+                  <p className="mt-0.5 text-xs font-medium text-slate-600">
+                    Pick a harmonious palette for the header and landing operation panels
+                  </p>
+                </div>
+                {themeId !== DEFAULT_APP_THEME_ID && (
+                  <button
+                    type="button"
+                    onClick={() => onThemeChange(DEFAULT_APP_THEME_ID)}
+                    className="inline-flex min-h-8 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Default</span>
+                  </button>
+                )}
+              </div>
+              <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {APP_THEMES.map((theme) => {
+                  const isSelected = theme.id === themeId;
+                  return (
+                    <button
+                      key={theme.id}
+                      type="button"
+                      onClick={() => onThemeChange(theme.id)}
+                      aria-pressed={isSelected}
+                      className={`flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${
+                        isSelected
+                          ? 'border-slate-900 bg-white ring-1 ring-slate-900/20'
+                          : 'border-slate-200 bg-white hover:border-slate-400'
+                      }`}
+                    >
+                      <span className="flex shrink-0 overflow-hidden rounded-lg border border-black/10">
+                        {theme.swatches.map((hex) => (
+                          <span key={hex} className="h-7 w-3.5" style={{backgroundColor: hex}} />
+                        ))}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-xs font-extrabold text-slate-900">
+                          {theme.name}
+                        </span>
+                        <span className="block truncate text-[11px] font-medium text-slate-500">
+                          {theme.tagline}
+                        </span>
+                      </span>
+                      {isSelected && (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-slate-900" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Subscription / Trial Access Plan */}
           {user.subscriptionStatus === 'trial' ? (

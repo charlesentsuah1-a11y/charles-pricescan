@@ -142,6 +142,8 @@ export function isTrustedOriginUrl(origin: string, req: Request): boolean {
     }
 
     if (
+      originHostname === 'neworthprimeltd.com' ||
+      originHostname === 'portal.neworthprimeltd.com' ||
       originHostname === 'demaadi.neworthprimeltd.com' ||
       originHostname === 'charles-pricescan.vercel.app' ||
       (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.neworthprimeltd.com')) ||

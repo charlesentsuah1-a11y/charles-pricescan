@@ -44,7 +44,14 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
 // --- CSV Builder (UTF-8 BOM) ---
 
 function escapeCsvCell(val: unknown): string {
-  const str = String(val ?? '');
+  let str = String(val ?? '');
+  if (
+    str.length > 0 &&
+    /^[=+\-@\t\r]/.test(str) &&
+    !/^[-+]?\d+(?:\.\d+)?$/.test(str.trim())
+  ) {
+    str = `'${str}`;
+  }
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

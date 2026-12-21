@@ -22,6 +22,8 @@ export interface WorkerEnv {
   ADMIN_PASSWORD?: string;
   COMPANY_LOOKUP_URL?: string;
   APP_URL?: string;
+  ALLOWED_ORIGINS?: string;
+  PAYSTACK_SECRET_KEY?: string;
 }
 
 export interface PagesFunctionContext {
@@ -201,19 +203,147 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
   schemaBootstrapped = true;
 }
 
-export function buildCorsHeaders(request: Request): Record<string, string> {
+export function isTrustedWorkerOrigin(origin: string, request: Request, env?: WorkerEnv): boolean {
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'https:' && parsedOrigin.protocol !== 'http:') {
+      return false;
+    }
+    const originHost = parsedOrigin.host.toLowerCase();
+    const originHostname = parsedOrigin.hostname.toLowerCase();
+
+    const reqHost = (
+      request.headers.get('X-Forwarded-Host')?.split(',')[0].trim() ||
+      request.headers.get('Host') ||
+      new URL(request.url).host
+    ).toLowerCase();
+    if (reqHost && originHost === reqHost) {
+      return true;
+    }
+
+    if (
+      originHostname === 'neworthprimeltd.com' ||
+      originHostname === 'portal.neworthprimeltd.com' ||
+      originHostname === 'demaadi.neworthprimeltd.com' ||
+      originHostname === 'charles-pricescan.vercel.app' ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.neworthprimeltd.com')) ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.vercel.app')) ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.workers.dev')) ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.pages.dev')) ||
+      (parsedOrigin.protocol === 'https:' && originHostname.endsWith('.run.app')) ||
+      originHostname === 'localhost' ||
+      originHostname === '127.0.0.1'
+    ) {
+      return true;
+    }
+
+    if (env?.APP_URL) {
+      try {
+        if (new URL(env.APP_URL).origin.toLowerCase() === parsedOrigin.origin.toLowerCase()) {
+          return true;
+        }
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+
+    if (env?.ALLOWED_ORIGINS) {
+      const extras = env.ALLOWED_ORIGINS.split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (extras.includes(parsedOrigin.origin.toLowerCase()) || extras.includes(originHost)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function buildCorsHeaders(request: Request, env?: WorkerEnv): Record<string, string> {
   const origin = request.headers.get('Origin');
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
       'Content-Type, Authorization, X-Requested-With, X-Device-Id, X-Client-Mac',
   };
-  if (origin) {
+  if (origin && isTrustedWorkerOrigin(origin, request, env)) {
     headers['Access-Control-Allow-Origin'] = origin;
     headers['Access-Control-Allow-Credentials'] = 'true';
     headers['Vary'] = 'Origin';
   }
   return headers;
+}
+
+export async function requireWorkerUser(
+  db: D1Database,
+  request: Request,
+): Promise<D1UserRow | null> {
+  const token = extractBearerOrCookieToken(request);
+  if (!token) return null;
+  const session = await db
+    .prepare('SELECT user_id, expires_at FROM sessions WHERE token = ?')
+    .bind(token)
+    .first<{user_id: string; expires_at: string}>();
+  if (!session || session.expires_at < new Date().toISOString()) {
+    return null;
+  }
+  return db.prepare('SELECT * FROM users WHERE id = ?').bind(session.user_id).first<D1UserRow>();
+}
+
+export async function verifyPaystackReference(
+  reference: string,
+  env: WorkerEnv,
+): Promise<{verified: boolean; reason?: 'unconfigured' | 'failed'; message?: string}> {
+  const secretKey = env.PAYSTACK_SECRET_KEY?.trim();
+  if (!secretKey) {
+    return {
+      verified: false,
+      reason: 'unconfigured',
+      message: 'Payment verification is not configured on this server yet. Contact an administrator.',
+    };
+  }
+  const cleanRef = reference.trim();
+  if (!/^[A-Za-z0-9._-]{3,100}$/.test(cleanRef)) {
+    return {verified: false, reason: 'failed', message: 'Invalid payment reference format.'};
+  }
+  try {
+    const res = await fetch(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(cleanRef)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          Accept: 'application/json',
+        },
+      },
+    );
+    if (!res.ok) {
+      return {
+        verified: false,
+        reason: 'failed',
+        message: 'Could not verify payment reference with Paystack.',
+      };
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      status?: boolean;
+      data?: {status?: string};
+    } | null;
+    if (payload?.status === true && payload?.data?.status === 'success') {
+      return {verified: true};
+    }
+    return {
+      verified: false,
+      reason: 'failed',
+      message: 'Payment reference has not been confirmed as paid.',
+    };
+  } catch {
+    return {
+      verified: false,
+      reason: 'failed',
+      message: 'Payment verification service is temporarily unavailable.',
+    };
+  }
 }
 
 export function jsonResponse(

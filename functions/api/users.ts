@@ -12,6 +12,7 @@ import {
   hashPasswordWorker,
   jsonResponse,
   optionsResponse,
+  verifyPaystackReference,
 } from './_d1.ts';
 
 async function getAuthenticatedUser(db: D1Database, request: Request): Promise<D1UserRow | null> {
@@ -217,12 +218,21 @@ export async function handleUsersRequest(request: Request, env: WorkerEnv): Prom
     let nextPayRef = target.paystack_reference;
 
     if (body.paystackReference && body.paystackReference.trim().length >= 3) {
+      const ref = body.paystackReference.trim();
+      const check = await verifyPaystackReference(ref, env);
+      if (!check.verified) {
+        return jsonResponse(
+          request,
+          {ok: false, message: check.message || 'Payment verification failed.'},
+          check.reason === 'unconfigured' ? 503 : 402,
+        );
+      }
       nextSubStatus = 'active';
       nextSubStart = today;
       nextSubEnd = addDaysToDateStr(today, 30);
       nextMomoNum = body.momoPaymentNumber?.trim() || nextMomoNum;
       nextMomoNet = body.momoNetwork?.trim() || nextMomoNet;
-      nextPayRef = body.paystackReference.trim();
+      nextPayRef = ref;
     } else if (authUser.role === 'admin' && body.subscriptionStatus) {
       nextSubStatus = body.subscriptionStatus;
     }

@@ -5,6 +5,7 @@ import {
   getTodayDateStr,
   jsonResponse,
   optionsResponse,
+  requireWorkerUser,
 } from './_d1.ts';
 
 interface D1ScanRow {
@@ -35,6 +36,11 @@ export async function handleScansRequest(request: Request, env: WorkerEnv): Prom
     return jsonResponse(request, {ok: false, message: 'D1 binding DB is not configured.'}, 500);
   }
   await ensureD1Schema(db);
+
+  const authUser = await requireWorkerUser(db, request);
+  if (!authUser) {
+    return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+  }
 
   if (request.method === 'GET') {
     const url = new URL(request.url);
@@ -137,9 +143,8 @@ export async function handleScansRequest(request: Request, env: WorkerEnv): Prom
     const quantity = Number.isFinite(Number(body.quantity ?? body.qty))
       ? Number(body.quantity ?? body.qty)
       : 0;
-    const rawUserId = body.userId || body.user_id;
-    const userId = rawUserId ? String(rawUserId).trim().slice(0, 80) : null;
-    const username = body.username ? String(body.username).trim().slice(0, 80) : null;
+    const userId = authUser.id;
+    const username = authUser.username;
 
     if (!barcode || !productName) {
       return jsonResponse(

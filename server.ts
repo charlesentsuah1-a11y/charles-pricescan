@@ -1890,7 +1890,7 @@ export async function createExpressApp(options?: {
 
   // --- D1-Compatible REST Routes (/api/scans, /api/products, /api/prices, /api/users) ---
 
-  app.get('/api/scans', async (req, res, next) => {
+  app.get('/api/scans', requireApprovedUser, async (req, res, next) => {
     try {
       const barcodeFilter =
         typeof req.query.barcode === 'string' ? req.query.barcode.trim().toUpperCase() : '';
@@ -1929,7 +1929,7 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.post('/api/scans', async (req, res, next) => {
+  app.post('/api/scans', requireApprovedUser, async (req, res, next) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
         string,
@@ -2048,7 +2048,7 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.post('/api/products', async (req, res, next) => {
+  app.post('/api/products', requireApprovedUser, async (req, res, next) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
         string,
@@ -2120,7 +2120,7 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.post('/api/prices', async (req, res, next) => {
+  app.post('/api/prices', requireApprovedUser, async (req, res, next) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
         string,

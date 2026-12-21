@@ -18,7 +18,7 @@
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/|assets/|sw\\.js|registerSW\\.js|workbox-|manifest\\.webmanifest|default-catalog\\.json|pwa-|apple-touch-icon\\.png|demaadi-logo\\.png|favicon\\.ico).*)",
+      "source": "/((?!api/|assets/|guide/|sw\\.js|registerSW\\.js|workbox-|manifest\\.webmanifest|default-catalog\\.json|demaadi_dept_areas\\.json|version\\.json|ads\\.txt|demaadi-user-guide\\.pdf|pwa-|apple-touch-icon\\.png|demaadi-logo\\.png|favicon\\.ico).*)",
       "destination": "/index.html"
     }
   ],

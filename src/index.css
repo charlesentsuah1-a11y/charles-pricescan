@@ -6,6 +6,33 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+:root {
+  --theme-header-bg: #C8161D;
+  --theme-header-ink: #FFFFFF;
+  --theme-accent: #C8161D;
+  --theme-surface: #FFFFFF;
+  --theme-workspace: #F6F7F9;
+  --theme-ink: #0B1220;
+  --theme-tile-1-bg: #C8161D;
+  --theme-tile-1-hover: #B21319;
+  --theme-tile-1-border: #9E1117;
+  --theme-tile-1-ink: #FFFFFF;
+  --theme-tile-1-muted: #FEE2E2;
+  --theme-tile-1-btn-ink: #C8161D;
+  --theme-tile-2-bg: #F5C400;
+  --theme-tile-2-hover: #E8B800;
+  --theme-tile-2-border: #C99A00;
+  --theme-tile-2-footer: #FFEC99;
+  --theme-tile-2-ink: #2E1600;
+  --theme-tile-2-muted: #5C2B04;
+  --theme-tile-2-badge-bg: #78350F;
+  --theme-tile-3-bg: #006B3F;
+  --theme-tile-3-hover: #005C36;
+  --theme-tile-3-ink: #FFFFFF;
+  --theme-tile-3-muted: #D1FAE5;
+  --theme-tile-3-accent: #FCD116;
+}
+
 @layer base {
   html,
   body,

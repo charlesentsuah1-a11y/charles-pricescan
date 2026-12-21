@@ -4,6 +4,7 @@ import {
   ensureD1Schema,
   jsonResponse,
   optionsResponse,
+  requireWorkerUser,
 } from './_d1.ts';
 
 interface D1PriceRow {
@@ -82,6 +83,10 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
   }
 
   if (request.method === 'POST') {
+    const authUser = await requireWorkerUser(db, request);
+    if (!authUser) {
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+    }
     const body = (await request.json().catch(() => ({}))) as {
       itemCode?: string;
       item_code?: string;

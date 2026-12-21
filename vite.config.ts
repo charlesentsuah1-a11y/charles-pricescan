@@ -50,7 +50,6 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
           'default-catalog.json',
-          'demaadi-user-guide.pdf',
           'ads.txt',
         ],
         manifest: {
@@ -89,14 +88,41 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json,pdf}'],
-          globIgnores: ['assets/aistudio/**', '**/assets/aistudio/**', 'version.json'],
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
+          globIgnores: [
+            'assets/aistudio/**',
+            '**/assets/aistudio/**',
+            'guide/**',
+            '**/guide/**',
+            'demaadi_dept_areas.json',
+            'version.json',
+          ],
+          maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
           clientsClaim: true,
           skipWaiting: true,
           cleanupOutdatedCaches: true,
-          navigateFallbackDenylist: [/^\/api\//, /^\/health$/, /^\/version\.json$/, /^\/ads\.txt$/],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/health$/,
+            /^\/version\.json$/,
+            /^\/ads\.txt$/,
+            /^\/demaadi-user-guide\.pdf$/,
+          ],
           runtimeCaching: [
+            {
+              urlPattern: /\/(demaadi_dept_areas\.json|demaadi-user-guide\.pdf|guide\/.*)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'demaadi-on-demand-assets',
+                expiration: {
+                  maxEntries: 30,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
