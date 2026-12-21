@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  DatabaseZap,
   Eye,
   EyeOff,
   HardDriveDownload,
@@ -19,6 +20,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
+import type {ConnectionIssue} from '../hooks/useOnlineStatus.ts';
 import {CURRENT_APP_VERSION, compareSemver} from '../constants/appRelease.ts';
 import {getScopedShopReportsData} from '../db/catalogDb.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
@@ -43,6 +45,7 @@ interface ProfileViewProps {
   user: AuthUser;
   authToken: string | null;
   isOnline: boolean;
+  connectionIssue?: ConnectionIssue;
   isOfflineSession?: boolean;
   envAdminOverride: boolean;
   defaultAdminUsername?: string;
@@ -65,6 +68,7 @@ export function ProfileView({
   user,
   authToken,
   isOnline,
+  connectionIssue,
   isOfflineSession = false,
   envAdminOverride,
   defaultAdminUsername,
@@ -334,21 +338,33 @@ export function ProfileView({
         </div>
       </section>
 
-      {(isOfflineSession || !isOnline) && (
-        <section
-          role="status"
-          className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 sm:px-5"
-        >
-          <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" />
-          <div className="min-w-0 flex-1">
-            <p className="font-bold">Offline Mode Active</p>
-            <p className="mt-0.5 leading-snug text-amber-900">
-              You are signed in offline. Item lookups, stock receipts, and expiry reports use your
-              device database and automatically sync when reconnected.
-            </p>
-          </div>
-        </section>
-      )}
+      {(isOfflineSession || !isOnline || (connectionIssue && connectionIssue !== 'none')) && (() => {
+        const resolvedIssue: ConnectionIssue =
+          connectionIssue && connectionIssue !== 'none'
+            ? connectionIssue
+            : !isOnline
+              ? 'internet'
+              : 'none';
+        const isDbLoss = resolvedIssue === 'database';
+        const StatusIcon = isDbLoss ? DatabaseZap : WifiOff;
+        return (
+          <section
+            role="status"
+            aria-label={isDbLoss ? 'Source database connection lost' : 'Internet connection lost'}
+            className={`flex items-center gap-2 rounded-2xl border px-3.5 py-2 text-xs font-bold sm:px-5 ${
+              isDbLoss
+                ? 'border-rose-300 bg-rose-50 text-rose-800'
+                : 'border-amber-300 bg-amber-50 text-amber-950'
+            }`}
+          >
+            <StatusIcon
+              className={`h-4 w-4 shrink-0 ${isDbLoss ? 'text-rose-700' : 'text-[#B45309]'}`}
+              aria-hidden="true"
+            />
+            <span>{isDbLoss ? 'DB' : 'Net'}</span>
+          </section>
+        );
+      })()}
 
       {activeTab === 'account' && (
         <section className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5">

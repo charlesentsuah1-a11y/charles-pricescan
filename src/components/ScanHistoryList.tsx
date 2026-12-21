@@ -903,7 +903,7 @@ export function ScanHistoryList({
           <div>
             {entries.length === 0 ? (
               <p className="py-10 text-center text-sm text-slate-500">
-                Your scanned barcodes and price checks will appear here for quick reference.
+                Lookups are private and leave no history footprint.
               </p>
             ) : (
               <ul className="divide-y divide-slate-100">

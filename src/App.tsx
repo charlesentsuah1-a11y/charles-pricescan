@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import {AdBannerBar} from './components/AdBannerBar.tsx';
 import {AuthGate, type AuthSuccessOptions} from './components/AuthGate.tsx';
+import {ConnectionLostBadge} from './components/ConnectionLostBadge.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {SubscriptionLockScreen} from './components/SubscriptionLockScreen.tsx';
 import {
@@ -92,12 +93,10 @@ const StockReportsPanel = lazy(() =>
 );
 import type {ExpiryPreset, ReportTab} from './components/StockReportsPanel.tsx';
 import {
-  clearScanHistoryInRedis,
   ensureCatalogSeeded,
   fetchDailySyncStatus,
   fetchExpiryRegisterSummary,
   fetchPublicAppVersion,
-  fetchScanHistoryFromRedis,
   fetchStockReceipts,
   getDatabaseStats,
   getOrCreateClientDeviceId,
@@ -106,8 +105,6 @@ import {
   lookupItemSmart,
   recordLocalAppUse,
   runDailyDatabaseSync,
-  saveScanHistoryToRedis,
-  saveScanToD1,
   setCatalogAuthCallbacks,
   syncAppUsageWithServer,
   syncBarcodesSnapshot,
@@ -119,7 +116,7 @@ import {
   triggerServerDailySync,
   triggerServerDailySyncWithResult,
 } from './db/catalogDb.ts';
-import {useOnlineStatus} from './hooks/useOnlineStatus.ts';
+import {useConnectionStatus} from './hooks/useOnlineStatus.ts';
 import {getMonitorDateString} from './utils/pricePromoMonitor.ts';
 import type {
   AppVersionManifest,
@@ -142,7 +139,6 @@ type ActivePanel =
   | 'profile'
   | 'admin';
 
-const MAX_HISTORY_ITEMS = 15;
 const ONLINE_SESSION_FLAG_KEY = 'demaadi_has_online_session_v1';
 
 function setOnlineSessionFlag(active: boolean): void {
@@ -155,15 +151,6 @@ function setOnlineSessionFlag(active: boolean): void {
     }
   } catch {
     // Ignore storage errors
-  }
-}
-
-function hasOnlineSessionFlag(): boolean {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return false;
-    return window.localStorage.getItem(ONLINE_SESSION_FLAG_KEY) === '1';
-  } catch {
-    return false;
   }
 }
 
@@ -233,7 +220,7 @@ function lockPortraitOrientation(): void {
 }
 
 export default function App() {
-  const isOnline = useOnlineStatus();
+  const {isOnline, issue: connectionIssue} = useConnectionStatus();
 
   // Authentication & role state backed by Upstash Redis session cookie
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
@@ -1200,21 +1187,9 @@ export default function App() {
     };
   }, [isApprovedSession, currentUser?.role, isOnline]);
 
-  // Load scan history from Upstash Redis when authenticated
+  // Lookups leave no history footprint — keep recent history empty
   useEffect(() => {
-    if (!isApprovedSession) {
-      setHistory([]);
-      return;
-    }
-    let active = true;
-    void fetchScanHistoryFromRedis().then((entries) => {
-      if (active) {
-        setHistory(entries.slice(0, MAX_HISTORY_ITEMS));
-      }
-    });
-    return () => {
-      active = false;
-    };
+    setHistory([]);
   }, [isApprovedSession, currentUser?.id]);
 
   // Seed embedded catalog, record session usage, sync usage totals, and run daily sync once when approved
@@ -1590,49 +1565,7 @@ export default function App() {
           ) {
             setPendingScannedBarcode(null);
           }
-
-          void saveScanToD1(
-            {
-              barcode: data.item.barcode || normalized,
-              itemCode: data.item.itemCode,
-              productName: data.item.itemName || data.item.itemCode,
-              price: data.item.promoPrice || data.item.sellingPrice || '',
-              store: 'Demaadi',
-              department: data.item.department,
-              expiryDate: '',
-              receiptDate: '',
-              entryDate: getTodayDateString(),
-              userId: currentUser?.id,
-              username: currentUser?.username,
-            },
-            isOnline,
-          );
         }
-
-        const entry: ScanHistoryEntry = {
-          id: `${normalized}-${Date.now()}`,
-          barcode: normalized,
-          status: data.status,
-          item: data.item,
-          message: data.message,
-          scannedAt: data.checkedAt || new Date().toISOString(),
-          dataSource: data.dataSource,
-          syncChange: data.syncChange,
-          storeBranch: currentUser?.storeBranch,
-          username: currentUser?.username,
-        };
-
-        setHistory((prev) => {
-          const filtered = prev.filter((item) => item.barcode !== normalized);
-          return [entry, ...filtered].slice(0, MAX_HISTORY_ITEMS);
-        });
-        void saveScanHistoryToRedis(entry).then((serverEntries) => {
-          if (serverEntries) {
-            setHistory(serverEntries.slice(0, MAX_HISTORY_ITEMS));
-          }
-        });
-
-        void refreshStats();
       } catch {
         if (requestId !== activeRequestIdRef.current) {
           return;
@@ -1653,8 +1586,6 @@ export default function App() {
     [
       isApprovedSession,
       isOnline,
-      refreshStats,
-      currentUser?.id,
       currentUser?.storeBranch,
       currentUser?.username,
       pendingScannedBarcode,
@@ -1800,28 +1731,6 @@ export default function App() {
       setBarcode(cleanScanned);
       setLookupResult(updatedResponse);
       setPendingScannedBarcode(null);
-
-      const entry: ScanHistoryEntry = {
-        id: `${cleanScanned}-${Date.now()}`,
-        barcode: cleanScanned,
-        status: 'found',
-        item: savedItem,
-        message: updatedResponse.message,
-        scannedAt: checkedAt,
-        dataSource: updatedResponse.dataSource,
-        syncChange: 'updated',
-        storeBranch: currentUser?.storeBranch,
-        username: currentUser?.username,
-      };
-      setHistory((prev) => {
-        const filtered = prev.filter((item) => item.barcode !== cleanScanned);
-        return [entry, ...filtered].slice(0, MAX_HISTORY_ITEMS);
-      });
-      void saveScanHistoryToRedis(entry).then((serverEntries) => {
-        if (serverEntries) {
-          setHistory(serverEntries.slice(0, MAX_HISTORY_ITEMS));
-        }
-      });
       void refreshStats();
       return savedItem;
     },
@@ -2100,6 +2009,7 @@ export default function App() {
           <AuthGate
             authStatus={authStatus}
             isOnline={isOnline}
+            connectionIssue={connectionIssue}
             externalNotice={authNotice}
             onAuthenticated={handleAuthenticated}
           />
@@ -2181,7 +2091,7 @@ export default function App() {
       : 0;
 
   // Keep Home landing screen fixed without vertical overflow; allow responsive scroll on scanner & sub-pages so enlarged scanner + buttons + 6 cards remain reachable on all screens
-  const isViewportLocked = activePanel === 'home' && textScale <= 1.25;
+  const isViewportLocked = activePanel === 'home' && textScale <= 1.1;
 
   return (
     <div
@@ -2400,17 +2310,12 @@ export default function App() {
       {/* Dedicated Advertising Space immediately below top navigation toolbar on every page */}
       <AdBannerBar maxWidthClass="max-w-6xl" />
 
-      {/* Connection-lost notice — shown ONLY when internet connection is actually lost */}
-      {!isOnline && (
-        <div
-          role="alert"
-          aria-live="assertive"
-          data-testid="connection-lost-banner"
-          className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-center text-xs font-semibold text-amber-900 sm:px-6"
-        >
-          Internet connection lost — waiting to reconnect automatically
-        </div>
-      )}
+      {/* Compact icon-first connection-lost notice (Net vs DB) */}
+      <ConnectionLostBadge
+        issue={connectionIssue}
+        variant="banner"
+        testId="connection-lost-banner"
+      />
 
       {/* Automatic Application Update Push Banner */}
       {renderAppUpdateBanner()}
@@ -2692,6 +2597,7 @@ export default function App() {
               <LandingHome
                 user={currentUser}
                 isOnline={effectiveOnline}
+                connectionIssue={connectionIssue}
                 textScale={textScale}
                 themeId={themeId}
                 onThemeChange={setThemeId}
@@ -2782,7 +2688,6 @@ export default function App() {
                 }}
                 onClearHistory={() => {
                   setHistory([]);
-                  void clearScanHistoryInRedis();
                 }}
                 onLinkBarcode={handleLinkBarcode}
                 onOpenExpiryRegister={() => {
@@ -2799,6 +2704,7 @@ export default function App() {
                 user={currentUser}
                 authToken={authToken}
                 isOnline={effectiveOnline}
+                connectionIssue={connectionIssue}
                 isOfflineSession={isOfflineSession}
                 envAdminOverride={Boolean(authStatus?.envAdminOverride)}
                 defaultAdminUsername={authStatus?.defaultAdminUsername}

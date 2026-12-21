@@ -4,6 +4,7 @@ import {
   normalizeDepartmentLabel,
 } from '../constants/departments.ts';
 import {resolveKnownOrCustomBranch} from '../constants/storeBranches.ts';
+import {reportSourceDbStatus} from '../hooks/useOnlineStatus.ts';
 import type {
   AdRecord,
   AdsAdminResponse,
@@ -25,7 +26,6 @@ import type {
   ExpiryRegisterSummary,
   ExpiryUploadResponse,
   LookupResponse,
-  LookupSyncChange,
   PriceComparisonCategory,
   PriceComparisonRecord,
   PriceComparisonRunSummary,
@@ -53,7 +53,6 @@ import {
   computePromoLifecycleStatus,
   evaluatePromoHistoryRetention,
   getMonitorDateString,
-  shouldRetainPriceHistoryRecord,
 } from '../utils/pricePromoMonitor.ts';
 import {
   exportExpiryRegisterOffline,
@@ -1742,8 +1741,6 @@ export async function lookupItemSmart(
 
   await ensureCatalogSeeded().catch(() => {});
 
-  let hitServerLookup = false;
-
   if (isOnline) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId = controller
@@ -1759,6 +1756,9 @@ export async function lookupItemSmart(
       );
       if (timeoutId !== null) {
         window.clearTimeout(timeoutId);
+      }
+      if (response.status >= 500) {
+        reportSourceDbStatus(false);
       }
       if (response.status === 401 || response.status === 403) {
         // Fall through to local offline database rather than kicking the user out mid-lookup
@@ -1784,64 +1784,15 @@ export async function lookupItemSmart(
           checkedAt,
         };
       }
-      hitServerLookup = true;
-      void recordLocalAppUse('lookup', false);
       const data = (await response.json()) as LookupResponse;
+      reportSourceDbStatus(data.status !== 'upstream_error');
 
       if (data.status === 'found' && data.item) {
-        try {
-          const {isNewItem, isUpdated, savedItem} = await upsertItemFromOnline(
-            normalized,
-            data.item,
-          );
-
-          const localBarcodes = getNormalizedBarcodeList(savedItem);
-          const serverBarcodes = getNormalizedBarcodeList(data.item);
-          if (
-            localBarcodes.length > 0 &&
-            localBarcodes.some((bc) => !serverBarcodes.includes(bc))
-          ) {
-            void authedFetch('/api/catalog/sync-barcodes', {
-              method: 'POST',
-              headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify({mappings: {[savedItem.itemCode]: localBarcodes}}),
-              skipUnauthorizedRedirect: true,
-            }).catch(() => {});
-          }
-
-          if (data.dataSource === 'live') {
-            const syncChange: LookupSyncChange = isNewItem
-              ? 'added'
-              : isUpdated
-                ? 'updated'
-                : 'unchanged';
-
-            return {
-              ...data,
-              item: savedItem,
-              dataSource: 'live',
-              syncChange,
-              message: isNewItem
-                ? 'Added new item and barcode from live catalog to offline database.'
-                : isUpdated
-                  ? 'Updated item details and barcode from live catalog.'
-                  : undefined,
-            };
-          }
-
-          return {
-            ...data,
-            item: savedItem,
-            dataSource: 'database',
-            syncChange: 'unchanged',
-          };
-        } catch {
-          return {
-            ...data,
-            dataSource: data.dataSource ?? 'live',
-            syncChange: 'unchanged',
-          };
-        }
+        return {
+          ...data,
+          dataSource: data.dataSource ?? 'live',
+          syncChange: 'unchanged',
+        };
       }
 
       const localItem = await lookupLocalItem(normalized).catch(() => null);
@@ -1852,54 +1803,34 @@ export async function lookupItemSmart(
               `/api/catalog/lookup?code=${encodeURIComponent(localItem.itemCode)}`,
               {skipUnauthorizedRedirect: true},
             );
-            const byCodeData = (await byCodeRes.json()) as LookupResponse;
-            if (byCodeData.status === 'found' && byCodeData.item) {
-              const {isNewItem, isUpdated, savedItem} = await upsertItemFromOnline(
-                normalized,
-                byCodeData.item,
-              );
-              const barcodesToSync = getNormalizedBarcodeList(savedItem);
-              if (barcodesToSync.length > 0) {
-                void authedFetch('/api/catalog/sync-barcodes', {
-                  method: 'POST',
-                  headers: {'Content-Type': 'application/json'},
-                  body: JSON.stringify({mappings: {[savedItem.itemCode]: barcodesToSync}}),
-                  skipUnauthorizedRedirect: true,
-                }).catch(() => {});
+            if (byCodeRes.status >= 500) {
+              reportSourceDbStatus(false);
+            }
+            if (byCodeRes.ok) {
+              const byCodeData = (await byCodeRes.json()) as LookupResponse;
+              if (byCodeData.status === 'found' && byCodeData.item) {
+                reportSourceDbStatus(true);
+                const mergedBarcodes = Array.from(
+                  new Set([
+                    ...getNormalizedBarcodeList(byCodeData.item),
+                    ...getNormalizedBarcodeList(localItem),
+                  ]),
+                );
+                return {
+                  ...byCodeData,
+                  queryCode: normalized,
+                  item: {
+                    ...byCodeData.item,
+                    barcode: byCodeData.item.barcode || mergedBarcodes[0],
+                    barcodes: mergedBarcodes.length > 0 ? mergedBarcodes : undefined,
+                  },
+                  dataSource: byCodeData.dataSource ?? 'database',
+                  syncChange: 'unchanged',
+                };
               }
-              return {
-                ...byCodeData,
-                queryCode: normalized,
-                item: savedItem,
-                dataSource: byCodeData.dataSource ?? 'database',
-                syncChange: isNewItem ? 'added' : isUpdated ? 'updated' : 'unchanged',
-              };
             }
           } catch {
             // Fall through to local database record
-          }
-        }
-
-        let resolvedLocalItem = localItem;
-        if (
-          isDistinctBarcode(normalized, localItem.itemCode) &&
-          !getNormalizedBarcodeList(localItem).includes(normalized)
-        ) {
-          const {savedItem} = await linkBarcodeToItem(localItem.itemCode, normalized, isOnline).catch(
-            () => ({savedItem: null}),
-          );
-          if (savedItem) {
-            resolvedLocalItem = savedItem;
-          }
-        } else {
-          const barcodesToSync = getNormalizedBarcodeList(localItem);
-          if (isOnline && authTokenGetter() && barcodesToSync.length > 0) {
-            void authedFetch('/api/catalog/sync-barcodes', {
-              method: 'POST',
-              headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify({mappings: {[localItem.itemCode]: barcodesToSync}}),
-              skipUnauthorizedRedirect: true,
-            }).catch(() => {});
           }
         }
 
@@ -1908,7 +1839,7 @@ export async function lookupItemSmart(
           queryCode: normalized,
           sourceUrl: 'Company Catalog',
           upstreamStatus: data.upstreamStatus,
-          item: resolvedLocalItem,
+          item: localItem,
           checkedAt,
           dataSource: 'database',
           syncChange: 'unchanged',
@@ -1937,29 +1868,13 @@ export async function lookupItemSmart(
     }
   }
 
-  if (!hitServerLookup) {
-    void recordLocalAppUse('lookup', true);
-  }
-
   const offlineItem = await lookupLocalItem(normalized).catch(() => null);
   if (offlineItem) {
-    let resolvedOfflineItem = offlineItem;
-    if (
-      isDistinctBarcode(normalized, offlineItem.itemCode) &&
-      !getNormalizedBarcodeList(offlineItem).includes(normalized)
-    ) {
-      const {savedItem} = await linkBarcodeToItem(offlineItem.itemCode, normalized, false).catch(
-        () => ({savedItem: null}),
-      );
-      if (savedItem) {
-        resolvedOfflineItem = savedItem;
-      }
-    }
     return {
       status: 'found',
       queryCode: normalized,
       sourceUrl: 'Company Catalog',
-      item: resolvedOfflineItem,
+      item: offlineItem,
       checkedAt,
       dataSource: 'database',
       syncChange: 'unchanged',

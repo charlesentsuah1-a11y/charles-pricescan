@@ -17,7 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import {AdBannerBar} from './AdBannerBar.tsx';
+import {ConnectionLostBadge} from './ConnectionLostBadge.tsx';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
+import type {ConnectionIssue} from '../hooks/useOnlineStatus.ts';
 import {ShopBranchSelect, resolveSelectedShopBranch} from './ShopBranchSelect.tsx';
 import {apiUrl} from '../utils/apiUrl.ts';
 import {
@@ -54,6 +56,7 @@ export interface AuthSuccessOptions {
 interface AuthGateProps {
   authStatus: AuthStatusResponse | null;
   isOnline: boolean;
+  connectionIssue?: ConnectionIssue;
   externalNotice?: string | null;
   onAuthenticated: (token: string | null, user: AuthUser, options?: AuthSuccessOptions) => void;
 }
@@ -157,6 +160,7 @@ function buildMergedRememberedList(): MergedRememberedAccount[] {
 export function AuthGate({
   authStatus,
   isOnline,
+  connectionIssue,
   externalNotice,
   onAuthenticated,
 }: AuthGateProps) {
@@ -709,15 +713,10 @@ export function AuthGate({
 
       <AdBannerBar maxWidthClass="max-w-md" />
 
-      {!isOnline && (
-        <div
-          role="alert"
-          aria-live="assertive"
-          className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-center text-xs font-semibold text-amber-900"
-        >
-          Internet connection lost — waiting to reconnect automatically
-        </div>
-      )}
+      <ConnectionLostBadge
+        issue={connectionIssue ?? (isOnline ? 'none' : 'internet')}
+        variant="banner"
+      />
 
       <main className="app-scaled-surface flex flex-1 items-start justify-center overflow-y-auto px-3 py-4 sm:items-center sm:px-4 sm:py-6">
         <div className="mx-auto flex w-full max-w-md flex-col">

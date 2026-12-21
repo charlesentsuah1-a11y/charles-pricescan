@@ -942,16 +942,6 @@ export async function exportTabularReport<T>(
   triggerBlobDownload(blob, `${options.filenameBase}.pdf`);
 }
 
-function diffDaysIso(targetIso: string, baseIso: string): number {
-  const tp = targetIso.split('-').map(Number);
-  const bp = baseIso.split('-').map(Number);
-  if (tp.length !== 3 || bp.length !== 3) return 999999;
-  const tMs = Date.UTC(tp[0], tp[1] - 1, tp[2]);
-  const bMs = Date.UTC(bp[0], bp[1] - 1, bp[2]);
-  if (Number.isNaN(tMs) || Number.isNaN(bMs)) return 999999;
-  return Math.round((tMs - bMs) / 86_400_000);
-}
-
 function formatExpiryStatusShort(expiryDate: string, todayStr: string): string {
   return getExpiryRemark(expiryDate, todayStr).label;
 }

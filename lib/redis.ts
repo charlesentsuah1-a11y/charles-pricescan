@@ -14,7 +14,6 @@ import {
 import {
   evaluatePromoHistoryRetention,
   getMonitorDateString,
-  shouldRetainPriceHistoryRecord,
 } from '../src/utils/pricePromoMonitor.ts';
 import type {
   AdRecord,
@@ -220,7 +219,7 @@ function classifyUpstashError(err: unknown): {shouldFailover: boolean; isQuotaOr
   return {shouldFailover: isTransient, isQuotaOrAuth: false};
 }
 
-function tripUpstashFailover(err: unknown, isQuotaOrAuth: boolean): void {
+function tripUpstashFailover(_err: unknown, isQuotaOrAuth: boolean): void {
   const now = Date.now();
   const duration = isQuotaOrAuth ? UPSTASH_QUOTA_COOLDOWN_MS : UPSTASH_TRANSIENT_COOLDOWN_MS;
   upstashCooldownUntil = Math.max(upstashCooldownUntil, now + duration);

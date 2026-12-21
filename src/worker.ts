@@ -42,7 +42,6 @@ const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const UPSTREAM_HOST = atob('aXRlbS5tZWxjb20uY29t');
 const DEFAULT_UPSTREAM_LOOKUP_URL = `http://${UPSTREAM_HOST}/postfolder/ajaxpost.php`;
-const INTERNAL_PORTAL_REFERER = `http://${UPSTREAM_HOST}/`;
 
 function buildSessionCookie(token: string, request: Request, maxAgeSeconds = 30 * 24 * 3600): string {
   const isHttps = request.url.startsWith('https://');
@@ -209,72 +208,6 @@ async function queryUpstreamCatalogWorker(
   return {status: 'upstream_error', upstreamStatus: lastStatus, message: lastMessage};
 }
 
-async function upsertD1CatalogItem(db: D1Database, item: CatalogItem): Promise<void> {
-  const nowIso = new Date().toISOString();
-  const barcodesJson = item.barcodes ? JSON.stringify(item.barcodes) : null;
-  await db.batch([
-    db
-      .prepare(
-        `INSERT INTO products (
-          id, item_code, barcode, barcodes_json, item_name, department, pack_size, type, store_branch, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Demaadi', ?, ?)
-        ON CONFLICT(item_code) DO UPDATE SET
-          barcode = COALESCE(excluded.barcode, products.barcode),
-          barcodes_json = COALESCE(excluded.barcodes_json, products.barcodes_json),
-          item_name = CASE WHEN excluded.item_name <> '' THEN excluded.item_name ELSE products.item_name END,
-          department = CASE WHEN excluded.department <> '' THEN excluded.department ELSE products.department END,
-          pack_size = CASE WHEN excluded.pack_size <> '' THEN excluded.pack_size ELSE products.pack_size END,
-          type = CASE WHEN excluded.type <> '' THEN excluded.type ELSE products.type END,
-          updated_at = excluded.updated_at`,
-      )
-      .bind(
-        item.itemCode,
-        item.itemCode,
-        item.barcode || null,
-        barcodesJson,
-        item.itemName || item.itemCode,
-        item.department || '',
-        item.packSize || '',
-        item.type || '',
-        nowIso,
-        nowIso,
-      ),
-    db
-      .prepare(
-        `INSERT INTO prices (
-          id, item_code, barcode, selling_price, promo_price, promo_start_date, promo_end_date, currency, store, wh_qty, shop_qty, sales_qty, grn_date, pen_po, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'GHS', 'Demaadi', ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(item_code) DO UPDATE SET
-          barcode = COALESCE(excluded.barcode, prices.barcode),
-          selling_price = CASE WHEN excluded.selling_price <> '' THEN excluded.selling_price ELSE prices.selling_price END,
-          promo_price = excluded.promo_price,
-          promo_start_date = COALESCE(excluded.promo_start_date, prices.promo_start_date),
-          promo_end_date = COALESCE(excluded.promo_end_date, prices.promo_end_date),
-          wh_qty = excluded.wh_qty,
-          shop_qty = excluded.shop_qty,
-          sales_qty = excluded.sales_qty,
-          grn_date = excluded.grn_date,
-          pen_po = excluded.pen_po,
-          updated_at = excluded.updated_at`,
-      )
-      .bind(
-        item.itemCode,
-        item.itemCode,
-        item.barcode || null,
-        item.sellingPrice || '',
-        item.promoPrice || '',
-        item.promoStartDate || '',
-        item.promoEndDate || '',
-        item.wh || '0',
-        item.shop || '0',
-        item.sales || '0',
-        item.grnDate || '',
-        item.penPo || '0',
-        nowIso,
-      ),
-  ]);
-}
-
 async function getSessionUser(db: D1Database, request: Request): Promise<{user: D1UserRow; token: string} | null> {
   const token = extractBearerOrCookieToken(request);
   if (!token) return null;
@@ -354,6 +287,7 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       ok: true,
       status: 'ready',
       database: env.DB ? 'cloudflare-d1' : 'unconfigured',
+      databaseOk: Boolean(env.DB),
       binding: 'DB',
     });
   }
@@ -1059,7 +993,6 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
 
     const liveResult = await queryUpstreamCatalogWorker(code, env);
     if (liveResult.status === 'found' && liveResult.item) {
-      await upsertD1CatalogItem(db, liveResult.item).catch(() => {});
       return jsonResponse(request, {
         status: 'found',
         queryCode: code,
@@ -1108,7 +1041,6 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
             barcode: retryLive.item.barcode || code,
             barcodes: Array.from(new Set([...(retryLive.item.barcodes || []), code])),
           };
-          await upsertD1CatalogItem(db, enriched).catch(() => {});
           return jsonResponse(request, {
             status: 'found',
             queryCode: code,

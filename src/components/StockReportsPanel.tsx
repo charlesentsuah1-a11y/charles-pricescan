@@ -192,32 +192,6 @@ function addDaysToDate(dateStr: string, days: number): string {
   return getTodayDateString(d);
 }
 
-function formatExpiryStatus(daysLeft: number | null): {
-  label: string;
-  toneClass: string;
-} {
-  if (daysLeft === null) {
-    return {label: 'Unknown', toneClass: 'text-slate-500'};
-  }
-  if (daysLeft < 0) {
-    const overdue = Math.abs(daysLeft);
-    return {
-      label: `Expired ${overdue} ${overdue === 1 ? 'day' : 'days'} ago`,
-      toneClass: 'text-[#C8161D]',
-    };
-  }
-  if (daysLeft === 0) {
-    return {label: 'Expires today', toneClass: 'text-[#C8161D]'};
-  }
-  if (daysLeft === 1) {
-    return {label: 'Expires in 1 day', toneClass: 'text-[#D97706]'};
-  }
-  if (daysLeft <= 30) {
-    return {label: `Close to expiry (${daysLeft} days left)`, toneClass: 'text-[#D97706]'};
-  }
-  return {label: `${daysLeft} days left`, toneClass: 'text-[#0F8A4B]'};
-}
-
 export type StoreReceiptSortBy =
   | 'expiryAsc'
   | 'expiryDesc'

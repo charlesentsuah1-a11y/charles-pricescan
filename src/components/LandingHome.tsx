@@ -12,10 +12,13 @@ import {
 import type {AuthUser} from '../types/catalog.ts';
 import {APP_THEMES, type AppThemeId, getAppTheme} from '../utils/appTheme.ts';
 import {scaledClampStyle} from '../utils/textScale.ts';
+import {ConnectionLostBadge} from './ConnectionLostBadge.tsx';
+import type {ConnectionIssue} from '../hooks/useOnlineStatus.ts';
 
 interface LandingHomeProps {
   user: AuthUser;
   isOnline: boolean;
+  connectionIssue?: ConnectionIssue;
   textScale?: number;
   themeId?: AppThemeId;
   onThemeChange?: (next: AppThemeId) => void;
@@ -34,6 +37,7 @@ interface LandingHomeProps {
 export function LandingHome({
   user,
   isOnline,
+  connectionIssue,
   textScale = 1,
   themeId = 'heritage',
   onThemeChange,
@@ -74,10 +78,13 @@ export function LandingHome({
               <span className={isEnlarged ? 'break-words' : 'truncate'}>{user.storeBranch}</span>
             </>
           )}
-          {!isOnline && (
+          {(connectionIssue ? connectionIssue !== 'none' : !isOnline) && (
             <>
               <span aria-hidden="true">·</span>
-              <span className="font-semibold text-[#B45309]">Connection lost</span>
+              <ConnectionLostBadge
+                issue={connectionIssue ?? (isOnline ? 'none' : 'internet')}
+                variant="inline"
+              />
             </>
           )}
         </div>

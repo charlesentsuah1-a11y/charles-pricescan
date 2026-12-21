@@ -330,7 +330,7 @@ function DemaadiAdSenseSlot({
   );
 }
 
-export function AdBannerBar({maxWidthClass = 'max-w-6xl'}: AdBannerBarProps) {
+export function AdBannerBar({maxWidthClass: _maxWidthClass = 'max-w-6xl'}: AdBannerBarProps) {
   const [adsState, setAdsState] = useState<CachedAdsState>(() => loadCachedAds());
   const [activeIndex, setActiveIndex] = useState(0);
 

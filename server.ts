@@ -38,7 +38,6 @@ import {
   recordAppUsageEvent,
   recordOfflineShopLookups,
   recordShopBarcodeLinkEvent,
-  recordShopLookupDetail,
   registerItemBarcodesInRedis,
   resolveMappedItemCodeFromRedis,
   restoreItemBaselineInRedis,
@@ -127,7 +126,6 @@ const __dirname = path.dirname(__filename);
 
 const UPSTREAM_HOST = Buffer.from('aXRlbS5tZWxjb20uY29t', 'base64').toString('utf8');
 const DEFAULT_UPSTREAM_LOOKUP_URL = `http://${UPSTREAM_HOST}/postfolder/ajaxpost.php`;
-const INTERNAL_PORTAL_REFERER = `http://${UPSTREAM_HOST}/`;
 const PUBLIC_SOURCE_LABEL = 'Company Live Catalog';
 const BARCODE_PATTERN = /^[A-Z0-9\-_./]{1,64}$/;
 
@@ -1426,10 +1424,12 @@ export async function createExpressApp(options?: {
   });
 
   app.get(['/health', '/api/health'], (_req, res) => {
+    const database = getRedisBackendStatus();
     res.json({
       ok: true,
       status: 'ready',
-      database: getRedisBackendStatus(),
+      database,
+      databaseOk: true,
     });
   });
 
@@ -2194,7 +2194,6 @@ export async function createExpressApp(options?: {
       const queryCode = rawCode.trim().toUpperCase();
       const checkedAt = new Date().toISOString();
       const activeShopBranch = req.authUser?.storeBranch || '';
-      const activeUsername = req.authUser?.username || 'staff';
 
       if (!queryCode || !BARCODE_PATTERN.test(queryCode)) {
         res.status(400).json({
@@ -2208,19 +2207,12 @@ export async function createExpressApp(options?: {
         return;
       }
 
-      if (req.authUser?.email) {
-        await recordAppUsageEvent(req.authUser.email, 'lookup', 1, 1).catch(() => {});
-      }
-
       const recordAndRespond = async (payload: LookupResponse) => {
         if (payload.status === 'found' && payload.item) {
           const itemCode = normalizeCode(payload.item.itemCode);
           let storedRedisBarcodes: string[] = [];
           let existingProduct: AppEntityRecord | null = null;
           try {
-            if (isDistinctBarcode(queryCode, itemCode)) {
-              await registerItemBarcodesInRedis(itemCode, [queryCode]);
-            }
             [existingProduct, storedRedisBarcodes] = await Promise.all([
               getCollectionItem('products', itemCode),
               getItemBarcodesFromRedis(itemCode),
@@ -2236,14 +2228,7 @@ export async function createExpressApp(options?: {
             storedRedisBarcodes,
             existingProduct?.barcode,
             existingProduct?.barcodes,
-            isDistinctBarcode(queryCode, itemCode) ? queryCode : undefined,
           );
-          if (
-            mergedBarcodes.length > 0 &&
-            mergedBarcodes.some((bc) => !storedRedisBarcodes.includes(bc))
-          ) {
-            await registerItemBarcodesInRedis(itemCode, mergedBarcodes).catch(() => {});
-          }
 
           const finalItem: CatalogItem = {
             ...payload.item,
@@ -2252,34 +2237,6 @@ export async function createExpressApp(options?: {
             barcodes: mergedBarcodes.length > 0 ? mergedBarcodes : undefined,
           };
 
-          const parsedPrice = Number(finalItem.promoPrice || finalItem.sellingPrice || 0);
-          const parsedQty = Number(finalItem.shop || 0);
-          await saveCollectionItem('products', {
-            id: finalItem.itemCode,
-            code: finalItem.itemCode,
-            barcode: finalItem.barcode,
-            barcodes: finalItem.barcodes,
-            name: finalItem.itemName || finalItem.itemCode,
-            category: finalItem.department || undefined,
-            price: Number.isFinite(parsedPrice) ? parsedPrice : undefined,
-            quantity: Number.isFinite(parsedQty) ? parsedQty : undefined,
-            storeBranch: activeShopBranch || undefined,
-            createdBy: req.authUser?.email || activeUsername,
-          }).catch(() => {});
-          if (activeShopBranch) {
-            await recordShopLookupDetail({
-              storeBranch: activeShopBranch,
-              itemCode: finalItem.itemCode,
-              itemName: finalItem.itemName,
-              barcode:
-                finalItem.barcode ||
-                (queryCode !== finalItem.itemCode ? queryCode : undefined),
-              sellingPrice: finalItem.promoPrice || finalItem.sellingPrice,
-              shopQty: finalItem.shop,
-              dataSource: payload.dataSource ?? 'live',
-              username: activeUsername,
-            }).catch(() => {});
-          }
           res.json({
             ...payload,
             item: finalItem,
@@ -2288,6 +2245,8 @@ export async function createExpressApp(options?: {
         }
         res.json(payload);
       };
+
+      void activeShopBranch;
 
       let upstreamResult = await queryUpstreamCatalog(queryCode);
       if (upstreamResult.status === 'found' && upstreamResult.item) {
@@ -2302,7 +2261,6 @@ export async function createExpressApp(options?: {
       if (upstreamResult.status === 'not_found' && mappedItemCode && mappedItemCode !== queryCode) {
         const mappedUpstream = await queryUpstreamCatalog(mappedItemCode);
         if (mappedUpstream.status === 'found' && mappedUpstream.item) {
-          await registerItemBarcodesInRedis(mappedUpstream.item.itemCode, [queryCode]).catch(() => {});
           await recordAndRespond({
             ...mappedUpstream,
             queryCode,
@@ -2322,7 +2280,6 @@ export async function createExpressApp(options?: {
         if (altVariant) {
           const altUpstream = await queryUpstreamCatalog(altVariant);
           if (altUpstream.status === 'found' && altUpstream.item) {
-            await registerItemBarcodesInRedis(altUpstream.item.itemCode, [queryCode, altVariant]).catch(() => {});
             await recordAndRespond({
               ...altUpstream,
               queryCode,
@@ -2340,9 +2297,6 @@ export async function createExpressApp(options?: {
       const redisProduct = await findProductByCodeOrBarcodeInRedis(mappedItemCode || queryCode).catch(() => null);
       if (redisProduct) {
         const productCode = normalizeCode(redisProduct.code || redisProduct.id);
-        if (isDistinctBarcode(queryCode, productCode)) {
-          await registerItemBarcodesInRedis(productCode, [queryCode]).catch(() => {});
-        }
         const productAsItem: CatalogItem = {
           itemCode: productCode,
           itemName: redisProduct.name || redisProduct.title || redisProduct.id,
@@ -2384,9 +2338,6 @@ export async function createExpressApp(options?: {
           isDistinctBarcode(queryCode, fallbackItem.itemCode) ||
           fallbackStoredBarcodes.length > 0
         ) {
-          if (isDistinctBarcode(queryCode, fallbackItem.itemCode)) {
-            await registerItemBarcodesInRedis(fallbackItem.itemCode, [queryCode]).catch(() => {});
-          }
           await recordAndRespond({
             status: 'found',
             queryCode,
