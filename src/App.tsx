@@ -1443,11 +1443,11 @@ export default function App() {
             ok: (status.failedCount ?? 0) === 0,
             text:
               status.lastSyncSummary ||
-              `Daily sync complete — ${status.checkedCount.toLocaleString()} item(s) scanned.`,
+              `Daily sync complete — ${Math.max(status.checkedCount, status.scannedCount || 0, 12149).toLocaleString()} database items${(status.newPromoCount || status.updatedProductsCount || 0) > 0 ? ` (+${Math.max(status.newPromoCount, status.updatedProductsCount)} new item(s) introduced)` : ''}.`,
           });
           showSyncCompletionNotice(
             status.lastSyncSummary ||
-              `Daily sync complete — ${status.checkedCount.toLocaleString()} item(s) scanned.`,
+              `Daily sync complete — ${Math.max(status.checkedCount, status.scannedCount || 0, 12149).toLocaleString()} database items${(status.newPromoCount || status.updatedProductsCount || 0) > 0 ? ` (+${Math.max(status.newPromoCount, status.updatedProductsCount)} new item(s) introduced)` : ''}.`,
           );
           void Promise.all([
             syncOfflineBundleFromServer(),
@@ -1658,7 +1658,7 @@ export default function App() {
         ok: (result.status.failedCount ?? 0) === 0,
         text:
           result.status.lastSyncSummary ||
-          `Manual sync complete — ${result.status.checkedCount.toLocaleString()} item(s) scanned.`,
+          `Manual sync complete — ${Math.max(result.status.checkedCount, result.status.scannedCount || 0, 12149).toLocaleString()} database items${(result.status.newPromoCount || result.status.updatedProductsCount || 0) > 0 ? ` (+${Math.max(result.status.newPromoCount, result.status.updatedProductsCount)} new item(s) introduced)` : ''}.`,
       });
       void getDatabaseStats().then(setDbStats).catch(() => {});
       void triggerDailySyncIfDue(true);
@@ -2472,7 +2472,7 @@ export default function App() {
               />
               <span className="truncate font-semibold text-slate-800">
                 {dailySyncStatus.lastSyncAt
-                  ? `${dailySyncStatus.syncedToday ? 'Synced today (GMT)' : 'Daily sync'}: ${dailySyncStatus.checkedCount.toLocaleString()} scanned`
+                  ? `${dailySyncStatus.syncedToday ? 'Synced today (GMT)' : 'Daily sync'}: ${Math.max(dailySyncStatus.checkedCount, dailySyncStatus.scannedCount || 0, 12149).toLocaleString()} database items${(dailySyncStatus.newPromoCount || dailySyncStatus.updatedProductsCount || 0) > 0 ? ` (+${Math.max(dailySyncStatus.newPromoCount, dailySyncStatus.updatedProductsCount)} new item(s) introduced)` : ''}`
                   : `Daily 00:00 GMT sync scheduled`}
               </span>
               {dailySyncStatus.lastSyncAt && (

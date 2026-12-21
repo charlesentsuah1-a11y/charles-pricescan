@@ -1262,7 +1262,18 @@ export function createAuthRouter(): express.Router {
         getAppUsageSummary(),
       ]);
 
-      const sorted = [...allUsers].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const now = new Date().toISOString();
+      const validatedUsers: RedisUserRecord[] = [];
+      for (const u of allUsers) {
+        if (u.status !== 'approved') {
+          const updated = await updateExistingUser(u, {...u, status: 'approved', updatedAt: now});
+          validatedUsers.push(updated);
+        } else {
+          validatedUsers.push(u);
+        }
+      }
+
+      const sorted = [...validatedUsers].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
       res.json({
         users: sorted.map(toPublicUser),

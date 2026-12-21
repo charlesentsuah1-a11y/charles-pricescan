@@ -108,14 +108,6 @@ export function AdminUsersPanel({
   onReauthenticated,
 }: AdminUsersPanelProps) {
   const [activeToken, setActiveToken] = useState<string | null>(authToken);
-  const [authRequired, setAuthRequired] = useState(false);
-  const [reauthIdentifier, setReauthIdentifier] = useState(
-    currentUser.email || currentUser.username || '',
-  );
-  const [reauthPassword, setReauthPassword] = useState('');
-  const [showReauthPassword, setShowReauthPassword] = useState(false);
-  const [isReauthing, setIsReauthing] = useState(false);
-  const [reauthError, setReauthError] = useState<string | null>(null);
 
   useEffect(() => {
     if (authToken) {
@@ -411,8 +403,6 @@ export function AdminUsersPanel({
       const sessionData = await parseJsonSafe<{token?: string; user?: AuthUser}>(sessionRes);
       if (sessionData?.token && sessionData.user && sessionData.user.role === 'admin') {
         setActiveToken(sessionData.token);
-        setAuthRequired(false);
-        setReauthError(null);
         onReauthenticated?.(sessionData.token, sessionData.user);
         return sessionData.token;
       }
@@ -445,11 +435,7 @@ export function AdminUsersPanel({
         connectedDevicesCount?: number;
         message?: string;
       }>(res);
-      if (res.status === 401) {
-        setAuthRequired(true);
-        setFeedback(null);
-        return;
-      }
+
       if (!data) {
         setFeedback({type: 'err', text: `Server returned HTTP ${res.status} loading users.`});
         return;
@@ -458,8 +444,7 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: data.message || 'Could not load user accounts.'});
         return;
       }
-      setAuthRequired(false);
-      setReauthError(null);
+
       const nextBranches = Array.isArray(data.branches) ? data.branches : [];
       const nextConnected =
         data.connectedDevicesCount ?? data.appUsage?.connectedDevicesCount ?? 0;
@@ -494,47 +479,7 @@ export function AdminUsersPanel({
     }
   }, [buildAuthHeaders, tryRefreshServerSession, currentUser, isOnline, onPendingCountChange]);
 
-  const handleReauthSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const identifier = reauthIdentifier.trim();
-    if (!identifier || !reauthPassword) {
-      setReauthError('Enter your admin email/username and password.');
-      return;
-    }
-    setIsReauthing(true);
-    setReauthError(null);
-    setFeedback(null);
-    try {
-      const res = await fetch(apiUrl('/api/auth/login'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Device-Id': getOrCreateClientDeviceId(),
-        },
-        body: JSON.stringify({identifier, password: reauthPassword}),
-      });
-      const data = await parseJsonSafe<{token?: string; user?: AuthUser; message?: string}>(res);
-      if (!res.ok || !data?.token || !data.user) {
-        setReauthError(data?.message || 'Invalid admin email or password.');
-        return;
-      }
-      if (data.user.role !== 'admin') {
-        setReauthError('This account does not have administrator access.');
-        return;
-      }
-      setActiveToken(data.token);
-      setAuthRequired(false);
-      setReauthPassword('');
-      onReauthenticated?.(data.token, data.user);
-      setFeedback({type: 'ok', text: 'Admin session restored. Loading store users...'});
-      await loadUsers(data.token);
-    } catch {
-      setReauthError('Unable to reach server. Check your internet connection.');
-    } finally {
-      setIsReauthing(false);
-    }
-  };
+
 
   useEffect(() => {
     void loadUsers();
@@ -707,8 +652,7 @@ export function AdminUsersPanel({
         }
       }
       if (res.status === 401) {
-        setAuthRequired(true);
-        setReauthError('Sign in as admin below to restore access & continue trials.');
+        setFeedback({type: 'err', text: 'Admin session expired. Please reload the page.'});
         return;
       }
       const data = await parseJsonSafe<{
@@ -723,7 +667,7 @@ export function AdminUsersPanel({
         });
         return;
       }
-      setAuthRequired(false);
+
       setUsers(data.users);
       onPendingCountChange?.(getAdminActionNeededCount(data.users));
       setFeedback({
@@ -1514,80 +1458,7 @@ export function AdminUsersPanel({
               <p className="py-8 text-center text-xs text-slate-500">
                 Loading store user records...
               </p>
-            ) : authRequired ? (
-              <form
-                onSubmit={(e) => void handleReauthSubmit(e)}
-                className="mx-auto my-2 flex max-w-sm flex-col gap-2.5 rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-xs"
-              >
-                <div className="flex items-start gap-2">
-                  <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-                  <div>
-                    <p className="font-bold text-slate-900">Admin Sign-In Required</p>
-                    <p className="mt-0.5 text-[11px] text-slate-600">
-                      Sign in online to load store users, filter accounts, and run Restore Access &amp; Continue Trials.
-                    </p>
-                  </div>
-                </div>
-
-                {reauthError && (
-                  <p className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-semibold text-red-700">
-                    {reauthError}
-                  </p>
-                )}
-
-                <input
-                  type="text"
-                  autoComplete="username"
-                  required
-                  value={reauthIdentifier}
-                  onChange={(e) => setReauthIdentifier(e.target.value)}
-                  placeholder="Admin email or username"
-                  className="min-h-9 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 focus:border-[#0B63B8] focus:outline-none"
-                />
-
-                <div className="relative">
-                  <input
-                    type={showReauthPassword ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    required
-                    value={reauthPassword}
-                    onChange={(e) => setReauthPassword(e.target.value)}
-                    placeholder="Admin password"
-                    className="min-h-9 w-full rounded-lg border border-slate-300 bg-white py-1.5 pr-9 pl-3 text-xs font-medium text-slate-900 focus:border-[#0B63B8] focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowReauthPassword((prev) => !prev)}
-                    aria-label={showReauthPassword ? 'Hide password' : 'Show password'}
-                    className="absolute top-1/2 right-2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-700"
-                  >
-                    {showReauthPassword ? (
-                      <EyeOff className="h-3.5 w-3.5" />
-                    ) : (
-                      <Eye className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="submit"
-                    disabled={isReauthing}
-                    className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#C8161D] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#A61218] disabled:opacity-60"
-                  >
-                    {isReauthing ? 'Signing in...' : 'Sign In & Load Users'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isReauthing}
-                    onClick={() => void loadUsers()}
-                    title="Retry loading users"
-                    className="inline-flex min-h-9 items-center justify-center rounded-lg border border-slate-300 bg-white px-2.5 text-slate-700 hover:bg-slate-50"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </form>
+            
             ) : filteredUsers.length === 0 ? (
               <div className="flex flex-col items-center gap-2 py-8 text-center">
                 <p className="text-xs text-slate-500">
