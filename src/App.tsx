@@ -371,7 +371,7 @@ export default function App() {
       (Boolean(authToken) || isOfflineSession || Boolean(effectiveMomoUser)),
   );
   const effectiveOnline = isOnline && !isOfflineSession;
-  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? TEXT_SCALE_STEPS[0] ?? 1.1;
+  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
 
   const [fontId, setFontId] = useState<AppFontId>(() => loadSavedFontId());
   const [themeId, setThemeId] = useState<AppThemeId>(() => loadSavedThemeId());
@@ -2513,7 +2513,7 @@ export default function App() {
                   {`${textScale.toFixed(1)}x`}
                 </span>
                 <select
-                  aria-label="Select text size multiplier starting from 1.1x"
+                  aria-label="Select text size multiplier starting from 0.5x"
                   value={scaleIndex}
                   onChange={(e) => setScaleIndex(Number(e.target.value))}
                   className="absolute inset-0 h-full w-full cursor-pointer opacity-0 text-slate-900"

@@ -178,7 +178,7 @@ export function AuthGate({
   const [notFoundPrompt, setNotFoundPrompt] = useState(false);
   const [infoMsg, setInfoMsg] = useState<string | null>(externalNotice ?? null);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
-  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? TEXT_SCALE_STEPS[0] ?? 1.1;
+  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
 
   // Remembered users state (kept off the sign-in page; shown only via popup reminder)
   const [rememberedTick, setRememberedTick] = useState(0);
@@ -220,7 +220,7 @@ export function AuthGate({
     const safe = Math.max(0, Math.min(TEXT_SCALE_STEPS.length - 1, next));
     setScaleIndex(safe);
     saveScaleIndex(safe);
-    applyGlobalTextScale(TEXT_SCALE_STEPS[safe] ?? 1.1);
+    applyGlobalTextScale(TEXT_SCALE_STEPS[safe] ?? 1);
     applyGlobalFontFamily(loadSavedFontId());
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('demaadi:text-scale-changed'));
@@ -691,7 +691,7 @@ export function AuthGate({
                   {`${textScale.toFixed(1)}x`}
                 </span>
                 <select
-                  aria-label="Select text size multiplier starting from 1.1x"
+                  aria-label="Select text size multiplier starting from 0.5x"
                   value={scaleIndex}
                   onChange={(e) => updateScaleIndex(Number(e.target.value))}
                   className="absolute inset-0 h-full w-full cursor-pointer opacity-0 text-slate-900"

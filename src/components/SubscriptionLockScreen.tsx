@@ -71,13 +71,13 @@ export function SubscriptionLockScreen({
     updatedUser: MomoStoredUser;
   } | null>(null);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
-  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? TEXT_SCALE_STEPS[0] ?? 1.1;
+  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
 
   const updateScaleIndex = (next: number) => {
     const safe = Math.max(0, Math.min(TEXT_SCALE_STEPS.length - 1, next));
     setScaleIndex(safe);
     saveScaleIndex(safe);
-    applyGlobalTextScale(TEXT_SCALE_STEPS[safe] ?? 1.1);
+    applyGlobalTextScale(TEXT_SCALE_STEPS[safe] ?? 1);
     applyGlobalFontFamily(loadSavedFontId());
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('demaadi:text-scale-changed'));

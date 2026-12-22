@@ -71,14 +71,14 @@ export const APP_FONT_OPTIONS: readonly AppFontOption[] = [
 export const DEFAULT_APP_FONT_ID: AppFontId = 'dm-sans';
 const FONT_FAMILY_STORAGE_KEY = 'demaadi_font_family_v1';
 
-// Graduation starts at 1.1 and steps by 0.1, adapting proportionally to the device root font size (1rem).
-export const TEXT_SCALE_STEPS: readonly number[] = Array.from({length: 20}, (_, idx) =>
-  Number((1.1 + idx * 0.1).toFixed(1)),
+// Graduation starts at 0.5 and steps by 0.1 (0.5, 0.6, 0.7 ... 3.0), adapting proportionally to the device root font size (1rem).
+export const TEXT_SCALE_STEPS: readonly number[] = Array.from({length: 26}, (_, idx) =>
+  Number((0.5 + idx * 0.1).toFixed(1)),
 );
 
-export const DEFAULT_TEXT_SCALE_INDEX = 0; // 1.1
+export const DEFAULT_TEXT_SCALE_INDEX = 5; // 1.0x (matches device default font size)
 
-const TEXT_SCALE_STORAGE_KEY = 'demaadi_text_scale_index_v2';
+const TEXT_SCALE_STORAGE_KEY = 'demaadi_text_scale_index_v3';
 
 export function getAppFontOption(id: AppFontId): AppFontOption {
   return APP_FONT_OPTIONS.find((opt) => opt.id === id) ?? APP_FONT_OPTIONS[1]!;
@@ -174,10 +174,10 @@ export function scaledClampStyle(
   _minRem: number,
   _vw: number,
   _maxRem: number,
-  textScale = 1.1,
+  textScale = 1,
   lineHeight = 1.35,
 ): CSSProperties {
-  const safeScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1.1;
+  const safeScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
   return {
     fontSize: `var(--app-font-size, calc(${BASE_UNIFIED_FONT_REM}rem * ${safeScale}))`,
     lineHeight,
@@ -186,10 +186,10 @@ export function scaledClampStyle(
 
 export function scaledRemStyle(
   _baseRem: number,
-  textScale = 1.1,
+  textScale = 1,
   lineHeight = 1.35,
 ): CSSProperties {
-  const safeScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1.1;
+  const safeScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
   return {
     fontSize: `var(--app-font-size, calc(${BASE_UNIFIED_FONT_REM}rem * ${safeScale}))`,
     lineHeight,

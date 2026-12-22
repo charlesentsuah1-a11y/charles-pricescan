@@ -469,7 +469,7 @@ export function ProfileView({
               <div>
                 <p className="text-xs font-extrabold text-slate-500 uppercase">Display Settings</p>
                 <p className="mt-0.5 text-xs font-bold text-slate-900">
-                  Font Size ({(TEXT_SCALE_STEPS[scaleIndex] ?? 1.1).toFixed(1)}x)
+                  Font Size ({(TEXT_SCALE_STEPS[scaleIndex] ?? 1).toFixed(1)}x)
                 </p>
                 <p className="text-xs text-slate-500">
                   Adapts automatically to your device font size
@@ -486,7 +486,7 @@ export function ProfileView({
                   <Minus className="h-4 w-4" />
                 </button>
                 <select
-                  aria-label="Display text size multiplier starting from 1.1x"
+                  aria-label="Display text size multiplier starting from 0.5x"
                   value={scaleIndex}
                   onChange={(e) => onScaleIndexChange(Number(e.target.value))}
                   className="min-h-9 rounded-xl border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
