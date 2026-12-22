@@ -47,9 +47,13 @@ import {
   saveOnlineAuthSession,
 } from './utils/offlineAuth.ts';
 import {
+  type AppFontId,
   TEXT_SCALE_STEPS,
+  applyGlobalFontFamily,
   applyGlobalTextScale,
+  loadSavedFontId,
   loadSavedScaleIndex,
+  saveFontId,
   saveScaleIndex,
 } from './utils/textScale.ts';
 import {
@@ -367,14 +371,20 @@ export default function App() {
       (Boolean(authToken) || isOfflineSession || Boolean(effectiveMomoUser)),
   );
   const effectiveOnline = isOnline && !isOfflineSession;
-  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
+  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? TEXT_SCALE_STEPS[0] ?? 1.1;
 
+  const [fontId, setFontId] = useState<AppFontId>(() => loadSavedFontId());
   const [themeId, setThemeId] = useState<AppThemeId>(() => loadSavedThemeId());
 
   useEffect(() => {
     saveScaleIndex(scaleIndex);
     applyGlobalTextScale(textScale);
   }, [scaleIndex, textScale]);
+
+  useEffect(() => {
+    saveFontId(fontId);
+    applyGlobalFontFamily(fontId);
+  }, [fontId]);
 
   useEffect(() => {
     applyAppTheme(themeId);
@@ -385,11 +395,18 @@ export default function App() {
     const syncScale = () => {
       setScaleIndex(loadSavedScaleIndex());
     };
+    const syncFont = () => {
+      setFontId(loadSavedFontId());
+    };
     window.addEventListener('demaadi:text-scale-changed', syncScale);
+    window.addEventListener('demaadi:font-family-changed', syncFont);
     window.addEventListener('storage', syncScale);
+    window.addEventListener('storage', syncFont);
     return () => {
       window.removeEventListener('demaadi:text-scale-changed', syncScale);
+      window.removeEventListener('demaadi:font-family-changed', syncFont);
       window.removeEventListener('storage', syncScale);
+      window.removeEventListener('storage', syncFont);
     };
   }, []);
 
@@ -2493,17 +2510,17 @@ export default function App() {
               <label className="relative flex min-w-[40px] cursor-pointer items-center justify-center px-1 font-mono text-[10px] font-bold text-white sm:min-w-[52px] sm:text-xs">
                 <span className="pointer-events-none select-none">
                   <span className="font-serif text-[11px] font-semibold sm:text-sm">T</span>{' '}
-                  {`${textScale}x`}
+                  {`${textScale.toFixed(1)}x`}
                 </span>
                 <select
-                  aria-label="Select text size multiplier from 0.5x to 20x"
+                  aria-label="Select text size multiplier starting from 1.1x"
                   value={scaleIndex}
                   onChange={(e) => setScaleIndex(Number(e.target.value))}
                   className="absolute inset-0 h-full w-full cursor-pointer opacity-0 text-slate-900"
                 >
                   {TEXT_SCALE_STEPS.map((step, idx) => (
                     <option key={step} value={idx}>
-                      {`${step}x`}
+                      {`${step.toFixed(1)}x`}
                     </option>
                   ))}
                 </select>
@@ -2985,6 +3002,8 @@ export default function App() {
                 latestVersionManifest={latestVersionManifest}
                 scaleIndex={scaleIndex}
                 onScaleIndexChange={setScaleIndex}
+                fontId={fontId}
+                onFontIdChange={setFontId}
                 themeId={themeId}
                 onThemeChange={setThemeId}
                 onUserUpdated={handleUserUpdated}

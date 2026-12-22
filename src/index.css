@@ -31,11 +31,19 @@
   --theme-tile-3-ink: #FFFFFF;
   --theme-tile-3-muted: #D1FAE5;
   --theme-tile-3-accent: #FCD116;
-  --app-text-scale: 1;
-  --app-font-size: calc(0.875rem * var(--app-text-scale, 1));
+  --app-font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+  --app-text-scale: 1.1;
+  --app-font-size: calc(1rem * var(--app-text-scale, 1.1));
 }
 
 @layer base {
+  html {
+    /* Respect the user's device/browser font size preference so scaling adapts naturally */
+    font-size: 100%;
+    text-size-adjust: 100%;
+    -webkit-text-size-adjust: 100%;
+  }
+
   html,
   body,
   #root {
@@ -43,26 +51,30 @@
     height: 100%;
     margin: 0;
     padding: 0;
-    font-family: var(--font-sans);
-    font-size: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
+    font-family: var(--app-font-family, var(--font-sans));
     scroll-behavior: smooth;
     overflow-x: clip;
     overscroll-behavior: none;
+  }
+
+  body,
+  #root {
+    font-size: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1)));
   }
 
   h1,
   h2,
   h3,
   .font-display {
-    font-family: var(--font-display);
+    font-family: var(--app-font-family, var(--font-display));
   }
 
   .font-mono {
-    font-family: var(--font-mono);
+    font-family: var(--app-font-family, var(--font-mono));
     font-variant-numeric: tabular-nums;
   }
 
-  /* Equalize all typography sizes globally and drive them from the Font Setting */
+  /* Equalize all typography sizes globally and drive them from the Font Setting + device font size */
   h1,
   h2,
   h3,
@@ -86,7 +98,8 @@
   code,
   pre,
   div {
-    font-size: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1))) !important;
+    font-family: var(--app-font-family, var(--font-sans));
+    font-size: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1))) !important;
   }
 }
 
@@ -200,16 +213,16 @@
   max-height: 36dvh;
 }
 
-/* Unified global text scale across every surface, driven by settings (--app-text-scale) */
+/* Unified global text scale across every surface, driven by settings (--app-text-scale) & device font size */
 .app-scaled-surface,
 .receipt-standard-scale {
-  --text-xs: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
-  --text-sm: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
-  --text-base: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
-  --text-lg: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
-  --text-xl: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
-  --text-2xl: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
-  --text-3xl: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
+  --text-xs: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1)));
+  --text-sm: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1)));
+  --text-base: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1)));
+  --text-lg: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1)));
+  --text-xl: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1)));
+  --text-2xl: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1)));
+  --text-3xl: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1)));
 }
 
 /* Override utility & arbitrary Tailwind font-size classes so every font stays equal */
@@ -222,7 +235,7 @@
 .text-2xl,
 .text-3xl,
 .text-4xl {
-  font-size: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1))) !important;
+  font-size: var(--app-font-size, calc(1rem * var(--app-text-scale, 1.1))) !important;
 }
 
 @media (min-width: 1024px) {

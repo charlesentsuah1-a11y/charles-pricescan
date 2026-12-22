@@ -30,7 +30,14 @@ import {
   momoUserToAuthUser,
   updateMomoProfile,
 } from '../utils/momoSubscription.ts';
-import {DEFAULT_TEXT_SCALE_INDEX, TEXT_SCALE_STEPS} from '../utils/textScale.ts';
+import {
+  APP_FONT_OPTIONS,
+  type AppFontId,
+  DEFAULT_APP_FONT_ID,
+  DEFAULT_TEXT_SCALE_INDEX,
+  TEXT_SCALE_STEPS,
+  getAppFontOption,
+} from '../utils/textScale.ts';
 import {APP_THEMES, type AppThemeId, DEFAULT_APP_THEME_ID} from '../utils/appTheme.ts';
 import type {
   AppVersionManifest,
@@ -53,6 +60,8 @@ interface ProfileViewProps {
   latestVersionManifest?: AppVersionManifest | null;
   scaleIndex: number;
   onScaleIndexChange: (nextIndex: number) => void;
+  fontId?: AppFontId;
+  onFontIdChange?: (nextFontId: AppFontId) => void;
   themeId?: AppThemeId;
   onThemeChange?: (next: AppThemeId) => void;
   onUserUpdated: (user: AuthUser, nextToken?: string, updatedPassword?: string) => void;
@@ -76,6 +85,8 @@ export function ProfileView({
   latestVersionManifest,
   scaleIndex,
   onScaleIndexChange,
+  fontId = DEFAULT_APP_FONT_ID,
+  onFontIdChange,
   themeId = DEFAULT_APP_THEME_ID,
   onThemeChange,
   onUserUpdated,
@@ -452,58 +463,107 @@ export function ProfileView({
             </div>
           </div>
 
-          {/* Display Text Size Settings */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
-            <div>
-              <p className="text-xs font-extrabold text-slate-500 uppercase">Display Settings</p>
-              <p className="mt-0.5 text-xs font-bold text-slate-900">
-                Text Size ({TEXT_SCALE_STEPS[scaleIndex] ?? 1}x)
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onScaleIndexChange(Math.max(0, scaleIndex - 1))}
-                disabled={scaleIndex === 0}
-                aria-label="Decrease display text size"
-                className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-              >
-                <Minus className="h-4 w-4" />
-              </button>
-              <select
-                aria-label="Display text size multiplier"
-                value={scaleIndex}
-                onChange={(e) => onScaleIndexChange(Number(e.target.value))}
-                className="min-h-9 rounded-xl border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-              >
-                {TEXT_SCALE_STEPS.map((step, idx) => (
-                  <option key={step} value={idx}>
-                    {`${step}x`}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() =>
-                  onScaleIndexChange(Math.min(TEXT_SCALE_STEPS.length - 1, scaleIndex + 1))
-                }
-                disabled={scaleIndex === TEXT_SCALE_STEPS.length - 1}
-                aria-label="Increase display text size"
-                className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-              >
-                <Plus className="h-4 w-4" />
-              </button>
-              {scaleIndex !== DEFAULT_TEXT_SCALE_INDEX && (
+          {/* Display Font Type & Size Settings */}
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-extrabold text-slate-500 uppercase">Display Settings</p>
+                <p className="mt-0.5 text-xs font-bold text-slate-900">
+                  Font Size ({(TEXT_SCALE_STEPS[scaleIndex] ?? 1.1).toFixed(1)}x)
+                </p>
+                <p className="text-xs text-slate-500">
+                  Adapts automatically to your device font size
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => onScaleIndexChange(DEFAULT_TEXT_SCALE_INDEX)}
-                  className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  onClick={() => onScaleIndexChange(Math.max(0, scaleIndex - 1))}
+                  disabled={scaleIndex === 0}
+                  aria-label="Decrease display text size"
+                  className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Default</span>
+                  <Minus className="h-4 w-4" />
                 </button>
-              )}
+                <select
+                  aria-label="Display text size multiplier starting from 1.1x"
+                  value={scaleIndex}
+                  onChange={(e) => onScaleIndexChange(Number(e.target.value))}
+                  className="min-h-9 rounded-xl border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                >
+                  {TEXT_SCALE_STEPS.map((step, idx) => (
+                    <option key={step} value={idx}>
+                      {`${step.toFixed(1)}x`}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onScaleIndexChange(Math.min(TEXT_SCALE_STEPS.length - 1, scaleIndex + 1))
+                  }
+                  disabled={scaleIndex === TEXT_SCALE_STEPS.length - 1}
+                  aria-label="Increase display text size"
+                  className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+                {scaleIndex !== DEFAULT_TEXT_SCALE_INDEX && (
+                  <button
+                    type="button"
+                    onClick={() => onScaleIndexChange(DEFAULT_TEXT_SCALE_INDEX)}
+                    className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Default</span>
+                  </button>
+                )}
+              </div>
             </div>
+
+            {onFontIdChange && (
+              <div className="border-t border-slate-200 pt-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-slate-900">Font Type</p>
+                    <p className="text-xs text-slate-500">
+                      Applies uniformly across the entire app
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <select
+                      aria-label="Select application font type"
+                      value={fontId}
+                      onChange={(e) => onFontIdChange(e.target.value as AppFontId)}
+                      style={{fontFamily: getAppFontOption(fontId).family}}
+                      className="min-h-9 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                    >
+                      {APP_FONT_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id} style={{fontFamily: opt.family}}>
+                          {`${opt.label} (${opt.category})`}
+                        </option>
+                      ))}
+                    </select>
+                    {fontId !== DEFAULT_APP_FONT_ID && (
+                      <button
+                        type="button"
+                        onClick={() => onFontIdChange(DEFAULT_APP_FONT_ID)}
+                        className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>Default</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p
+                  style={{fontFamily: getAppFontOption(fontId).family}}
+                  className="mt-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700"
+                >
+                  Preview: Melcom PriceScan — GHS 45.00 · SKU 104521
+                </p>
+              </div>
+            )}
           </div>
 
           {/* App Color Theme Settings */}

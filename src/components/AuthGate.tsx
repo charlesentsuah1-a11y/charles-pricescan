@@ -41,7 +41,14 @@ import {
   saveRememberedCredential,
   verifyOfflineLogin,
 } from '../utils/offlineAuth.ts';
-import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from '../utils/textScale.ts';
+import {
+  TEXT_SCALE_STEPS,
+  applyGlobalFontFamily,
+  applyGlobalTextScale,
+  loadSavedFontId,
+  loadSavedScaleIndex,
+  saveScaleIndex,
+} from '../utils/textScale.ts';
 import type {AuthMessageResponse, AuthSessionResponse, AuthStatusResponse, AuthUser} from '../types/catalog.ts';
 
 type AuthMode = 'login' | 'signup' | 'recover';
@@ -171,7 +178,7 @@ export function AuthGate({
   const [notFoundPrompt, setNotFoundPrompt] = useState(false);
   const [infoMsg, setInfoMsg] = useState<string | null>(externalNotice ?? null);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
-  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
+  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? TEXT_SCALE_STEPS[0] ?? 1.1;
 
   // Remembered users state (kept off the sign-in page; shown only via popup reminder)
   const [rememberedTick, setRememberedTick] = useState(0);
@@ -213,6 +220,8 @@ export function AuthGate({
     const safe = Math.max(0, Math.min(TEXT_SCALE_STEPS.length - 1, next));
     setScaleIndex(safe);
     saveScaleIndex(safe);
+    applyGlobalTextScale(TEXT_SCALE_STEPS[safe] ?? 1.1);
+    applyGlobalFontFamily(loadSavedFontId());
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('demaadi:text-scale-changed'));
     }
@@ -679,17 +688,17 @@ export function AuthGate({
               <label className="relative flex min-w-[40px] cursor-pointer items-center justify-center px-1 font-mono text-[10px] font-bold text-white sm:min-w-[50px] sm:text-xs">
                 <span className="pointer-events-none select-none">
                   <span className="font-serif text-[11px] font-semibold sm:text-sm">T</span>{' '}
-                  {`${textScale}x`}
+                  {`${textScale.toFixed(1)}x`}
                 </span>
                 <select
-                  aria-label="Select text size multiplier from 0.5x to 20x"
+                  aria-label="Select text size multiplier starting from 1.1x"
                   value={scaleIndex}
                   onChange={(e) => updateScaleIndex(Number(e.target.value))}
                   className="absolute inset-0 h-full w-full cursor-pointer opacity-0 text-slate-900"
                 >
                   {TEXT_SCALE_STEPS.map((step, idx) => (
                     <option key={step} value={idx}>
-                      {`${step}x`}
+                      {`${step.toFixed(1)}x`}
                     </option>
                   ))}
                 </select>

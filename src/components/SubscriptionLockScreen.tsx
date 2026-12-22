@@ -22,7 +22,14 @@ import {
   formatReadableDate,
   normalizeGhanaPhone,
 } from '../utils/momoSubscription.ts';
-import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from '../utils/textScale.ts';
+import {
+  TEXT_SCALE_STEPS,
+  applyGlobalFontFamily,
+  applyGlobalTextScale,
+  loadSavedFontId,
+  loadSavedScaleIndex,
+  saveScaleIndex,
+} from '../utils/textScale.ts';
 
 interface SubscriptionLockScreenProps {
   user: MomoStoredUser;
@@ -64,12 +71,14 @@ export function SubscriptionLockScreen({
     updatedUser: MomoStoredUser;
   } | null>(null);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
-  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
+  const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? TEXT_SCALE_STEPS[0] ?? 1.1;
 
   const updateScaleIndex = (next: number) => {
     const safe = Math.max(0, Math.min(TEXT_SCALE_STEPS.length - 1, next));
     setScaleIndex(safe);
     saveScaleIndex(safe);
+    applyGlobalTextScale(TEXT_SCALE_STEPS[safe] ?? 1.1);
+    applyGlobalFontFamily(loadSavedFontId());
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('demaadi:text-scale-changed'));
     }
@@ -177,7 +186,7 @@ export function SubscriptionLockScreen({
                 <Minus className="h-3 w-3" />
               </button>
               <span className="min-w-[36px] text-center font-mono text-[11px] font-bold">
-                T {textScale}x
+                T {textScale.toFixed(1)}x
               </span>
               <button
                 type="button"
