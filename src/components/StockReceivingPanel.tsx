@@ -799,8 +799,8 @@ export function StockReceivingPanel({
       onFocusCapture={handleContainerFocusCapture}
       className="receipt-standard-scale flex flex-1 flex-col justify-between gap-2 sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-5"
     >
-      {/* Left: Scanner + Desktop Action Bar */}
-      <div className="flex shrink-0 flex-col lg:col-span-5 lg:space-y-3">
+      {/* Left: Scanner + Action Bar (below scanner on mobile, left column on desktop) */}
+      <div className="flex shrink-0 flex-col gap-2 sm:gap-3 lg:col-span-5 lg:gap-0 lg:space-y-3">
         <BarcodeScannerViewport
           barcode={codeInput}
           isScanning={isScanning}
@@ -812,6 +812,35 @@ export function StockReceivingPanel({
           onSubmitLookup={handleFormSubmit}
           onBarcodeDetected={handleBarcodeDetected}
         />
+
+        {/* Mobile Action Bar (positioned immediately below scanner, above Stock Receipt & Expiry card) */}
+        <div className="grid shrink-0 grid-cols-2 gap-2.5 lg:hidden">
+          <button
+            type="button"
+            onClick={handleClear}
+            style={scaledStyle(0.875)}
+            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-[#FCD223] px-4 py-1.5 text-sm font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] whitespace-nowrap shrink-0 sm:min-h-13 sm:text-base"
+          >
+            <RotateCcw className="h-4 w-4 sm:h-5 sm:w-5" />
+            <span>Clear</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={isScanning ? () => setIsScanning(false) : handleStartScan}
+            style={scaledStyle(0.875)}
+            className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl px-4 py-1.5 text-sm font-bold text-white shadow-xs transition-colors active:scale-[0.99] whitespace-nowrap shrink-0 sm:min-h-13 sm:text-base ${
+              isScanning ? 'bg-slate-800 hover:bg-slate-900' : 'bg-[#EA3829] hover:bg-[#D52C1E]'
+            }`}
+          >
+            {isScanning ? (
+              <Square className="h-4 w-4 sm:h-5 sm:w-5" />
+            ) : (
+              <ScanBarcode className="h-4 w-4 sm:h-5 sm:w-5" />
+            )}
+            <span>{isScanning ? 'Stop Scan' : 'Scan'}</span>
+          </button>
+        </div>
 
         <div className="hidden grid-cols-2 gap-3 lg:grid">
           <button
@@ -838,7 +867,7 @@ export function StockReceivingPanel({
         </div>
       </div>
 
-      {/* Right: Department Setup + Entry / Drafts / Store Saved Panel + Mobile Action Bar */}
+      {/* Right: Department Setup + Entry / Drafts / Store Saved Panel */}
       <div className="flex flex-1 flex-col justify-between gap-2 sm:gap-3 lg:col-span-7">
         <section className="flex flex-1 flex-col justify-between rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4">
           {/* Top Bar: Store + Pre-Receiving Department Selector + Tabs */}
@@ -1508,35 +1537,6 @@ export function StockReceivingPanel({
             </span>
           </div>
         </section>
-
-        {/* Mobile Bottom Action Bar */}
-        <div className="grid shrink-0 grid-cols-2 gap-2.5 lg:hidden">
-          <button
-            type="button"
-            onClick={handleClear}
-            style={scaledStyle(0.875)}
-            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-[#FCD223] px-4 py-1.5 text-sm font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] whitespace-nowrap shrink-0 sm:min-h-13 sm:text-base"
-          >
-            <RotateCcw className="h-4 w-4 sm:h-5 sm:w-5" />
-            <span>Clear</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={isScanning ? () => setIsScanning(false) : handleStartScan}
-            style={scaledStyle(0.875)}
-            className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl px-4 py-1.5 text-sm font-bold text-white shadow-xs transition-colors active:scale-[0.99] whitespace-nowrap shrink-0 sm:min-h-13 sm:text-base ${
-              isScanning ? 'bg-slate-800 hover:bg-slate-900' : 'bg-[#EA3829] hover:bg-[#D52C1E]'
-            }`}
-          >
-            {isScanning ? (
-              <Square className="h-4 w-4 sm:h-5 sm:w-5" />
-            ) : (
-              <ScanBarcode className="h-4 w-4 sm:h-5 sm:w-5" />
-            )}
-            <span>{isScanning ? 'Stop Scan' : 'Scan'}</span>
-          </button>
-        </div>
       </div>
     </div>
   );
