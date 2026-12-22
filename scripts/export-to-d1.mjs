@@ -312,7 +312,7 @@ function main() {
       Number(rawUser.signInCount || 0),
     ]
       .map(sqlVal)
-      .join(', ')}) ON CONFLICT(email) DO UPDATE SET username=excluded.username, full_name=excluded.full_name, phone_number=excluded.phone_number, store_branch=excluded.store_branch, role=excluded.role, status=excluded.status, password_hash=excluded.password_hash, recovery_code_hash=excluded.recovery_code_hash, recovery_code_expires_at=excluded.recovery_code_expires_at, admin_reset_requested=excluded.admin_reset_requested, admin_reset_requested_at=excluded.admin_reset_requested_at, reset_request_note=excluded.reset_request_note, subscription_status=excluded.subscription_status, signup_date=excluded.signup_date, trial_end_date=excluded.trial_end_date, subscription_start_date=excluded.subscription_start_date, subscription_end_date=excluded.subscription_end_date, momo_payment_number=excluded.momo_payment_number, momo_network=excluded.momo_network, paystack_reference=excluded.paystack_reference, last_login_at=excluded.last_login_at, sign_in_count=MAX(users.sign_in_count, excluded.sign_in_count), updated_at=excluded.updated_at;`;
+      .join(', ')}) ON CONFLICT(email) DO NOTHING;`;
     userLines.push(sqlStmt);
     lines.push(sqlStmt);
   }

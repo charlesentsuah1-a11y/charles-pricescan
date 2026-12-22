@@ -342,13 +342,9 @@ export function isCachedTrialExpired(user: AuthUser): boolean {
 
 export function getRememberedOfflineAccounts(): RememberedAuthSummary[] {
   return readOfflineAccounts()
-    .filter((rec) => rec.status === 'approved' || rec.status === 'pending')
+    .filter((rec) => rec.status === 'approved')
     .sort((a, b) => Date.parse(b.lastSignedInAt || '') - Date.parse(a.lastSignedInAt || ''))
-    .map((rec) =>
-      rec.status === 'pending'
-        ? toSummary({...rec, status: 'approved'})
-        : toSummary(rec),
-    );
+    .map((rec) => toSummary(rec));
 }
 
 function matchAccountIndex(accounts: OfflineAccountRecord[], identifier: string): number {
@@ -460,16 +456,14 @@ export function restoreCachedOfflineSession(options?: {
     if (!parsed.user || typeof parsed.user !== 'object') {
       return null;
     }
-    if (parsed.user.status === 'suspended' || parsed.user.status === 'rejected') {
+    if (parsed.user.status !== 'approved') {
       return null;
     }
-    const normalizedUser: AuthUser =
-      parsed.user.status === 'pending' ? {...parsed.user, status: 'approved'} : parsed.user;
-    if (!options?.allowExpired && isCachedTrialExpired(normalizedUser)) {
+    if (!options?.allowExpired && isCachedTrialExpired(parsed.user)) {
       return null;
     }
     return {
-      user: normalizedUser,
+      user: parsed.user,
       cachedAt: parsed.cachedAt || new Date().toISOString(),
       mode: parsed.mode === 'online' ? 'online' : 'offline',
     };
@@ -506,19 +500,22 @@ export async function verifyOfflineLogin(
   }
 
   const record = accounts[idx];
-  const matchedSummary = toSummary(
-    record.status === 'pending' ? {...record, status: 'approved'} : record,
-  );
+  const matchedSummary = toSummary(record);
 
-  if (record.status === 'suspended' || record.status === 'rejected' ||
-      record.userSnapshot.status === 'suspended' || record.userSnapshot.status === 'rejected') {
+  if (record.status !== 'approved' || record.userSnapshot.status !== 'approved') {
+    const effectiveStatus =
+      record.status !== 'approved' ? record.status : record.userSnapshot.status;
     return {
       ok: false,
       reason: 'not_approved',
       message:
-        record.status === 'suspended' || record.userSnapshot.status === 'suspended'
+        effectiveStatus === 'suspended'
           ? 'This account was suspended by the administrator.'
-          : 'This account is not approved for access.',
+          : effectiveStatus === 'disabled'
+            ? 'This account was disabled by the administrator.'
+            : effectiveStatus === 'pending'
+              ? 'This account is pending administrator approval.'
+              : 'This account is not approved for access.',
       matchedAccount: matchedSummary,
     };
   }

@@ -63,14 +63,29 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_login_at TEXT,
-      sign_in_count INTEGER NOT NULL DEFAULT 0
+      sign_in_count INTEGER NOT NULL DEFAULT 0,
+      email_verified INTEGER NOT NULL DEFAULT 0
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)`,
+    `CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)`,
+    `CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone_number)`,
     `CREATE TABLE IF NOT EXISTS sessions (
       token TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
       expires_at TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      last_used_at TEXT
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)`,
+    `CREATE TABLE IF NOT EXISTS login_attempts (
+      key TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      first_attempt_at TEXT NOT NULL,
+      last_attempt_at TEXT NOT NULL,
+      locked_until TEXT
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_login_attempts_locked_until ON login_attempts(locked_until)`,
     `CREATE TABLE IF NOT EXISTS products (
       id TEXT PRIMARY KEY,
       item_code TEXT NOT NULL UNIQUE,
@@ -193,6 +208,8 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
   for (const alterSql of [
     `ALTER TABLE prices ADD COLUMN promo_start_date TEXT DEFAULT ''`,
     `ALTER TABLE prices ADD COLUMN promo_end_date TEXT DEFAULT ''`,
+    `ALTER TABLE sessions ADD COLUMN last_used_at TEXT`,
+    `ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0`,
   ]) {
     try {
       await db.prepare(alterSql).run();
@@ -201,6 +218,10 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
     }
   }
   schemaBootstrapped = true;
+}
+
+export function resetD1SchemaCache(): void {
+  schemaBootstrapped = false;
 }
 
 export function isTrustedWorkerOrigin(origin: string, request: Request, env?: WorkerEnv): boolean {
@@ -276,6 +297,205 @@ export function buildCorsHeaders(request: Request, env?: WorkerEnv): Record<stri
   return headers;
 }
 
+export function verifyWorkerMutationOrigin(request: Request, env?: WorkerEnv): boolean {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  const authHeader = request.headers.get('Authorization') || '';
+  if (authHeader.startsWith('Bearer ') && authHeader.slice('Bearer '.length).trim()) {
+    return true;
+  }
+  const cookieHeader = request.headers.get('Cookie') || '';
+  if (!cookieHeader.includes('demaadi_session=')) {
+    return true;
+  }
+  const origin = request.headers.get('Origin');
+  if (origin) {
+    return isTrustedWorkerOrigin(origin, request, env);
+  }
+  const secFetchSite = (request.headers.get('Sec-Fetch-Site') || '').toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return Boolean(request.headers.get('X-Requested-With'));
+  }
+  return true;
+}
+
+export function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /unique constraint failed|sqlite_constraint/i.test(msg);
+}
+
+export function validateEmailFormat(email: string): boolean {
+  if (!email || email.length > 254) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+export function normalizePhoneLookupCandidates(raw: string): string[] {
+  const trimmed = raw.trim();
+  const digits = trimmed.replace(/\D/g, '');
+  const set = new Set<string>();
+  if (trimmed) set.add(trimmed);
+  if (digits.length >= 7) {
+    set.add(digits);
+    if (digits.startsWith('233') && digits.length === 12) {
+      const local = `0${digits.slice(3)}`;
+      set.add(local);
+      set.add(`+${digits}`);
+    } else if (digits.startsWith('0') && digits.length === 10) {
+      const intl = `233${digits.slice(1)}`;
+      set.add(intl);
+      set.add(`+${intl}`);
+    }
+  }
+  return Array.from(set).slice(0, 6);
+}
+
+export async function findWorkerUserByIdentifier(
+  db: D1Database,
+  rawIdentifier: string,
+): Promise<D1UserRow | null> {
+  const identifier = rawIdentifier.trim().toLowerCase();
+  if (!identifier) return null;
+
+  const direct = await db
+    .prepare('SELECT * FROM users WHERE lower(username) = ? OR lower(email) = ? LIMIT 1')
+    .bind(identifier, identifier)
+    .first<D1UserRow>();
+  if (direct) return direct;
+
+  const phoneCandidates = normalizePhoneLookupCandidates(rawIdentifier);
+  if (phoneCandidates.length === 0) return null;
+
+  const placeholders = phoneCandidates.map(() => '?').join(', ');
+  return db
+    .prepare(
+      `SELECT * FROM users
+       WHERE replace(replace(replace(coalesce(phone_number, ''), ' ', ''), '-', ''), '+', '') IN (${placeholders})
+          OR phone_number IN (${placeholders})
+       LIMIT 1`,
+    )
+    .bind(
+      ...phoneCandidates.map((p) => p.replace(/^\+/, '')),
+      ...phoneCandidates,
+    )
+    .first<D1UserRow>();
+}
+
+export function getClientIpForRateLimit(request: Request): string {
+  const cfIp = request.headers.get('CF-Connecting-IP')?.trim();
+  if (cfIp) return cfIp.slice(0, 64);
+  const xff = request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim();
+  if (xff) return xff.slice(0, 64);
+  return 'unknown';
+}
+
+export async function checkD1RateLimit(
+  db: D1Database,
+  key: string,
+  maxAttempts: number,
+  windowMs: number,
+): Promise<{allowed: boolean; retryAfterSec?: number; attempts: number}> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const row = await db
+    .prepare('SELECT attempts, first_attempt_at, locked_until FROM login_attempts WHERE key = ?')
+    .bind(key)
+    .first<{attempts: number; first_attempt_at: string; locked_until: string | null}>();
+
+  if (!row) return {allowed: true, attempts: 0};
+
+  if (row.locked_until && row.locked_until > nowIso) {
+    const retryAfterSec = Math.max(1, Math.ceil((Date.parse(row.locked_until) - nowMs) / 1000));
+    return {allowed: false, retryAfterSec, attempts: row.attempts};
+  }
+
+  const firstMs = Date.parse(row.first_attempt_at);
+  if (!Number.isFinite(firstMs) || nowMs - firstMs > windowMs) {
+    await db.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key).run().catch(() => {});
+    return {allowed: true, attempts: 0};
+  }
+
+  if (row.attempts >= maxAttempts) {
+    const retryAfterSec = Math.max(1, Math.ceil((firstMs + windowMs - nowMs) / 1000));
+    return {allowed: false, retryAfterSec, attempts: row.attempts};
+  }
+
+  return {allowed: true, attempts: row.attempts};
+}
+
+export async function recordD1RateLimitFailure(
+  db: D1Database,
+  key: string,
+  maxAttempts: number,
+  windowMs: number,
+  lockoutMs: number,
+): Promise<{locked: boolean; retryAfterSec?: number}> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const existing = await db
+    .prepare('SELECT attempts, first_attempt_at FROM login_attempts WHERE key = ?')
+    .bind(key)
+    .first<{attempts: number; first_attempt_at: string}>();
+
+  let attempts = 1;
+  let firstAttemptAt = nowIso;
+  if (existing) {
+    const firstMs = Date.parse(existing.first_attempt_at);
+    if (Number.isFinite(firstMs) && nowMs - firstMs <= windowMs) {
+      attempts = existing.attempts + 1;
+      firstAttemptAt = existing.first_attempt_at;
+    }
+  }
+
+  const lockedUntil = attempts >= maxAttempts ? new Date(nowMs + lockoutMs).toISOString() : null;
+  await db
+    .prepare(
+      `INSERT INTO login_attempts (key, attempts, first_attempt_at, last_attempt_at, locked_until)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         attempts = excluded.attempts,
+         first_attempt_at = excluded.first_attempt_at,
+         last_attempt_at = excluded.last_attempt_at,
+         locked_until = excluded.locked_until`,
+    )
+    .bind(key, attempts, firstAttemptAt, nowIso, lockedUntil)
+    .run();
+
+  if (lockedUntil) {
+    return {locked: true, retryAfterSec: Math.max(1, Math.ceil(lockoutMs / 1000))};
+  }
+  return {locked: false};
+}
+
+export async function clearD1RateLimit(db: D1Database, key: string): Promise<void> {
+  await db.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key).run().catch(() => {});
+}
+
+export async function revokeAllUserSessions(
+  db: D1Database,
+  userId: string,
+  exceptToken?: string,
+): Promise<void> {
+  if (exceptToken) {
+    await db
+      .prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?')
+      .bind(userId, exceptToken)
+      .run();
+    return;
+  }
+  await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId).run();
+}
+
+export async function cleanupExpiredSessions(db: D1Database): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await db.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(nowIso).run().catch(() => {});
+}
+
+export function isBlockedAccountStatus(status: string | undefined): boolean {
+  return status === 'suspended' || status === 'rejected' || status === 'disabled';
+}
+
 export async function requireWorkerUser(
   db: D1Database,
   request: Request,
@@ -286,10 +506,17 @@ export async function requireWorkerUser(
     .prepare('SELECT user_id, expires_at FROM sessions WHERE token = ?')
     .bind(token)
     .first<{user_id: string; expires_at: string}>();
-  if (!session || session.expires_at < new Date().toISOString()) {
+  const nowIso = new Date().toISOString();
+  if (!session) return null;
+  if (session.expires_at < nowIso) {
+    await db.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run().catch(() => {});
     return null;
   }
-  return db.prepare('SELECT * FROM users WHERE id = ?').bind(session.user_id).first<D1UserRow>();
+  const user = await db.prepare('SELECT * FROM users WHERE id = ?').bind(session.user_id).first<D1UserRow>();
+  if (!user || isBlockedAccountStatus(user.status) || user.status === 'pending') {
+    return null;
+  }
+  return user;
 }
 
 export async function verifyPaystackReference(
@@ -351,21 +578,22 @@ export function jsonResponse(
   body: unknown,
   status = 200,
   extraHeaders?: Record<string, string>,
+  env?: WorkerEnv,
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      ...buildCorsHeaders(request),
+      ...buildCorsHeaders(request, env),
       ...(extraHeaders || {}),
     },
   });
 }
 
-export function optionsResponse(request: Request): Response {
+export function optionsResponse(request: Request, env?: WorkerEnv): Response {
   return new Response(null, {
     status: 204,
-    headers: buildCorsHeaders(request),
+    headers: buildCorsHeaders(request, env),
   });
 }
 
@@ -506,7 +734,7 @@ export interface D1UserRow {
   phone_number: string | null;
   store_branch: string | null;
   role: 'admin' | 'user';
-  status: 'approved' | 'pending' | 'rejected' | 'suspended';
+  status: 'approved' | 'pending' | 'rejected' | 'suspended' | 'disabled';
   password_hash: string;
   recovery_code_hash: string | null;
   recovery_code_expires_at: string | null;
@@ -525,6 +753,7 @@ export interface D1UserRow {
   updated_at: string;
   last_login_at: string | null;
   sign_in_count: number;
+  email_verified?: number;
 }
 
 export function d1UserToPublic(row: D1UserRow) {
@@ -584,5 +813,6 @@ export function d1UserToPublic(row: D1UserRow) {
     momoPaymentNumber: row.momo_payment_number || undefined,
     momoNetwork: (row.momo_network as 'MTN' | 'Telecel' | 'AT' | null) || undefined,
     paystackReference: row.paystack_reference || undefined,
+    emailVerified: Boolean(row.email_verified),
   };
 }

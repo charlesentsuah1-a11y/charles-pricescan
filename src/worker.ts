@@ -3,16 +3,27 @@ import {
   type D1UserRow,
   type WorkerEnv,
   addDaysToDateStr,
+  checkD1RateLimit,
+  cleanupExpiredSessions,
+  clearD1RateLimit,
   d1UserToPublic,
   ensureD1Schema,
   extractBearerOrCookieToken,
+  findWorkerUserByIdentifier,
   generateTokenHex,
+  getClientIpForRateLimit,
   getTodayDateStr,
   hashPasswordWorker,
+  isBlockedAccountStatus,
+  isUniqueConstraintError,
   jsonResponse,
   optionsResponse,
+  recordD1RateLimitFailure,
+  revokeAllUserSessions,
+  validateEmailFormat,
   verifyPasswordWorker,
   verifyPaystackReference,
+  verifyWorkerMutationOrigin,
 } from '../functions/api/_d1.ts';
 import {handlePricesRequest} from '../functions/api/prices.ts';
 import {handleProductsRequest} from '../functions/api/products.ts';
@@ -39,19 +50,32 @@ import {
 } from './utils/pricePromoMonitor.ts';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const FIFTEEN_MIN_MS = 15 * 60 * 1000;
+const LOGIN_ID_MAX_ATTEMPTS = 8;
+const LOGIN_IP_MAX_ATTEMPTS = 25;
+const SIGNUP_IP_MAX_ATTEMPTS = 15;
+const RECOVER_REQ_IP_MAX_ATTEMPTS = 10;
+const RECOVER_COMPLETE_ID_MAX_ATTEMPTS = 6;
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const UPSTREAM_HOST = atob('aXRlbS5tZWxjb20uY29t');
 const DEFAULT_UPSTREAM_LOOKUP_URL = `http://${UPSTREAM_HOST}/postfolder/ajaxpost.php`;
 
+let syncedEnvAdminFingerprint: string | null = null;
+
+function isSecureRequest(request: Request): boolean {
+  if (request.url.startsWith('https://')) return true;
+  const proto = request.headers.get('X-Forwarded-Proto')?.split(',')[0]?.trim().toLowerCase();
+  return proto === 'https';
+}
+
 function buildSessionCookie(token: string, request: Request, maxAgeSeconds = 30 * 24 * 3600): string {
-  const isHttps = request.url.startsWith('https://');
   const parts = [
     `demaadi_session=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${maxAgeSeconds}`,
   ];
-  if (isHttps) {
+  if (isSecureRequest(request)) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
     parts.push('SameSite=Lax');
@@ -208,19 +232,24 @@ async function queryUpstreamCatalogWorker(
   return {status: 'upstream_error', upstreamStatus: lastStatus, message: lastMessage};
 }
 
-async function getSessionUser(db: D1Database, request: Request): Promise<{user: D1UserRow; token: string} | null> {
+async function getSessionUser(db: D1Database, request: Request): Promise<{user: D1UserRow; token: string; expiresAt: string} | null> {
   const token = extractBearerOrCookieToken(request);
   if (!token) return null;
   const session = await db
     .prepare('SELECT user_id, expires_at FROM sessions WHERE token = ?')
     .bind(token)
     .first<{user_id: string; expires_at: string}>();
-  if (!session || session.expires_at < new Date().toISOString()) {
+  if (!session) return null;
+  if (session.expires_at < new Date().toISOString()) {
+    await db.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run().catch(() => {});
     return null;
   }
   const user = await db.prepare('SELECT * FROM users WHERE id = ?').bind(session.user_id).first<D1UserRow>();
-  if (!user) return null;
-  return {user, token};
+  if (!user) {
+    await db.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run().catch(() => {});
+    return null;
+  }
+  return {user, token, expiresAt: session.expires_at};
 }
 
 async function ensureEnvAdminInD1(db: D1Database, env: WorkerEnv): Promise<void> {
@@ -228,6 +257,11 @@ async function ensureEnvAdminInD1(db: D1Database, env: WorkerEnv): Promise<void>
   if (!password) return;
 
   const rawUsername = (env.ADMIN_USERNAME?.trim() || 'admin').toLowerCase();
+  const fingerprint = `${rawUsername}:${password.length}`;
+  if (syncedEnvAdminFingerprint === fingerprint) {
+    return;
+  }
+
   const email = rawUsername.includes('@') ? rawUsername : `${rawUsername}@demaadi.local`;
   const username = rawUsername.includes('@') ? rawUsername.split('@')[0] || 'admin' : rawUsername;
 
@@ -241,26 +275,31 @@ async function ensureEnvAdminInD1(db: D1Database, env: WorkerEnv): Promise<void>
 
   if (!existing) {
     const passwordHash = await hashPasswordWorker(password);
-    await db
-      .prepare(
-        `INSERT INTO users (
-          id, username, email, full_name, store_branch, role, status,
-          password_hash, subscription_status, signup_date, trial_end_date,
-          created_at, updated_at, sign_in_count
-        ) VALUES (?, ?, ?, ?, 'Head Office', 'admin', 'approved', ?, 'exempt', ?, ?, ?, ?, 0)`,
-      )
-      .bind(
-        crypto.randomUUID(),
-        username,
-        email,
-        'Administrator',
-        passwordHash,
-        today,
-        today,
-        nowIso,
-        nowIso,
-      )
-      .run();
+    try {
+      await db
+        .prepare(
+          `INSERT INTO users (
+            id, username, email, full_name, store_branch, role, status,
+            password_hash, subscription_status, signup_date, trial_end_date,
+            created_at, updated_at, sign_in_count, email_verified
+          ) VALUES (?, ?, ?, ?, 'Head Office', 'admin', 'approved', ?, 'exempt', ?, ?, ?, ?, 0, 1)`,
+        )
+        .bind(
+          crypto.randomUUID(),
+          username,
+          email,
+          'Administrator',
+          passwordHash,
+          today,
+          today,
+          nowIso,
+          nowIso,
+        )
+        .run();
+    } catch (err) {
+      if (!isUniqueConstraintError(err)) throw err;
+    }
+    syncedEnvAdminFingerprint = fingerprint;
     return;
   }
 
@@ -275,21 +314,64 @@ async function ensureEnvAdminInD1(db: D1Database, env: WorkerEnv): Promise<void>
       .bind(nextHash, nowIso, existing.id)
       .run();
   }
+  syncedEnvAdminFingerprint = fingerprint;
 }
 
 async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string): Promise<Response> {
   if (request.method === 'OPTIONS') {
-    return optionsResponse(request);
+    return optionsResponse(request, env);
   }
 
   if (pathname === '/health' || pathname === '/api/health') {
-    return jsonResponse(request, {
-      ok: true,
-      status: 'ready',
-      database: env.DB ? 'cloudflare-d1' : 'unconfigured',
-      databaseOk: Boolean(env.DB),
-      binding: 'DB',
-    });
+    if (!env.DB) {
+      return jsonResponse(
+        request,
+        {
+          ok: false,
+          status: 'unconfigured',
+          database: 'unconfigured',
+          databaseOk: false,
+          binding: 'DB',
+        },
+        503,
+        undefined,
+        env,
+      );
+    }
+    try {
+      await ensureD1Schema(env.DB);
+      const ping = await env.DB.prepare('SELECT 1 AS ok').first<{ok: number}>();
+      const userCountRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM users').first<{cnt: number}>();
+      const dbOk = ping?.ok === 1;
+      return jsonResponse(
+        request,
+        {
+          ok: dbOk,
+          status: dbOk ? 'ready' : 'degraded',
+          database: 'cloudflare-d1',
+          databaseOk: dbOk,
+          binding: 'DB',
+          userCount: userCountRow?.cnt ?? 0,
+        },
+        dbOk ? 200 : 503,
+        undefined,
+        env,
+      );
+    } catch {
+      return jsonResponse(
+        request,
+        {
+          ok: false,
+          status: 'degraded',
+          database: 'cloudflare-d1',
+          databaseOk: false,
+          binding: 'DB',
+        },
+        503,
+        undefined,
+        env,
+      );
+    }
   }
 
   const db = env.DB;
@@ -298,11 +380,30 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       request,
       {ok: false, message: 'D1 database binding "DB" is not configured in Wrangler.'},
       500,
+      undefined,
+      env,
     );
   }
 
   await ensureD1Schema(db);
-  await ensureEnvAdminInD1(db, env);
+  if (
+    pathname.startsWith('/api/auth/') ||
+    pathname.startsWith('/api/admin/') ||
+    pathname === '/api/users'
+  ) {
+    await ensureEnvAdminInD1(db, env);
+  }
+
+  // CSRF check on cookie-authenticated mutating requests
+  if (!verifyWorkerMutationOrigin(request, env)) {
+    return jsonResponse(
+      request,
+      {ok: false, message: 'Cross-origin request rejected.'},
+      403,
+      undefined,
+      env,
+    );
+  }
 
   // Required D1 REST routes (backed by functions/api/*)
   if (pathname === '/api/users') {
@@ -320,18 +421,37 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
 
   // Auth status
   if (pathname === '/api/auth/status' && request.method === 'GET') {
-    return jsonResponse(request, {
-      bootstrapRequired: false,
-      defaultAdminUsername: env.ADMIN_USERNAME?.trim() || 'admin',
-      emailDeliveryConfigured: false,
-      envAdminOverride: Boolean(env.ADMIN_PASSWORD?.trim()),
-      availableBranches: [...DEFAULT_STORE_BRANCHES],
-      defaultBranch: '',
-    });
+    return jsonResponse(
+      request,
+      {
+        bootstrapRequired: false,
+        defaultAdminUsername: env.ADMIN_USERNAME?.trim() || 'admin',
+        emailDeliveryConfigured: false,
+        envAdminOverride: Boolean(env.ADMIN_PASSWORD?.trim()),
+        availableBranches: [...DEFAULT_STORE_BRANCHES],
+        defaultBranch: '',
+      },
+      200,
+      undefined,
+      env,
+    );
   }
 
   // Sign Up
   if (pathname === '/api/auth/signup' && request.method === 'POST') {
+    const clientIp = getClientIpForRateLimit(request);
+    const signupIpKey = `signup:ip:${clientIp}`;
+    const ipLimit = await checkD1RateLimit(db, signupIpKey, SIGNUP_IP_MAX_ATTEMPTS, FIFTEEN_MIN_MS);
+    if (!ipLimit.allowed) {
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Too many signup attempts. Please wait a few minutes and try again.'},
+        429,
+        {'Retry-After': String(ipLimit.retryAfterSec ?? 60)},
+        env,
+      );
+    }
+
     const body = (await request.json().catch(() => ({}))) as {
       fullName?: string;
       name?: string;
@@ -345,7 +465,12 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     const fullName = String(body.fullName || body.name || '').trim().slice(0, 80);
     const rawEmail = String(body.email || '').trim().toLowerCase();
     const rawPhone = String(body.phoneNumber || '').trim();
-    const rawUsername = String(body.username || '').trim().toLowerCase();
+    const rawUsername = String(body.username || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, '.')
+      .replace(/[^a-z0-9._-]/g, '')
+      .slice(0, 32);
     const password = String(body.password || '');
 
     const email =
@@ -357,16 +482,30 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
           : '');
 
     if (fullName.length < 2) {
-      return jsonResponse(request, {ok: false, message: 'Please enter your full name.'}, 400);
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Please enter your full name.'},
+        400,
+        undefined,
+        env,
+      );
     }
-    if (!email) {
-      return jsonResponse(request, {ok: false, message: 'Please enter a valid email or username.'}, 400);
+    if (!email || !validateEmailFormat(email)) {
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Please enter a valid email address or username.'},
+        400,
+        undefined,
+        env,
+      );
     }
     if (password.length < 4 || password.length > 128) {
       return jsonResponse(
         request,
         {ok: false, message: 'Password must be between 4 and 128 characters.'},
         400,
+        undefined,
+        env,
       );
     }
 
@@ -377,6 +516,16 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         .slice(0, 32) ||
       `user_${Date.now().toString(36)}`;
 
+    if (username.length < 3) {
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Username must be at least 3 characters.'},
+        400,
+        undefined,
+        env,
+      );
+    }
+
     const existing = await db
       .prepare('SELECT id FROM users WHERE lower(email) = ? OR lower(username) = ?')
       .bind(email, username)
@@ -384,8 +533,10 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     if (existing) {
       return jsonResponse(
         request,
-        {ok: false, existingAccount: true, message: 'Account already exists'},
+        {ok: false, existingAccount: true, message: 'Account already exists. Please sign in.'},
         409,
+        undefined,
+        env,
       );
     }
 
@@ -397,51 +548,111 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     const nowIso = new Date().toISOString();
     const id = crypto.randomUUID();
     const passwordHash = await hashPasswordWorker(password);
-    const storeBranch = String(body.storeBranch || '').trim() || 'Main Store';
+    const storeBranch = String(body.storeBranch || '').trim().slice(0, 80) || 'Main Store';
 
-    await db
-      .prepare(
-        `INSERT INTO users (
-          id, username, email, full_name, phone_number, store_branch, role, status,
-          password_hash, subscription_status, signup_date, trial_end_date,
-          created_at, updated_at, last_login_at, sign_in_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, 1)`,
-      )
-      .bind(
-        id,
-        username,
-        email,
-        fullName,
-        rawPhone || null,
-        storeBranch,
-        role,
-        passwordHash,
-        isBootstrapAdmin ? 'exempt' : 'trial',
-        today,
-        trialEndDate,
-        nowIso,
-        nowIso,
-        nowIso,
-      )
-      .run();
+    try {
+      const insertRes = await db
+        .prepare(
+          `INSERT INTO users (
+            id, username, email, full_name, phone_number, store_branch, role, status,
+            password_hash, subscription_status, signup_date, trial_end_date,
+            created_at, updated_at, last_login_at, sign_in_count, email_verified
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, 1, 0)`,
+        )
+        .bind(
+          id,
+          username,
+          email,
+          fullName,
+          rawPhone || null,
+          storeBranch,
+          role,
+          passwordHash,
+          isBootstrapAdmin ? 'exempt' : 'trial',
+          today,
+          trialEndDate,
+          nowIso,
+          nowIso,
+          nowIso,
+        )
+        .run();
+
+      if (!insertRes.success) {
+        return jsonResponse(
+          request,
+          {ok: false, message: 'Unable to save your account to the database. Please try again.'},
+          500,
+          undefined,
+          env,
+        );
+      }
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return jsonResponse(
+          request,
+          {ok: false, existingAccount: true, message: 'Account already exists. Please sign in.'},
+          409,
+          undefined,
+          env,
+        );
+      }
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Database error while creating your account. Please try again.'},
+        500,
+        undefined,
+        env,
+      );
+    }
+
+    const created = await db.prepare('SELECT * FROM users WHERE id = ?').bind(id).first<D1UserRow>();
+    if (!created) {
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Account persistence could not be verified. Please try again.'},
+        500,
+        undefined,
+        env,
+      );
+    }
 
     const token = generateTokenHex(32);
     const expiresAt = new Date(Date.now() + THIRTY_DAYS_MS).toISOString();
-    await db
-      .prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
-      .bind(token, id, expiresAt, nowIso)
+    const sessionRes = await db
+      .prepare(
+        'INSERT INTO sessions (token, user_id, expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .bind(token, id, expiresAt, nowIso, nowIso)
       .run();
 
-    const created = await db.prepare('SELECT * FROM users WHERE id = ?').bind(id).first<D1UserRow>();
+    if (!sessionRes.success) {
+      return jsonResponse(
+        request,
+        {
+          ok: false,
+          message: 'Your account was saved, but your session could not start. Please sign in.',
+        },
+        500,
+        undefined,
+        env,
+      );
+    }
+
+    await recordD1RateLimitFailure(db, signupIpKey, SIGNUP_IP_MAX_ATTEMPTS, FIFTEEN_MIN_MS, FIFTEEN_MIN_MS).catch(
+      () => {},
+    );
+
     return jsonResponse(
       request,
       {
+        ok: true,
         token,
         expiresAt,
-        user: created ? d1UserToPublic(created) : null,
+        user: d1UserToPublic(created),
       },
       201,
       {'Set-Cookie': buildSessionCookie(token, request)},
+      env,
     );
   }
 
@@ -453,9 +664,8 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       username?: string;
       password?: string;
     };
-    const identifier = String(body.identifier || body.email || body.username || '')
-      .trim()
-      .toLowerCase();
+    const rawIdentifier = String(body.identifier || body.email || body.username || '').trim();
+    const identifier = rawIdentifier.toLowerCase();
     const password = String(body.password || '');
 
     if (!identifier || !password) {
@@ -463,23 +673,45 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         request,
         {ok: false, message: 'Enter your username/email and password.'},
         400,
+        undefined,
+        env,
       );
     }
 
-    const user = await db
-      .prepare(
-        `SELECT * FROM users
-         WHERE lower(username) = ? OR lower(email) = ? OR phone_number = ?
-         LIMIT 1`,
-      )
-      .bind(identifier, identifier, identifier)
-      .first<D1UserRow>();
+    const clientIp = getClientIpForRateLimit(request);
+    const idRateKey = `login:id:${identifier}`;
+    const ipRateKey = `login:ip:${clientIp}`;
+    const [idLimit, ipLimit] = await Promise.all([
+      checkD1RateLimit(db, idRateKey, LOGIN_ID_MAX_ATTEMPTS, FIFTEEN_MIN_MS),
+      checkD1RateLimit(db, ipRateKey, LOGIN_IP_MAX_ATTEMPTS, FIFTEEN_MIN_MS),
+    ]);
+    if (!idLimit.allowed || !ipLimit.allowed) {
+      const retryAfter = Math.max(idLimit.retryAfterSec ?? 0, ipLimit.retryAfterSec ?? 0, 60);
+      return jsonResponse(
+        request,
+        {
+          ok: false,
+          message: `Too many failed sign-in attempts. Please wait ${Math.ceil(retryAfter / 60)} minute(s) and try again.`,
+        },
+        429,
+        {'Retry-After': String(retryAfter)},
+        env,
+      );
+    }
+
+    const user = await findWorkerUserByIdentifier(db, rawIdentifier);
 
     if (!user || !(await verifyPasswordWorker(password, user.password_hash))) {
+      await Promise.all([
+        recordD1RateLimitFailure(db, idRateKey, LOGIN_ID_MAX_ATTEMPTS, FIFTEEN_MIN_MS, FIFTEEN_MIN_MS),
+        recordD1RateLimitFailure(db, ipRateKey, LOGIN_IP_MAX_ATTEMPTS, FIFTEEN_MIN_MS, FIFTEEN_MIN_MS),
+      ]).catch(() => {});
       return jsonResponse(
         request,
         {ok: false, message: 'Invalid username/email or password.'},
         401,
+        undefined,
+        env,
       );
     }
 
@@ -495,7 +727,7 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       }
     }
 
-    if (user.status === 'suspended' || user.status === 'rejected') {
+    if (isBlockedAccountStatus(user.status)) {
       return jsonResponse(
         request,
         {
@@ -504,14 +736,31 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
           message:
             user.status === 'suspended'
               ? 'Your account has been suspended by the administrator.'
-              : 'Your account access was cancelled by the administrator.',
+              : user.status === 'disabled'
+                ? 'Your account has been disabled by the administrator.'
+                : 'Your account access was cancelled by the administrator.',
         },
         403,
+        undefined,
+        env,
       );
     }
 
-    const effectiveUser: D1UserRow = user.status === 'pending' ? {...user, status: 'approved'} : user;
-    const pubUser = d1UserToPublic(effectiveUser);
+    if (user.status === 'pending') {
+      return jsonResponse(
+        request,
+        {
+          ok: false,
+          status: 'pending',
+          message: 'Your account is pending administrator approval.',
+        },
+        403,
+        undefined,
+        env,
+      );
+    }
+
+    const pubUser = d1UserToPublic(user);
     if (pubUser.isTrialExpired) {
       return jsonResponse(
         request,
@@ -524,6 +773,8 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
           message: 'Your Trial Version has expired. Please renew your subscription to continue.',
         },
         403,
+        undefined,
+        env,
       );
     }
 
@@ -531,7 +782,6 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     await db
       .prepare(
         `UPDATE users SET
-          status = 'approved',
           admin_reset_requested = 0, admin_reset_requested_at = NULL,
           reset_request_note = NULL, recovery_code_hash = NULL, recovery_code_expires_at = NULL,
           last_login_at = ?, sign_in_count = sign_in_count + 1, updated_at = ?
@@ -540,48 +790,69 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       .bind(nowIso, nowIso, user.id)
       .run();
 
+    await clearD1RateLimit(db, idRateKey);
+    await cleanupExpiredSessions(db);
+
     const updated = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<D1UserRow>();
     const token = generateTokenHex(32);
     const expiresAt = new Date(Date.now() + THIRTY_DAYS_MS).toISOString();
-    await db
-      .prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
-      .bind(token, user.id, expiresAt, nowIso)
+    const sessionRes = await db
+      .prepare(
+        'INSERT INTO sessions (token, user_id, expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .bind(token, user.id, expiresAt, nowIso, nowIso)
       .run();
+
+    if (!sessionRes.success) {
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Could not create your session. Please try again.'},
+        500,
+        undefined,
+        env,
+      );
+    }
 
     return jsonResponse(
       request,
       {
+        ok: true,
         token,
         expiresAt,
         user: updated ? d1UserToPublic(updated) : pubUser,
       },
       200,
       {'Set-Cookie': buildSessionCookie(token, request)},
+      env,
     );
   }
 
-  // Check active session
+  // Check active session (with real sliding expiration in D1)
   if (pathname === '/api/auth/session' && (request.method === 'GET' || request.method === 'POST')) {
     const auth = await getSessionUser(db, request);
     if (!auth) {
-      return jsonResponse(request, {ok: false, message: 'No active session.'}, 401);
+      return jsonResponse(request, {ok: false, message: 'No active session.'}, 401, undefined, env);
     }
-    if (auth.user.status === 'suspended' || auth.user.status === 'rejected') {
+    if (isBlockedAccountStatus(auth.user.status)) {
+      await revokeAllUserSessions(db, auth.user.id);
       return jsonResponse(
         request,
         {ok: false, status: auth.user.status, message: 'Account access restricted.'},
         403,
+        {'Set-Cookie': clearSessionCookieHeader(request)},
+        env,
       );
     }
-    const normalizedUser: D1UserRow =
-      auth.user.status === 'pending' ? {...auth.user, status: 'approved'} : auth.user;
     if (auth.user.status === 'pending') {
-      await db
-        .prepare("UPDATE users SET status = 'approved', updated_at = ? WHERE id = ?")
-        .bind(new Date().toISOString(), auth.user.id)
-        .run();
+      return jsonResponse(
+        request,
+        {ok: false, status: 'pending', message: 'Your account is pending administrator approval.'},
+        403,
+        undefined,
+        env,
+      );
     }
-    const pub = d1UserToPublic(normalizedUser);
+    const pub = d1UserToPublic(auth.user);
     if (pub.isTrialExpired) {
       return jsonResponse(
         request,
@@ -594,13 +865,32 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
           message: 'Your subscription or trial has expired.',
         },
         403,
+        undefined,
+        env,
       );
     }
-    return jsonResponse(request, {
-      token: auth.token,
-      expiresAt: new Date(Date.now() + THIRTY_DAYS_MS).toISOString(),
-      user: pub,
-    });
+
+    const nowIso = new Date().toISOString();
+    const renewedExpiresAt = new Date(Date.now() + THIRTY_DAYS_MS).toISOString();
+    const updateRes = await db
+      .prepare('UPDATE sessions SET expires_at = ?, last_used_at = ? WHERE token = ?')
+      .bind(renewedExpiresAt, nowIso, auth.token)
+      .run()
+      .catch(() => ({success: false}));
+    const effectiveExpiresAt = updateRes.success ? renewedExpiresAt : auth.expiresAt;
+
+    return jsonResponse(
+      request,
+      {
+        ok: true,
+        token: auth.token,
+        expiresAt: effectiveExpiresAt,
+        user: pub,
+      },
+      200,
+      {'Set-Cookie': buildSessionCookie(auth.token, request)},
+      env,
+    );
   }
 
   if (pathname === '/api/auth/logout' && request.method === 'POST') {
@@ -613,29 +903,56 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       {ok: true, message: 'Signed out.'},
       200,
       {'Set-Cookie': clearSessionCookieHeader(request)},
+      env,
     );
   }
 
-  // Account recovery step 1: request one-time code
+  // Account recovery step 1: request one-time code (non-enumerating + rate limited)
   if (pathname === '/api/auth/recover-request' && request.method === 'POST') {
+    const clientIp = getClientIpForRateLimit(request);
+    const ipLimit = await checkD1RateLimit(
+      db,
+      `recover-req:ip:${clientIp}`,
+      RECOVER_REQ_IP_MAX_ATTEMPTS,
+      FIFTEEN_MIN_MS,
+    );
+    if (!ipLimit.allowed) {
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Too many recovery requests. Please wait and try again.'},
+        429,
+        {'Retry-After': String(ipLimit.retryAfterSec ?? 60)},
+        env,
+      );
+    }
+
     const body = (await request.json().catch(() => ({}))) as {
       identifier?: string;
       email?: string;
       username?: string;
       note?: string;
     };
-    const identifier = String(body.identifier || body.email || body.username || '')
-      .trim()
-      .toLowerCase();
+    const rawIdentifier = String(body.identifier || body.email || body.username || '').trim();
     const note = String(body.note || '').trim().slice(0, 240);
-    if (!identifier) {
-      return jsonResponse(request, {ok: false, message: 'Enter your username or email.'}, 400);
+    if (!rawIdentifier) {
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Enter your username or email.'},
+        400,
+        undefined,
+        env,
+      );
     }
 
-    const user = await db
-      .prepare('SELECT * FROM users WHERE lower(username) = ? OR lower(email) = ? LIMIT 1')
-      .bind(identifier, identifier)
-      .first<D1UserRow>();
+    await recordD1RateLimitFailure(
+      db,
+      `recover-req:ip:${clientIp}`,
+      RECOVER_REQ_IP_MAX_ATTEMPTS,
+      FIFTEEN_MIN_MS,
+      FIFTEEN_MIN_MS,
+    ).catch(() => {});
+
+    const user = await findWorkerUserByIdentifier(db, rawIdentifier);
     if (user && user.status === 'approved') {
       const nowIso = new Date().toISOString();
       await db
@@ -646,15 +963,21 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         .bind(nowIso, note || 'Requested via Sign In page', nowIso, user.id)
         .run();
     }
-    return jsonResponse(request, {
-      ok: true,
-      adminResetRequested: true,
-      message:
-        'Recovery request recorded. Ask your administrator for a one-time recovery code, then enter it below.',
-    });
+    return jsonResponse(
+      request,
+      {
+        ok: true,
+        adminResetRequested: true,
+        message:
+          'If a matching active account exists, the recovery request has been recorded. Ask your administrator for a one-time recovery code, then enter it below.',
+      },
+      200,
+      undefined,
+      env,
+    );
   }
 
-  // Account recovery step 2: verify recovery code & set new password
+  // Account recovery step 2: verify recovery code & set new password (revokes all old sessions)
   if (pathname === '/api/auth/recover-complete' && request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as {
       identifier?: string;
@@ -662,7 +985,8 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       recoveryCode?: string;
       newPassword?: string;
     };
-    const identifier = String(body.identifier || body.email || '').trim().toLowerCase();
+    const rawIdentifier = String(body.identifier || body.email || '').trim();
+    const identifier = rawIdentifier.toLowerCase();
     const recoveryCode = String(body.recoveryCode || '')
       .trim()
       .toUpperCase()
@@ -674,6 +998,8 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         request,
         {ok: false, message: 'Enter your username/email and valid recovery code.'},
         400,
+        undefined,
+        env,
       );
     }
     if (newPassword.length < 4 || newPassword.length > 128) {
@@ -681,26 +1007,46 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         request,
         {ok: false, message: 'New password must be between 4 and 128 characters.'},
         400,
+        undefined,
+        env,
       );
     }
 
-    const user = await db
-      .prepare('SELECT * FROM users WHERE lower(username) = ? OR lower(email) = ? LIMIT 1')
-      .bind(identifier, identifier)
-      .first<D1UserRow>();
+    const rateKey = `recover-complete:id:${identifier}`;
+    const limit = await checkD1RateLimit(db, rateKey, RECOVER_COMPLETE_ID_MAX_ATTEMPTS, FIFTEEN_MIN_MS);
+    if (!limit.allowed) {
+      return jsonResponse(
+        request,
+        {ok: false, message: 'Too many invalid recovery attempts. Please wait and try again.'},
+        429,
+        {'Retry-After': String(limit.retryAfterSec ?? 60)},
+        env,
+      );
+    }
 
+    const user = await findWorkerUserByIdentifier(db, rawIdentifier);
     const validCode =
       user &&
+      !isBlockedAccountStatus(user.status) &&
       user.recovery_code_hash &&
       user.recovery_code_expires_at &&
       user.recovery_code_expires_at > new Date().toISOString() &&
       (await verifyPasswordWorker(recoveryCode, user.recovery_code_hash));
 
     if (!user || !validCode) {
+      await recordD1RateLimitFailure(
+        db,
+        rateKey,
+        RECOVER_COMPLETE_ID_MAX_ATTEMPTS,
+        FIFTEEN_MIN_MS,
+        FIFTEEN_MIN_MS,
+      ).catch(() => {});
       return jsonResponse(
         request,
         {ok: false, message: 'Invalid or expired recovery code.'},
         401,
+        undefined,
+        env,
       );
     }
 
@@ -717,23 +1063,32 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       .bind(newHash, nowIso, nowIso, user.id)
       .run();
 
+    // Revoke all previous sessions after password reset
+    await revokeAllUserSessions(db, user.id);
+    await clearD1RateLimit(db, rateKey);
+    await clearD1RateLimit(db, `login:id:${identifier}`);
+
     const updated = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<D1UserRow>();
     const token = generateTokenHex(32);
     const expiresAt = new Date(Date.now() + THIRTY_DAYS_MS).toISOString();
     await db
-      .prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
-      .bind(token, user.id, expiresAt, nowIso)
+      .prepare(
+        'INSERT INTO sessions (token, user_id, expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .bind(token, user.id, expiresAt, nowIso, nowIso)
       .run();
 
     return jsonResponse(
       request,
       {
+        ok: true,
         token,
         expiresAt,
         user: updated ? d1UserToPublic(updated) : null,
       },
       200,
       {'Set-Cookie': buildSessionCookie(token, request)},
+      env,
     );
   }
 
@@ -751,19 +1106,34 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     let targetUser: D1UserRow | null = auth?.user ?? null;
     if (!targetUser && body.identifier) {
       const cleanId = body.identifier.trim().toLowerCase();
-      const candidate = await db
-        .prepare(
-          'SELECT * FROM users WHERE lower(username) = ? OR lower(email) = ? OR phone_number = ? LIMIT 1',
-        )
-        .bind(cleanId, cleanId, cleanId)
-        .first<D1UserRow>();
+      const rateKey = `sub-act:id:${cleanId}`;
+      const limit = await checkD1RateLimit(db, rateKey, LOGIN_ID_MAX_ATTEMPTS, FIFTEEN_MIN_MS);
+      if (!limit.allowed) {
+        return jsonResponse(
+          request,
+          {ok: false, message: 'Too many attempts. Please wait and try again.'},
+          429,
+          {'Retry-After': String(limit.retryAfterSec ?? 60)},
+          env,
+        );
+      }
+      const candidate = await findWorkerUserByIdentifier(db, body.identifier);
       if (candidate && body.password && (await verifyPasswordWorker(body.password, candidate.password_hash))) {
+        await clearD1RateLimit(db, rateKey);
         targetUser = candidate;
+      } else {
+        await recordD1RateLimitFailure(
+          db,
+          rateKey,
+          LOGIN_ID_MAX_ATTEMPTS,
+          FIFTEEN_MIN_MS,
+          FIFTEEN_MIN_MS,
+        ).catch(() => {});
       }
     }
 
-    if (!targetUser) {
-      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+    if (!targetUser || isBlockedAccountStatus(targetUser.status)) {
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
     }
 
     const ref = String(body.paystackReference || '').trim();
@@ -772,6 +1142,8 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         request,
         {ok: false, message: 'Please enter a valid Paystack reference.'},
         400,
+        undefined,
+        env,
       );
     }
 
@@ -781,6 +1153,8 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
         request,
         {ok: false, message: payCheck.message || 'Payment verification failed.'},
         payCheck.reason === 'unconfigured' ? 503 : 402,
+        undefined,
+        env,
       );
     }
 
@@ -815,18 +1189,27 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       .prepare('SELECT * FROM users WHERE id = ?')
       .bind(targetUser.id)
       .first<D1UserRow>();
-    return jsonResponse(request, {
-      ok: true,
-      user: updated ? d1UserToPublic(updated) : null,
-      message: `Payment received. Your subscription is active until ${subEndDate}`,
-    });
+    return jsonResponse(
+      request,
+      {
+        ok: true,
+        user: updated ? d1UserToPublic(updated) : null,
+        message: `Payment received. Your subscription is active until ${subEndDate}`,
+      },
+      200,
+      undefined,
+      env,
+    );
   }
 
   // Profile update
   if (pathname === '/api/auth/profile' && request.method === 'PATCH') {
     const auth = await getSessionUser(db, request);
     if (!auth) {
-      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
+    }
+    if (isBlockedAccountStatus(auth.user.status)) {
+      return jsonResponse(request, {ok: false, message: 'Account access restricted.'}, 403, undefined, env);
     }
     const body = (await request.json().catch(() => ({}))) as {
       fullName?: string;
@@ -838,23 +1221,59 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     const nextBranch = body.storeBranch ? body.storeBranch.trim().slice(0, 80) : auth.user.store_branch;
     const nowIso = new Date().toISOString();
 
-    await db
-      .prepare('UPDATE users SET full_name = ?, email = ?, store_branch = ?, updated_at = ? WHERE id = ?')
-      .bind(nextName, nextEmail, nextBranch, nowIso, auth.user.id)
-      .run();
+    if (nextName.length < 2) {
+      return jsonResponse(request, {ok: false, message: 'Full name must be at least 2 characters.'}, 400, undefined, env);
+    }
+    if (!validateEmailFormat(nextEmail)) {
+      return jsonResponse(request, {ok: false, message: 'Please enter a valid email address.'}, 400, undefined, env);
+    }
+
+    if (nextEmail !== auth.user.email.toLowerCase()) {
+      const clash = await db
+        .prepare('SELECT id FROM users WHERE lower(email) = ? AND id != ? LIMIT 1')
+        .bind(nextEmail, auth.user.id)
+        .first<{id: string}>();
+      if (clash) {
+        return jsonResponse(
+          request,
+          {ok: false, message: 'That email address is already in use by another account.'},
+          409,
+          undefined,
+          env,
+        );
+      }
+    }
+
+    try {
+      await db
+        .prepare('UPDATE users SET full_name = ?, email = ?, store_branch = ?, updated_at = ? WHERE id = ?')
+        .bind(nextName, nextEmail, nextBranch, nowIso, auth.user.id)
+        .run();
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return jsonResponse(
+          request,
+          {ok: false, message: 'That email address is already in use by another account.'},
+          409,
+          undefined,
+          env,
+        );
+      }
+      return jsonResponse(request, {ok: false, message: 'Could not update profile.'}, 500, undefined, env);
+    }
 
     const updated = await db
       .prepare('SELECT * FROM users WHERE id = ?')
       .bind(auth.user.id)
       .first<D1UserRow>();
-    return jsonResponse(request, {ok: true, user: updated ? d1UserToPublic(updated) : null});
+    return jsonResponse(request, {ok: true, user: updated ? d1UserToPublic(updated) : null}, 200, undefined, env);
   }
 
-  // Change password
+  // Change password (revokes all other sessions for this user)
   if (pathname === '/api/auth/change-password' && request.method === 'POST') {
     const auth = await getSessionUser(db, request);
     if (!auth) {
-      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
     }
     const body = (await request.json().catch(() => ({}))) as {
       currentPassword?: string;
@@ -863,10 +1282,10 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     const currentPw = String(body.currentPassword || '');
     const newPw = String(body.newPassword || '');
     if (!(await verifyPasswordWorker(currentPw, auth.user.password_hash))) {
-      return jsonResponse(request, {ok: false, message: 'Current password is incorrect.'}, 401);
+      return jsonResponse(request, {ok: false, message: 'Current password is incorrect.'}, 401, undefined, env);
     }
     if (newPw.length < 4 || newPw.length > 128) {
-      return jsonResponse(request, {ok: false, message: 'New password must be 4-128 characters.'}, 400);
+      return jsonResponse(request, {ok: false, message: 'New password must be 4-128 characters.'}, 400, undefined, env);
     }
 
     const nowIso = new Date().toISOString();
@@ -875,50 +1294,76 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
       .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
       .bind(newHash, nowIso, auth.user.id)
       .run();
+    await revokeAllUserSessions(db, auth.user.id, auth.token);
 
     const updated = await db
       .prepare('SELECT * FROM users WHERE id = ?')
       .bind(auth.user.id)
       .first<D1UserRow>();
-    return jsonResponse(request, {
-      ok: true,
-      token: auth.token,
-      user: updated ? d1UserToPublic(updated) : null,
-    });
+    return jsonResponse(
+      request,
+      {
+        ok: true,
+        token: auth.token,
+        user: updated ? d1UserToPublic(updated) : null,
+      },
+      200,
+      undefined,
+      env,
+    );
   }
 
   // Admin: list users & issue recovery code
   if (pathname === '/api/admin/users' && request.method === 'GET') {
     const auth = await getSessionUser(db, request);
-    if (!auth || auth.user.role !== 'admin') {
-      return jsonResponse(request, {ok: false, message: 'Administrator access required.'}, 403);
+    if (!auth) {
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
+    }
+    if (auth.user.role !== 'admin') {
+      return jsonResponse(request, {ok: false, message: 'Administrator access required.'}, 403, undefined, env);
     }
     const {results} = await db
       .prepare('SELECT * FROM users ORDER BY created_at DESC LIMIT 500')
       .all<D1UserRow>();
-    return jsonResponse(request, {
-      ok: true,
-      users: (results || []).map(d1UserToPublic),
-    });
+    return jsonResponse(
+      request,
+      {
+        ok: true,
+        users: (results || []).map(d1UserToPublic),
+      },
+      200,
+      undefined,
+      env,
+    );
   }
 
   const issueCodeMatch = /^\/api\/admin\/users\/([^/]+)\/issue-recovery-code$/.exec(pathname);
   if (issueCodeMatch && request.method === 'POST') {
     const auth = await getSessionUser(db, request);
-    if (!auth || auth.user.role !== 'admin') {
-      return jsonResponse(request, {ok: false, message: 'Administrator access required.'}, 403);
+    if (!auth) {
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
+    }
+    if (auth.user.role !== 'admin') {
+      return jsonResponse(request, {ok: false, message: 'Administrator access required.'}, 403, undefined, env);
     }
     const targetId = decodeURIComponent(issueCodeMatch[1]!);
+    const target = await db.prepare('SELECT id FROM users WHERE id = ?').bind(targetId).first<{id: string}>();
+    if (!target) {
+      return jsonResponse(request, {ok: false, message: 'User not found.'}, 404, undefined, env);
+    }
     const code = generateRecoveryCode(8);
     const codeHash = await hashPasswordWorker(code);
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    await db
+    const res = await db
       .prepare(
         `UPDATE users SET recovery_code_hash = ?, recovery_code_expires_at = ?, updated_at = ? WHERE id = ?`,
       )
       .bind(codeHash, expiresAt, new Date().toISOString(), targetId)
       .run();
-    return jsonResponse(request, {ok: true, recoveryCode: code, expiresAt});
+    if (!res.success) {
+      return jsonResponse(request, {ok: false, message: 'Failed to save recovery code.'}, 500, undefined, env);
+    }
+    return jsonResponse(request, {ok: true, recoveryCode: code, expiresAt}, 200, undefined, env);
   }
 
   // Stock Receipts backed by D1 scans table

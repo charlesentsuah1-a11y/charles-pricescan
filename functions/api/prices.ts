@@ -5,6 +5,7 @@ import {
   jsonResponse,
   optionsResponse,
   requireWorkerUser,
+  verifyWorkerMutationOrigin,
 } from './_d1.ts';
 
 interface D1PriceRow {
@@ -25,12 +26,12 @@ interface D1PriceRow {
 
 export async function handlePricesRequest(request: Request, env: WorkerEnv): Promise<Response> {
   if (request.method === 'OPTIONS') {
-    return optionsResponse(request);
+    return optionsResponse(request, env);
   }
 
   const db = env.DB;
   if (!db) {
-    return jsonResponse(request, {ok: false, message: 'D1 binding DB is not configured.'}, 500);
+    return jsonResponse(request, {ok: false, message: 'D1 binding DB is not configured.'}, 500, undefined, env);
   }
   await ensureD1Schema(db);
 
@@ -53,7 +54,7 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
         )
         .bind(code, code)
         .first<D1PriceRow & {item_name?: string; department?: string}>();
-      return jsonResponse(request, {ok: true, price: row ?? null});
+      return jsonResponse(request, {ok: true, price: row ?? null}, 200, undefined, env);
     }
 
     if (store) {
@@ -67,7 +68,7 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
         )
         .bind(store, limit)
         .all();
-      return jsonResponse(request, {ok: true, prices: results || []});
+      return jsonResponse(request, {ok: true, prices: results || []}, 200, undefined, env);
     }
 
     const {results} = await db
@@ -79,13 +80,16 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
       )
       .bind(limit)
       .all();
-    return jsonResponse(request, {ok: true, prices: results || []});
+    return jsonResponse(request, {ok: true, prices: results || []}, 200, undefined, env);
   }
 
   if (request.method === 'POST') {
+    if (!verifyWorkerMutationOrigin(request, env)) {
+      return jsonResponse(request, {ok: false, message: 'Cross-origin request rejected.'}, 403, undefined, env);
+    }
     const authUser = await requireWorkerUser(db, request);
     if (!authUser) {
-      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
     }
     const body = (await request.json().catch(() => ({}))) as {
       itemCode?: string;
@@ -115,7 +119,7 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
       .toUpperCase()
       .slice(0, 64);
     if (!itemCode) {
-      return jsonResponse(request, {ok: false, message: 'itemCode is required.'}, 400);
+      return jsonResponse(request, {ok: false, message: 'itemCode is required.'}, 400, undefined, env);
     }
 
     const nowIso = new Date().toISOString();
@@ -128,7 +132,7 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
       rawPromo !== undefined && rawPromo !== null ? String(rawPromo).trim() : '';
     const store = String(body.store || '').trim() || 'Demaadi';
 
-    await db
+    const upsertRes = await db
       .prepare(
         `INSERT INTO prices (
           id, item_code, barcode, selling_price, promo_price, currency,
@@ -162,15 +166,18 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
         nowIso,
       )
       .run();
+    if (upsertRes.success === false) {
+      return jsonResponse(request, {ok: false, message: 'Failed to save price to database.'}, 500, undefined, env);
+    }
 
     const saved = await db
       .prepare('SELECT * FROM prices WHERE item_code = ?')
       .bind(itemCode)
       .first<D1PriceRow>();
-    return jsonResponse(request, {ok: true, price: saved}, 201);
+    return jsonResponse(request, {ok: true, price: saved}, 201, undefined, env);
   }
 
-  return jsonResponse(request, {ok: false, message: 'Method not allowed.'}, 405);
+  return jsonResponse(request, {ok: false, message: 'Method not allowed.'}, 405, undefined, env);
 }
 
 export async function onRequest(context: PagesFunctionContext): Promise<Response> {

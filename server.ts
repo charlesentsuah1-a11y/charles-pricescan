@@ -1466,11 +1466,18 @@ export async function createExpressApp(options?: {
 
   app.get(['/health', '/api/health'], (_req, res) => {
     const database = getRedisBackendStatus();
-    res.json({
-      ok: true,
-      status: 'ready',
+    const isEphemeralServerless = Boolean(process.env.VERCEL) && database !== 'upstash-redis';
+    res.status(isEphemeralServerless ? 503 : 200).json({
+      ok: !isEphemeralServerless,
+      status: isEphemeralServerless ? 'ephemeral-storage-warning' : 'ready',
       database,
-      databaseOk: true,
+      databaseOk: !isEphemeralServerless,
+      ...(isEphemeralServerless
+        ? {
+            warning:
+              'Running on serverless environment without UPSTASH_REDIS_REST_URL/TOKEN; local JSON storage is ephemeral.',
+          }
+        : {}),
     });
   });
 

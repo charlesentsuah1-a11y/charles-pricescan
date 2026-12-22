@@ -833,9 +833,11 @@ export default function App() {
               setAuthNotice(
                 data.user.status === 'suspended'
                   ? 'Your account has been suspended by an administrator.'
-                  : data.user.status === 'rejected'
-                    ? 'Your account access has been rejected by an administrator.'
-                    : 'Your account is pending administrator approval.',
+                  : data.user.status === 'disabled'
+                    ? 'Your account has been disabled by an administrator.'
+                    : data.user.status === 'rejected'
+                      ? 'Your account access has been rejected by an administrator.'
+                      : 'Your account is pending administrator approval.',
               );
               setAuthStatusLoaded(true);
               void refreshAuthStatus();

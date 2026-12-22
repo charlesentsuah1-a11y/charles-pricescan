@@ -37,7 +37,6 @@ import {
   getRememberedOfflineAccounts,
   normalizeAuthIdentifier,
   saveLastUsedAuthIdentifier,
-  saveOnlineAuthSession,
   saveRememberedCredential,
   verifyOfflineLogin,
 } from '../utils/offlineAuth.ts';
@@ -500,51 +499,12 @@ export function AuthGate({
         serverUnreachable = true;
       }
 
-      if (!serverUnreachable) {
-        return;
+      // Never silently create a local-only account when the server database could not confirm persistence.
+      if (serverUnreachable) {
+        setErrorMsg(
+          'Unable to save your account to the server database right now. Please check your internet connection and try again — your account was not created yet.',
+        );
       }
-
-      // Offline / local fallback: avoid duplicate username/email on same device
-      const alreadyExists = rememberedAccounts.some(
-        (acc) =>
-          normalizeAuthIdentifier(acc.username) === cleanUsername ||
-          normalizeAuthIdentifier(acc.email) === derivedEmail,
-      );
-      if (alreadyExists) {
-        setErrorMsg('An account with this username already exists on this device. Please Sign In.');
-        return;
-      }
-
-      const now = new Date().toISOString();
-      const today = now.slice(0, 10);
-      const trialEndDate = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
-      const localUser: AuthUser = {
-        id: `local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        username: cleanUsername,
-        email: derivedEmail,
-        fullName: cleanName,
-        storeBranch: resolvedSignupBranch,
-        role: 'user',
-        status: 'approved',
-        createdAt: now,
-        updatedAt: now,
-        lastLoginAt: now,
-        signInCount: 1,
-        hasSignedInBefore: true,
-        subscriptionStatus: 'trial',
-        signupDate: today,
-        trialEndDate,
-        trialStartedAt: now,
-        trialExpiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
-        trialDaysRemaining: 30,
-        isTrialExpired: false,
-      };
-      await saveOnlineAuthSession(localUser, signupPassword);
-      persistRememberIfEnabled(localUser, cleanUsername);
-      onAuthenticated(null, localUser, {
-        isOfflineSession: true,
-        plainPassword: signupPassword,
-      });
     } finally {
       setIsSubmitting(false);
     }

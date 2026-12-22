@@ -241,7 +241,7 @@ export interface BarcodeSyncResponse {
 }
 
 export type UserRole = 'admin' | 'user';
-export type UserStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
+export type UserStatus = 'pending' | 'approved' | 'rejected' | 'suspended' | 'disabled';
 export type SubscriptionStatus = 'trial' | 'active' | 'expired' | 'exempt';
 
 export interface AuthUser {

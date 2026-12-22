@@ -6,6 +6,7 @@ import {
   type RedisUserRecord,
   SESSION_TTL_SECONDS,
   checkRedisRateLimit,
+  clearRedisRateLimit,
   createSession,
   deleteSession,
   deleteUserRecord,
@@ -28,6 +29,8 @@ import {
   recordConnectedDeviceInRedis,
   refreshSession,
   registerKnownBranch,
+  reindexSessionEmail,
+  revokeAllUserSessionsRedis,
   saveNewUser,
   toPublicUser,
   updateExistingUser,
@@ -234,9 +237,10 @@ async function checkRateLimit(
   res: Response,
   scope: string,
   maxRequests = 30,
+  windowSeconds = 300,
 ): Promise<boolean> {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  const allowed = await checkRedisRateLimit(scope, ip, maxRequests, 300);
+  const allowed = await checkRedisRateLimit(scope, ip, maxRequests, windowSeconds);
   if (!allowed) {
     res.status(429).json({
       ok: false,
@@ -245,6 +249,63 @@ async function checkRateLimit(
     return false;
   }
   return true;
+}
+
+function getBlockedStatusMessage(status: UserStatus): string {
+  if (status === 'suspended') {
+    return 'Your account has been suspended. Please contact the administrator.';
+  }
+  if (status === 'disabled') {
+    return 'Your account has been disabled. Please contact the administrator.';
+  }
+  if (status === 'pending') {
+    return 'Your account is pending administrator approval.';
+  }
+  return 'Your account access was cancelled by the administrator.';
+}
+
+async function verifyPaystackReferenceExpress(
+  reference: string,
+): Promise<{verified: boolean; reason?: 'unconfigured' | 'invalid'; message?: string}> {
+  const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+  if (!secretKey) {
+    return {
+      verified: false,
+      reason: 'unconfigured',
+      message: 'Payment verification is not configured on the server yet. Please contact the administrator.',
+    };
+  }
+  try {
+    const resp = await fetch(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          Accept: 'application/json',
+        },
+      },
+    );
+    const data = (await resp.json().catch(() => ({}))) as {
+      status?: boolean;
+      data?: {status?: string};
+      message?: string;
+    };
+    if (resp.ok && data.status === true && data.data?.status === 'success') {
+      return {verified: true};
+    }
+    return {
+      verified: false,
+      reason: 'invalid',
+      message: data.message || 'Paystack reference could not be verified as paid.',
+    };
+  } catch {
+    return {
+      verified: false,
+      reason: 'invalid',
+      message: 'Unable to reach Paystack to verify payment right now.',
+    };
+  }
 }
 
 async function resolveUniqueUsername(email: string, requestedUsername?: string): Promise<string> {
@@ -409,21 +470,12 @@ export async function requireApprovedUser(
       return;
     }
 
-    let activeUser = user;
-    if (activeUser.status === 'pending') {
-      activeUser = await updateExistingUser(activeUser, {
-        ...activeUser,
-        status: 'approved',
-        updatedAt: new Date().toISOString(),
-      });
-    } else if (activeUser.status !== 'approved') {
+    const activeUser = user;
+    if (activeUser.status !== 'approved') {
       res.status(403).json({
         ok: false,
         status: activeUser.status,
-        message:
-          activeUser.status === 'suspended'
-            ? 'Your account has been suspended by the administrator.'
-            : 'Your account access was revoked by the administrator.',
+        message: getBlockedStatusMessage(activeUser.status),
       });
       return;
     }
@@ -467,8 +519,8 @@ export async function optionalApprovedUser(
       return;
     }
     const user = await getUserByEmail(sessionEmail);
-    if (user && (user.status === 'approved' || user.status === 'pending')) {
-      req.authUser = user.status === 'pending' ? {...user, status: 'approved'} : user;
+    if (user && user.status === 'approved') {
+      req.authUser = user;
       req.authToken = token;
     }
   } catch {
@@ -665,6 +717,16 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
+      const idAllowed = await checkRedisRateLimit('login-id', identifier, 8, 900);
+      if (!idAllowed) {
+        res.setHeader('Retry-After', '900');
+        res.status(429).json({
+          ok: false,
+          message: 'Too many failed login attempts for this account. Please wait 15 minutes and try again.',
+        } satisfies AuthMessageResponse);
+        return;
+      }
+
       const user = await getUserByIdentifier(identifier);
       if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
         res.status(401).json({
@@ -674,29 +736,21 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      if (user.status === 'suspended' || user.status === 'rejected') {
+      if (user.status !== 'approved') {
+        await clearRedisRateLimit('login-id', identifier);
         res.status(403).json({
           ok: false,
           status: user.status,
-          message:
-            user.status === 'suspended'
-              ? 'Your account has been suspended. Please contact the administrator.'
-              : 'Your account access was cancelled by the administrator.',
+          message: getBlockedStatusMessage(user.status),
         } satisfies AuthMessageResponse);
         return;
       }
 
-      const approvedUser =
-        user.status === 'pending'
-          ? await updateExistingUser(user, {
-              ...user,
-              status: 'approved',
-              updatedAt: new Date().toISOString(),
-            })
-          : user;
+      const approvedUser = user;
 
       const trialAccess = evaluateUserTrialAccess(approvedUser);
       if (!trialAccess.hasAccess) {
+        await clearRedisRateLimit('login-id', identifier);
         res.status(403).json({
           ok: false,
           code: 'TRIAL_EXPIRED',
@@ -709,10 +763,10 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
+      await clearRedisRateLimit('login-id', identifier);
       const now = new Date().toISOString();
       const updatedUser = await updateExistingUser(approvedUser, {
         ...approvedUser,
-        status: 'approved',
         adminResetRequested: false,
         adminResetRequestedAt: undefined,
         resetRequestNote: undefined,
@@ -829,12 +883,20 @@ export function createAuthRouter(): express.Router {
       };
 
       if (!user && typeof body.identifier === 'string') {
-        const candidate = await getUserByIdentifier(normalizeEmail(body.identifier));
+        const cleanId = normalizeEmail(body.identifier);
+        const idAllowed = await checkRedisRateLimit('sub-act-id', cleanId, 8, 900);
+        if (!idAllowed) {
+          res.setHeader('Retry-After', '900');
+          res.status(429).json({ok: false, message: 'Too many attempts. Please wait and try again.'});
+          return;
+        }
+        const candidate = await getUserByIdentifier(cleanId);
         if (
           candidate &&
           typeof body.password === 'string' &&
           verifyPassword(body.password, candidate.passwordHash)
         ) {
+          await clearRedisRateLimit('sub-act-id', cleanId);
           user = candidate;
         }
       }
@@ -844,10 +906,24 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
+      if (user.status !== 'approved') {
+        res.status(403).json({ok: false, status: user.status, message: getBlockedStatusMessage(user.status)});
+        return;
+      }
+
       const paystackRef =
         typeof body.paystackReference === 'string' ? body.paystackReference.trim().slice(0, 120) : '';
       if (paystackRef.length < 3) {
         res.status(400).json({ok: false, message: 'Please enter a valid Paystack reference.'});
+        return;
+      }
+
+      const payCheck = await verifyPaystackReferenceExpress(paystackRef);
+      if (!payCheck.verified) {
+        res.status(payCheck.reason === 'unconfigured' ? 503 : 402).json({
+          ok: false,
+          message: payCheck.message || 'Payment verification failed.',
+        });
         return;
       }
 
@@ -992,7 +1068,7 @@ export function createAuthRouter(): express.Router {
       const isCodeValid = Boolean(
         user &&
           !isEnvManagedAdminRecord(user) &&
-          (user.status === 'approved' || user.status === 'pending') &&
+          user.status === 'approved' &&
           user.recoveryCodeHash &&
           Number.isFinite(expiresMs) &&
           expiresMs > Date.now() &&
@@ -1011,7 +1087,6 @@ export function createAuthRouter(): express.Router {
       const updatedUser = await updateExistingUser(user, {
         ...user,
         passwordHash: hashPassword(newPassword),
-        status: 'approved',
         adminResetRequested: false,
         adminResetRequestedAt: undefined,
         resetRequestNote: undefined,
@@ -1024,6 +1099,7 @@ export function createAuthRouter(): express.Router {
         updatedAt: now,
       });
 
+      await revokeAllUserSessionsRedis(updatedUser.email);
       const {token, expiresAt} = await createSession(updatedUser.email);
       await Promise.all([
         recordConnectedDeviceInRedis(extractClientDeviceInfo(req), updatedUser),
@@ -1070,23 +1146,14 @@ export function createAuthRouter(): express.Router {
         return;
       }
 
-      let sessionUser = user;
-      if (sessionUser.status === 'pending') {
-        sessionUser = await updateExistingUser(sessionUser, {
-          ...sessionUser,
-          status: 'approved',
-          updatedAt: new Date().toISOString(),
-        });
-      } else if (sessionUser.status !== 'approved') {
-        await deleteSession(token);
+      const sessionUser = user;
+      if (sessionUser.status !== 'approved') {
+        await revokeAllUserSessionsRedis(sessionUser.email);
         clearSessionCookie(req, res);
         res.status(403).json({
           ok: false,
           status: sessionUser.status,
-          message:
-            sessionUser.status === 'suspended'
-              ? 'Your account has been suspended by the administrator.'
-              : 'Your account access was cancelled by the administrator.',
+          message: getBlockedStatusMessage(sessionUser.status),
         });
         return;
       }
@@ -1190,7 +1257,7 @@ export function createAuthRouter(): express.Router {
       });
 
       if (nextEmail !== user.email && req.authToken) {
-        await getRedis().set(`session:${req.authToken}`, nextEmail, {ex: SESSION_TTL_SECONDS});
+        await reindexSessionEmail(req.authToken, user.email, nextEmail);
       }
 
       res.json({user: toPublicUser(updated)});
@@ -1237,9 +1304,7 @@ export function createAuthRouter(): express.Router {
           updatedAt: new Date().toISOString(),
         });
 
-        if (req.authToken) {
-          await deleteSession(req.authToken);
-        }
+        await revokeAllUserSessionsRedis(updatedUser.email);
         const {token, expiresAt} = await createSession(updatedUser.email);
         setSessionCookie(req, res, token);
 
@@ -1779,7 +1844,10 @@ export function createAuthRouter(): express.Router {
       const password = typeof body.password === 'string' ? body.password : '';
       const role: UserRole = body.role === 'admin' ? 'admin' : 'user';
       const status: UserStatus =
-        body.status === 'pending' || body.status === 'rejected' || body.status === 'suspended'
+        body.status === 'pending' ||
+        body.status === 'rejected' ||
+        body.status === 'suspended' ||
+        body.status === 'disabled'
           ? body.status
           : 'approved';
 
@@ -1857,7 +1925,12 @@ export function createAuthRouter(): express.Router {
           let nextTrialExpiresAt = u.trialExpiresAt;
           let nextPaymentRequested = u.subscriptionPaymentRequested;
 
-          if (u.status === 'pending' || u.status === 'suspended' || u.status === 'rejected') {
+          if (
+            u.status === 'pending' ||
+            u.status === 'suspended' ||
+            u.status === 'rejected' ||
+            u.status === 'disabled'
+          ) {
             nextStatus = 'approved';
             restoredStatusCount += 1;
             changed = true;
@@ -1957,7 +2030,8 @@ export function createAuthRouter(): express.Router {
           body.status === 'pending' ||
           body.status === 'approved' ||
           body.status === 'rejected' ||
-          body.status === 'suspended'
+          body.status === 'suspended' ||
+          body.status === 'disabled'
             ? body.status
             : target.status;
 
@@ -2085,6 +2159,10 @@ export function createAuthRouter(): express.Router {
           updatedAt: now,
         });
 
+        if (nextStatus !== 'approved' || nextEmail !== target.email) {
+          await revokeAllUserSessionsRedis(target.email);
+        }
+
         res.json({user: toPublicUser(updated)});
       } catch (err) {
         next(err);
@@ -2125,6 +2203,7 @@ export function createAuthRouter(): express.Router {
           updatedAt: new Date().toISOString(),
         });
 
+        await revokeAllUserSessionsRedis(updated.email);
         res.json({
           ok: true,
           message: `Password reset for ${updated.email}.`,

@@ -6,6 +6,7 @@ import {
   jsonResponse,
   optionsResponse,
   requireWorkerUser,
+  verifyWorkerMutationOrigin,
 } from './_d1.ts';
 
 interface D1ScanRow {
@@ -28,18 +29,18 @@ interface D1ScanRow {
 
 export async function handleScansRequest(request: Request, env: WorkerEnv): Promise<Response> {
   if (request.method === 'OPTIONS') {
-    return optionsResponse(request);
+    return optionsResponse(request, env);
   }
 
   const db = env.DB;
   if (!db) {
-    return jsonResponse(request, {ok: false, message: 'D1 binding DB is not configured.'}, 500);
+    return jsonResponse(request, {ok: false, message: 'D1 binding DB is not configured.'}, 500, undefined, env);
   }
   await ensureD1Schema(db);
 
   const authUser = await requireWorkerUser(db, request);
   if (!authUser) {
-    return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+    return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
   }
 
   if (request.method === 'GET') {
@@ -80,10 +81,13 @@ export async function handleScansRequest(request: Request, env: WorkerEnv): Prom
     return jsonResponse(request, {
       ok: true,
       scans: results || [],
-    });
+    }, 200, undefined, env);
   }
 
   if (request.method === 'POST') {
+    if (!verifyWorkerMutationOrigin(request, env)) {
+      return jsonResponse(request, {ok: false, message: 'Cross-origin request rejected.'}, 403, undefined, env);
+    }
     const body = (await request.json().catch(() => ({}))) as {
       barcode?: string;
       itemCode?: string;
@@ -151,13 +155,15 @@ export async function handleScansRequest(request: Request, env: WorkerEnv): Prom
         request,
         {ok: false, message: 'barcode and productName are required to record a scan.'},
         400,
+        undefined,
+        env,
       );
     }
 
     const id = crypto.randomUUID();
     const nowIso = new Date().toISOString();
 
-    await db
+    const insertRes = await db
       .prepare(
         `INSERT INTO scans (
           id, barcode, item_code, product_name, price, store,
@@ -183,6 +189,9 @@ export async function handleScansRequest(request: Request, env: WorkerEnv): Prom
         nowIso,
       )
       .run();
+    if (insertRes.success === false) {
+      return jsonResponse(request, {ok: false, message: 'Failed to save scan to database.'}, 500, undefined, env);
+    }
 
     // Keep products & prices synced in D1 whenever a scanned product is saved
     if (itemCode) {
@@ -216,10 +225,10 @@ export async function handleScansRequest(request: Request, env: WorkerEnv): Prom
     }
 
     const saved = await db.prepare('SELECT * FROM scans WHERE id = ?').bind(id).first<D1ScanRow>();
-    return jsonResponse(request, {ok: true, scan: saved}, 201);
+    return jsonResponse(request, {ok: true, scan: saved}, 201, undefined, env);
   }
 
-  return jsonResponse(request, {ok: false, message: 'Method not allowed.'}, 405);
+  return jsonResponse(request, {ok: false, message: 'Method not allowed.'}, 405, undefined, env);
 }
 
 export async function onRequest(context: PagesFunctionContext): Promise<Response> {

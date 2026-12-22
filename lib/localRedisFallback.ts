@@ -69,7 +69,11 @@ export class FileBackedRedis {
     }, 50);
   }
 
-  public flushSync(): void {
+  public flushSync(): boolean {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     try {
       const dir = path.dirname(this.storePath);
       if (!fs.existsSync(dir)) {
@@ -89,8 +93,19 @@ export class FileBackedRedis {
       const tmp = `${this.storePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(out), 'utf8');
       fs.renameSync(tmp, this.storePath);
-    } catch {
-      // Ignore transient disk flush error
+      return true;
+    } catch (err) {
+      console.error(`[FileBackedRedis] Failed to persist store to ${this.storePath}:`, err);
+      return false;
+    }
+  }
+
+  public flushSyncOrThrow(): void {
+    const ok = this.flushSync();
+    if (!ok) {
+      throw new Error(
+        `Failed to persist database changes to disk (${this.storePath}). Check filesystem permissions or configure a persistent database.`,
+      );
     }
   }
 

@@ -378,23 +378,39 @@ export function hashPassword(password: string): string {
 
 export function verifyPassword(password: string, storedHash: string): boolean {
   const parts = storedHash.split(':');
-  if (parts.length !== 2) {
-    return false;
-  }
-  const [salt, expectedHex] = parts;
-  if (!salt || !expectedHex) {
-    return false;
-  }
-  try {
-    const derived = crypto.scryptSync(password, salt, 64);
-    const expected = Buffer.from(expectedHex, 'hex');
-    if (derived.length !== expected.length) {
+  if (parts.length === 2) {
+    const [salt, expectedHex] = parts;
+    if (!salt || !expectedHex || !/^[0-9a-f]+$/i.test(expectedHex)) {
       return false;
     }
-    return crypto.timingSafeEqual(derived, expected);
-  } catch {
-    return false;
+    try {
+      const derived = crypto.scryptSync(password, salt, 64);
+      const expected = Buffer.from(expectedHex, 'hex');
+      if (derived.length !== expected.length) {
+        return false;
+      }
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
   }
+  if (parts.length === 3 && parts[0] === 'pbkdf2') {
+    const [, saltHex, expectedHex] = parts;
+    if (!saltHex || !expectedHex || !/^[0-9a-f]+$/i.test(expectedHex)) {
+      return false;
+    }
+    try {
+      const derived = crypto.pbkdf2Sync(password, saltHex, 100_000, 32, 'sha256');
+      const expected = Buffer.from(expectedHex, 'hex');
+      if (derived.length !== expected.length) {
+        return false;
+      }
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function normalizeEmail(raw: string): string {
@@ -454,7 +470,10 @@ function hydrateUserRecord(raw: Record<string, unknown> | null): RedisUserRecord
   );
   const role: UserRole = raw.role === 'admin' ? 'admin' : 'user';
   const status: UserStatus =
-    raw.status === 'pending' || raw.status === 'rejected' || raw.status === 'suspended'
+    raw.status === 'pending' ||
+    raw.status === 'rejected' ||
+    raw.status === 'suspended' ||
+    raw.status === 'disabled'
       ? raw.status
       : 'approved';
   const createdAt = asString(raw.createdAt, new Date().toISOString());
@@ -763,6 +782,19 @@ export async function listAllUsers(): Promise<RedisUserRecord[]> {
   return users;
 }
 
+function flushLocalAuthStore(throwOnFailure = true): void {
+  const fallback = getLocalRedisFallback();
+  if (!isUpstashConfigured() || Date.now() < upstashCooldownUntil) {
+    if (throwOnFailure) {
+      fallback.flushSyncOrThrow();
+    } else {
+      fallback.flushSync();
+    }
+    return;
+  }
+  fallback.flushSync();
+}
+
 export async function saveNewUser(user: RedisUserRecord): Promise<RedisUserRecord> {
   const redis = getRedis();
   const normEmail = normalizeEmail(user.email);
@@ -784,6 +816,7 @@ export async function saveNewUser(user: RedisUserRecord): Promise<RedisUserRecor
     pipeline.sadd('branches:set', cleanRecord.storeBranch);
   }
   await pipeline.exec();
+  flushLocalAuthStore(true);
   return cleanRecord;
 }
 
@@ -820,6 +853,7 @@ export async function updateExistingUser(
     pipeline.sadd('branches:set', cleanRecord.storeBranch);
   }
   await pipeline.exec();
+  flushLocalAuthStore(true);
   return cleanRecord;
 }
 
@@ -827,6 +861,7 @@ export async function deleteUserRecord(target: RedisUserRecord): Promise<void> {
   const redis = getRedis();
   const normEmail = normalizeEmail(target.email);
   const normUsername = normalizeUsername(target.username);
+  await revokeAllUserSessionsRedis(normEmail);
   const pipeline = redis.pipeline();
   pipeline.del(`user:${normEmail}`);
   pipeline.srem('users:emails', normEmail);
@@ -835,6 +870,7 @@ export async function deleteUserRecord(target: RedisUserRecord): Promise<void> {
     pipeline.del(`user:username:${normUsername}`);
   }
   await pipeline.exec();
+  flushLocalAuthStore(true);
 }
 
 // --- Sessions in Redis (session:{token} -> email, TTL 7 days) ---
@@ -843,14 +879,24 @@ export async function createSession(email: string): Promise<{token: string; expi
   const normEmail = normalizeEmail(email);
   const token = crypto.randomBytes(32).toString('hex');
   const key = `session:${token}`;
-  await getRedis().set(key, normEmail, {ex: SESSION_TTL_SECONDS});
+  const setKey = `user:sessions:${normEmail}`;
+  const redis = getRedis();
+  const pipeline = redis.pipeline();
+  pipeline.set(key, normEmail, {ex: SESSION_TTL_SECONDS});
+  pipeline.sadd(setKey, token);
+  pipeline.expire(setKey, SESSION_TTL_SECONDS * 2);
+  await pipeline.exec();
   if (isUpstashConfigured()) {
     try {
-      await getLocalRedisFallback().set(key, normEmail, {ex: SESSION_TTL_SECONDS});
+      const fb = getLocalRedisFallback();
+      await fb.set(key, normEmail, {ex: SESSION_TTL_SECONDS});
+      await fb.sadd(setKey, token);
+      await fb.expire(setKey, SESSION_TTL_SECONDS * 2);
     } catch {
       // Non-fatal fallback mirror failure
     }
   }
+  flushLocalAuthStore(true);
   return {
     token,
     expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
@@ -890,20 +936,126 @@ export async function refreshSession(token: string): Promise<void> {
       // Non-fatal fallback mirror failure
     }
   }
+  flushLocalAuthStore(false);
 }
 
 export async function deleteSession(token: string): Promise<void> {
   const cleanToken = token.trim();
   if (!cleanToken) return;
   const key = `session:${cleanToken}`;
+  const email = await getSessionEmail(cleanToken).catch(() => null);
   await getRedis().del(key);
+  if (email) {
+    await getRedis().srem(`user:sessions:${email}`, cleanToken).catch(() => {});
+  }
   if (isUpstashConfigured()) {
     try {
-      await getLocalRedisFallback().del(key);
+      const fb = getLocalRedisFallback();
+      await fb.del(key);
+      if (email) await fb.srem(`user:sessions:${email}`, cleanToken);
     } catch {
       // Non-fatal fallback mirror failure
     }
   }
+  flushLocalAuthStore(true);
+}
+
+export async function revokeAllUserSessionsRedis(
+  email: string,
+  exceptToken?: string,
+): Promise<void> {
+  const normEmail = normalizeEmail(email);
+  if (!normEmail) return;
+  const setKey = `user:sessions:${normEmail}`;
+  const redis = getRedis();
+  const fb = getLocalRedisFallback();
+  const tokens = new Set<string>();
+
+  try {
+    const remoteTokens = await redis.smembers(setKey);
+    if (Array.isArray(remoteTokens)) {
+      for (const t of remoteTokens) {
+        if (t) tokens.add(String(t));
+      }
+    }
+  } catch {
+    // Ignore read failure on primary set
+  }
+
+  if (isUpstashConfigured()) {
+    try {
+      const fbTokens = await fb.smembers(setKey);
+      if (Array.isArray(fbTokens)) {
+        for (const t of fbTokens) {
+          if (t) tokens.add(String(t));
+        }
+      }
+    } catch {
+      // Non-fatal fallback read failure
+    }
+  }
+
+  const keepToken = exceptToken?.trim() || '';
+  const toDelete = Array.from(tokens).filter((t) => t !== keepToken);
+  if (toDelete.length > 0) {
+    const pipe = redis.pipeline();
+    for (const t of toDelete) {
+      pipe.del(`session:${t}`);
+      pipe.srem(setKey, t);
+    }
+    await pipe.exec();
+    if (isUpstashConfigured()) {
+      try {
+        for (const t of toDelete) {
+          await fb.del(`session:${t}`);
+          await fb.srem(setKey, t);
+        }
+      } catch {
+        // Non-fatal fallback mirror failure
+      }
+    }
+  }
+  if (!keepToken) {
+    await redis.del(setKey).catch(() => {});
+    if (isUpstashConfigured()) {
+      await fb.del(setKey).catch(() => {});
+    }
+  }
+  flushLocalAuthStore(true);
+}
+
+export async function reindexSessionEmail(
+  token: string,
+  oldEmail: string,
+  newEmail: string,
+): Promise<void> {
+  const cleanToken = token.trim();
+  const prev = normalizeEmail(oldEmail);
+  const next = normalizeEmail(newEmail);
+  if (!cleanToken || !next) return;
+  const redis = getRedis();
+  const pipe = redis.pipeline();
+  pipe.set(`session:${cleanToken}`, next, {ex: SESSION_TTL_SECONDS});
+  if (prev && prev !== next) {
+    pipe.srem(`user:sessions:${prev}`, cleanToken);
+  }
+  pipe.sadd(`user:sessions:${next}`, cleanToken);
+  pipe.expire(`user:sessions:${next}`, SESSION_TTL_SECONDS * 2);
+  await pipe.exec();
+  if (isUpstashConfigured()) {
+    try {
+      const fb = getLocalRedisFallback();
+      await fb.set(`session:${cleanToken}`, next, {ex: SESSION_TTL_SECONDS});
+      if (prev && prev !== next) {
+        await fb.srem(`user:sessions:${prev}`, cleanToken);
+      }
+      await fb.sadd(`user:sessions:${next}`, cleanToken);
+      await fb.expire(`user:sessions:${next}`, SESSION_TTL_SECONDS * 2);
+    } catch {
+      // Non-fatal fallback mirror failure
+    }
+  }
+  flushLocalAuthStore(true);
 }
 
 // --- App Data Collections in Redis (Hash + List of IDs) ---
@@ -1716,6 +1868,11 @@ export async function checkRedisRateLimit(
     await redis.expire(key, windowSeconds);
   }
   return count <= maxRequests;
+}
+
+export async function clearRedisRateLimit(scope: string, identifier: string): Promise<void> {
+  const safeKey = identifier.replace(/[^a-zA-Z0-9.:_-]/g, '_').slice(0, 64) || 'unknown';
+  await getRedis().del(`ratelimit:${scope}:${safeKey}`).catch(() => {});
 }
 
 // --- Stock Receipts & Expiry Records in Redis (Store-wise & Department-wise) ---

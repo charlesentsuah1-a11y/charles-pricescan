@@ -5,6 +5,7 @@ import {
   jsonResponse,
   optionsResponse,
   requireWorkerUser,
+  verifyWorkerMutationOrigin,
 } from './_d1.ts';
 
 interface D1ProductRow {
@@ -23,12 +24,12 @@ interface D1ProductRow {
 
 export async function handleProductsRequest(request: Request, env: WorkerEnv): Promise<Response> {
   if (request.method === 'OPTIONS') {
-    return optionsResponse(request);
+    return optionsResponse(request, env);
   }
 
   const db = env.DB;
   if (!db) {
-    return jsonResponse(request, {ok: false, message: 'D1 binding DB is not configured.'}, 500);
+    return jsonResponse(request, {ok: false, message: 'D1 binding DB is not configured.'}, 500, undefined, env);
   }
   await ensureD1Schema(db);
 
@@ -50,7 +51,7 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
         )
         .bind(code, code, `%${code}%`)
         .first<D1ProductRow>();
-      return jsonResponse(request, {ok: true, product: row ?? null});
+      return jsonResponse(request, {ok: true, product: row ?? null}, 200, undefined, env);
     }
 
     if (q && department) {
@@ -63,7 +64,7 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
         )
         .bind(department, pattern, pattern, pattern, limit)
         .all<D1ProductRow>();
-      return jsonResponse(request, {ok: true, products: results || []});
+      return jsonResponse(request, {ok: true, products: results || []}, 200, undefined, env);
     }
 
     if (q) {
@@ -76,7 +77,7 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
         )
         .bind(pattern, pattern, pattern, limit)
         .all<D1ProductRow>();
-      return jsonResponse(request, {ok: true, products: results || []});
+      return jsonResponse(request, {ok: true, products: results || []}, 200, undefined, env);
     }
 
     if (department) {
@@ -84,20 +85,23 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
         .prepare('SELECT * FROM products WHERE department = ? ORDER BY updated_at DESC LIMIT ?')
         .bind(department, limit)
         .all<D1ProductRow>();
-      return jsonResponse(request, {ok: true, products: results || []});
+      return jsonResponse(request, {ok: true, products: results || []}, 200, undefined, env);
     }
 
     const {results} = await db
       .prepare('SELECT * FROM products ORDER BY updated_at DESC LIMIT ?')
       .bind(limit)
       .all<D1ProductRow>();
-    return jsonResponse(request, {ok: true, products: results || []});
+    return jsonResponse(request, {ok: true, products: results || []}, 200, undefined, env);
   }
 
   if (request.method === 'POST') {
+    if (!verifyWorkerMutationOrigin(request, env)) {
+      return jsonResponse(request, {ok: false, message: 'Cross-origin request rejected.'}, 403, undefined, env);
+    }
     const authUser = await requireWorkerUser(db, request);
     if (!authUser) {
-      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401);
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
     }
     const body = (await request.json().catch(() => ({}))) as {
       itemCode?: string;
@@ -139,6 +143,8 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
         request,
         {ok: false, message: 'itemCode and itemName are required.'},
         400,
+        undefined,
+        env,
       );
     }
 
@@ -148,7 +154,7 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
     const storeBranch = String(body.storeBranch || body.store_branch || '').trim() || 'Demaadi';
     const packSize = (body.packSize || body.pack_size || '').trim() || null;
 
-    await db
+    const upsertRes = await db
       .prepare(
         `INSERT INTO products (
           id, item_code, barcode, barcodes_json, item_name, department,
@@ -178,32 +184,41 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
         nowIso,
       )
       .run();
+    if (upsertRes.success === false) {
+      return jsonResponse(request, {ok: false, message: 'Failed to save product to database.'}, 500, undefined, env);
+    }
 
     const saved = await db
       .prepare('SELECT * FROM products WHERE item_code = ?')
       .bind(itemCode)
       .first<D1ProductRow>();
-    return jsonResponse(request, {ok: true, product: saved}, 201);
+    return jsonResponse(request, {ok: true, product: saved}, 201, undefined, env);
   }
 
   if (request.method === 'DELETE') {
+    if (!verifyWorkerMutationOrigin(request, env)) {
+      return jsonResponse(request, {ok: false, message: 'Cross-origin request rejected.'}, 403, undefined, env);
+    }
     const authUser = await requireWorkerUser(db, request);
-    if (!authUser || authUser.role !== 'admin') {
-      return jsonResponse(request, {ok: false, message: 'Administrator access required.'}, 403);
+    if (!authUser) {
+      return jsonResponse(request, {ok: false, message: 'Authentication required.'}, 401, undefined, env);
+    }
+    if (authUser.role !== 'admin') {
+      return jsonResponse(request, {ok: false, message: 'Administrator access required.'}, 403, undefined, env);
     }
     const url = new URL(request.url);
     const idOrCode = (url.searchParams.get('id') || url.searchParams.get('itemCode') || '').trim();
     if (!idOrCode) {
-      return jsonResponse(request, {ok: false, message: 'id or itemCode is required.'}, 400);
+      return jsonResponse(request, {ok: false, message: 'id or itemCode is required.'}, 400, undefined, env);
     }
     await db
       .prepare('DELETE FROM products WHERE id = ? OR upper(item_code) = ?')
       .bind(idOrCode, idOrCode.toUpperCase())
       .run();
-    return jsonResponse(request, {ok: true, deleted: idOrCode});
+    return jsonResponse(request, {ok: true, deleted: idOrCode}, 200, undefined, env);
   }
 
-  return jsonResponse(request, {ok: false, message: 'Method not allowed.'}, 405);
+  return jsonResponse(request, {ok: false, message: 'Method not allowed.'}, 405, undefined, env);
 }
 
 export async function onRequest(context: PagesFunctionContext): Promise<Response> {
