@@ -386,6 +386,7 @@ export interface StockReceiptRecord {
   itemName: string;
   barcode?: string;
   department: string;
+  departmentArea?: string;
   cartons?: number;
   quantity: number;
   receivedDate: string;
@@ -401,6 +402,7 @@ export interface StockReceiptRecord {
 export interface StockReceiptDraft {
   id: string;
   department: string;
+  departmentArea?: string;
   receivedDate: string;
   itemCode: string;
   itemName: string;

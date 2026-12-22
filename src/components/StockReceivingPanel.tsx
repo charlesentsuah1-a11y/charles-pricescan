@@ -36,6 +36,14 @@ import {
   saveStockReceiptDrafts,
   searchLocalItems,
 } from '../db/catalogDb.ts';
+import {
+  ALL_DEMAADI_DEPARTMENT_AREAS,
+  DEMAADI_CSV_DEPARTMENT_AREAS,
+  DEMAADI_CSV_DEPARTMENTS,
+  getDemaadiItemAreaInfo,
+  getDepartmentForArea,
+  loadDemaadiItemAreaIndex,
+} from '../constants/csvDepartments.ts';
 import type {
   AuthUser,
   CatalogItem,
@@ -105,10 +113,12 @@ export function StockReceivingPanel({
   const hasStoreAssigned = Boolean(effectiveStoreBranch);
 
   const [subView, setSubView] = useState<ReceivingSubView>('entry');
-  const [departments, setDepartments] = useState<string[]>([]);
+  const [departments, setDepartments] = useState<string[]>(() => [...DEMAADI_CSV_DEPARTMENTS]);
   const [selectedDepartment, setSelectedDepartment] = useState<string>(() =>
     loadReceivingSessionDepartment(user.id, effectiveStoreBranch),
   );
+  const [selectedDepartmentArea, setSelectedDepartmentArea] = useState<string>('');
+  const [areaIndexVersion, setAreaIndexVersion] = useState(0);
 
   const [codeInput, setCodeInput] = useState('');
   const [isScanning, setIsScanning] = useState(false);
@@ -162,6 +172,36 @@ export function StockReceivingPanel({
     saveReceivingSessionDepartment(user.id, effectiveStoreBranch, selectedDepartment);
   }, [user.id, effectiveStoreBranch, selectedDepartment]);
 
+  useEffect(() => {
+    let active = true;
+    void loadDemaadiItemAreaIndex().then((loaded) => {
+      if (loaded && active) {
+        setAreaIndexVersion((v) => v + 1);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const departmentAreaOptions = useMemo(() => {
+    if (selectedDepartment.trim()) {
+      const matchedDept = DEMAADI_CSV_DEPARTMENTS.find(
+        (d) => d.toLowerCase() === selectedDepartment.trim().toLowerCase(),
+      );
+      if (matchedDept && DEMAADI_CSV_DEPARTMENT_AREAS[matchedDept]) {
+        return [...DEMAADI_CSV_DEPARTMENT_AREAS[matchedDept]];
+      }
+    }
+    return [...ALL_DEMAADI_DEPARTMENT_AREAS];
+  }, [selectedDepartment]);
+
+  const resolvedSelectedItemArea = useMemo(() => {
+    void areaIndexVersion;
+    if (!selectedItem) return null;
+    return getDemaadiItemAreaInfo(selectedItem.itemCode, selectedItem.department);
+  }, [selectedItem, areaIndexVersion]);
+
   const refreshStoreReceipts = useCallback(async () => {
     try {
       const [localDepts, res] = await Promise.all([
@@ -172,9 +212,14 @@ export function StockReceivingPanel({
           isAdmin,
         }),
       ]);
-      const combinedDepts = Array.from(new Set([...localDepts, ...res.departments])).sort((a, b) =>
-        a.localeCompare(b),
-      );
+      const mappedSet = new Set<string>(DEMAADI_CSV_DEPARTMENTS);
+      for (const raw of [...localDepts, ...res.departments]) {
+        const clean = (raw || '').trim();
+        if (!clean) continue;
+        const parent = getDepartmentForArea(clean);
+        mappedSet.add(parent || clean);
+      }
+      const combinedDepts = Array.from(mappedSet).sort((a, b) => a.localeCompare(b));
       setDepartments(combinedDepts);
       setStoreReceipts(res.receipts);
       setPendingOfflineCount(res.pendingCount);
@@ -274,6 +319,10 @@ export function StockReceivingPanel({
 
         if (res.status === 'found' && res.item) {
           setSelectedItem(res.item);
+          const areaInfo = getDemaadiItemAreaInfo(res.item.itemCode, res.item.department);
+          if (areaInfo?.departmentArea) {
+            setSelectedDepartmentArea(areaInfo.departmentArea);
+          }
           const itemBc =
             normalized !== res.item.itemCode.trim().toUpperCase()
               ? normalized
@@ -462,6 +511,11 @@ export function StockReceivingPanel({
     const barcodeValue =
       scannedBarcode || selectedItem.barcode || selectedItem.barcodes?.[0] || undefined;
 
+    const resolvedArea =
+      selectedDepartmentArea ||
+      getDemaadiItemAreaInfo(selectedItem.itemCode, selectedItem.department)?.departmentArea ||
+      undefined;
+
     if (editingDraftId) {
       setDrafts((prev) =>
         prev.map((d) =>
@@ -469,6 +523,7 @@ export function StockReceivingPanel({
             ? {
                 ...d,
                 department: selectedDepartment,
+                departmentArea: resolvedArea,
                 receivedDate: valid.effectiveDate,
                 itemCode: selectedItem.itemCode,
                 itemName: selectedItem.itemName || selectedItem.itemCode,
@@ -488,6 +543,7 @@ export function StockReceivingPanel({
       const nextDraft: StockReceiptDraft = {
         id: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         department: selectedDepartment,
+        departmentArea: resolvedArea,
         receivedDate: valid.effectiveDate,
         itemCode: selectedItem.itemCode,
         itemName: selectedItem.itemName || selectedItem.itemCode,
@@ -513,6 +569,11 @@ export function StockReceivingPanel({
     setSaveError(null);
     setSaveSuccess(null);
     setSelectedDepartment(draft.department);
+    setSelectedDepartmentArea(
+      draft.departmentArea ||
+        getDemaadiItemAreaInfo(draft.itemCode, draft.department)?.departmentArea ||
+        '',
+    );
     setSelectedItem({
       itemCode: draft.itemCode,
       itemName: draft.itemName,
@@ -562,6 +623,10 @@ export function StockReceivingPanel({
           itemName: draft.itemName,
           barcode: draft.barcode,
           department: draft.department,
+          departmentArea:
+            draft.departmentArea ||
+            getDemaadiItemAreaInfo(draft.itemCode, draft.department)?.departmentArea ||
+            undefined,
           cartons: draft.cartons,
           quantity: draft.qty ?? draft.cartons,
           receivedDate: draft.receivedDate,
@@ -626,6 +691,10 @@ export function StockReceivingPanel({
               itemName: draft.itemName,
               barcode: draft.barcode,
               department: draft.department,
+              departmentArea:
+                draft.departmentArea ||
+                getDemaadiItemAreaInfo(draft.itemCode, draft.department)?.departmentArea ||
+                undefined,
               cartons: draft.cartons,
               quantity: draft.qty ?? draft.cartons,
               receivedDate: draft.receivedDate,
@@ -695,6 +764,11 @@ export function StockReceivingPanel({
           itemName: selectedItem.itemName || selectedItem.itemCode,
           barcode: barcodeValue,
           department: selectedDepartment,
+          departmentArea:
+            selectedDepartmentArea ||
+            getDemaadiItemAreaInfo(selectedItem.itemCode, selectedItem.department)
+              ?.departmentArea ||
+            undefined,
           cartons: valid.cartons,
           quantity: valid.qty,
           receivedDate: valid.effectiveDate,
@@ -923,39 +997,95 @@ export function StockReceivingPanel({
               </div>
             </div>
 
-            {/* Department Selector — set once for all receiving & expiry entries */}
-            <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                <label
-                  htmlFor="receiving-department"
-                  style={scaledStyle(0.75)}
-                  className="shrink-0 text-[11px] font-bold text-slate-600 sm:text-xs"
-                >
-                  Dept:
-                </label>
-                <select
-                  ref={deptSelectRef}
-                  id="receiving-department"
-                  value={selectedDepartment}
-                  disabled={!hasStoreAssigned || isDepartmentLockedByDrafts}
-                  onChange={(e) => {
-                    setSelectedDepartment(e.target.value);
-                    setSaveError(null);
-                  }}
-                  style={scaledStyle(0.75)}
-                  className={`min-h-8 min-w-0 flex-1 rounded-xl border px-2 py-1 text-xs font-bold focus:outline-none ${
-                    !selectedDepartment
-                      ? 'border-[#C8161D] bg-[#FFF5F5] text-[#C8161D]'
-                      : 'border-slate-200 bg-slate-50 text-slate-900 focus:border-[#C8161D] focus:bg-white'
-                  } disabled:opacity-75`}
-                >
-                  <option value="">-- Select Department --</option>
-                  {departments.map((dept) => (
-                    <option key={dept} value={dept}>
-                      {dept}
+            {/* Department & Department Area Selectors — derived from Demaadi_110f6dfa.csv */}
+            <div className="flex flex-col gap-1.5">
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <label
+                    htmlFor="receiving-department"
+                    style={scaledStyle(0.75)}
+                    className="shrink-0 text-[11px] font-bold text-slate-600 sm:text-xs"
+                  >
+                    Dept:
+                  </label>
+                  <select
+                    ref={deptSelectRef}
+                    id="receiving-department"
+                    value={selectedDepartment}
+                    disabled={!hasStoreAssigned || isDepartmentLockedByDrafts}
+                    onChange={(e) => {
+                      const nextDept = e.target.value;
+                      setSelectedDepartment(nextDept);
+                      if (nextDept && selectedDepartmentArea) {
+                        const matched = DEMAADI_CSV_DEPARTMENTS.find(
+                          (d) => d.toLowerCase() === nextDept.toLowerCase(),
+                        );
+                        const allowed = matched ? DEMAADI_CSV_DEPARTMENT_AREAS[matched] || [] : [];
+                        if (
+                          allowed.length > 0 &&
+                          !allowed.some(
+                            (a) => a.toLowerCase() === selectedDepartmentArea.toLowerCase(),
+                          )
+                        ) {
+                          setSelectedDepartmentArea('');
+                        }
+                      } else if (!nextDept) {
+                        setSelectedDepartmentArea('');
+                      }
+                      setSaveError(null);
+                    }}
+                    style={scaledStyle(0.75)}
+                    className={`min-h-8 min-w-0 flex-1 rounded-xl border px-2 py-1 text-xs font-bold focus:outline-none ${
+                      !selectedDepartment
+                        ? 'border-[#C8161D] bg-[#FFF5F5] text-[#C8161D]'
+                        : 'border-slate-200 bg-slate-50 text-slate-900 focus:border-[#C8161D] focus:bg-white'
+                    } disabled:opacity-75`}
+                  >
+                    <option value="">-- Select Department --</option>
+                    {departments.map((dept) => (
+                      <option key={dept} value={dept}>
+                        {dept}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <label
+                    htmlFor="receiving-department-area"
+                    style={scaledStyle(0.75)}
+                    className="shrink-0 text-[11px] font-bold text-slate-600 sm:text-xs"
+                  >
+                    Area:
+                  </label>
+                  <select
+                    id="receiving-department-area"
+                    value={selectedDepartmentArea}
+                    disabled={!hasStoreAssigned}
+                    onChange={(e) => {
+                      const nextArea = e.target.value;
+                      setSelectedDepartmentArea(nextArea);
+                      if (nextArea && !selectedDepartment && !isDepartmentLockedByDrafts) {
+                        const parentDept = getDepartmentForArea(nextArea);
+                        if (parentDept) {
+                          setSelectedDepartment(parentDept);
+                        }
+                      }
+                      setSaveError(null);
+                    }}
+                    style={scaledStyle(0.75)}
+                    className="min-h-8 min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-semibold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none disabled:opacity-75"
+                  >
+                    <option value="">
+                      {selectedDepartment ? '-- All Areas in Dept --' : '-- Department Area --'}
                     </option>
-                  ))}
-                </select>
+                    {departmentAreaOptions.map((area) => (
+                      <option key={area} value={area}>
+                        {area}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               {/* Sub-view Tabs: Entry | Drafts | Store Log */}
@@ -1130,6 +1260,25 @@ export function StockReceivingPanel({
                                 Exp {draft.expiryDate}
                               </span>
                             </div>
+                            <div
+                              style={scaledStyle(0.64)}
+                              className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-semibold text-slate-500"
+                            >
+                              <span>Dept: {draft.department}</span>
+                              {(draft.departmentArea ||
+                                getDemaadiItemAreaInfo(draft.itemCode, draft.department)
+                                  ?.departmentArea) && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    Area:{' '}
+                                    {draft.departmentArea ||
+                                      getDemaadiItemAreaInfo(draft.itemCode, draft.department)
+                                        ?.departmentArea}
+                                  </span>
+                                </>
+                              )}
+                            </div>
                           </div>
                           <div className="flex flex-wrap shrink-0 items-center justify-end gap-1.5">
                             <button
@@ -1243,6 +1392,29 @@ export function StockReceivingPanel({
                               <span className="font-bold text-[#C8161D]">
                                 Exp {rec.expiryDate}
                               </span>
+                            </div>
+                            <div
+                              style={scaledStyle(0.64)}
+                              className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-semibold text-slate-500"
+                            >
+                              <span>
+                                Dept:{' '}
+                                {getDemaadiItemAreaInfo(rec.itemCode, rec.department)?.department ||
+                                  rec.department}
+                              </span>
+                              {(rec.departmentArea ||
+                                getDemaadiItemAreaInfo(rec.itemCode, rec.department)
+                                  ?.departmentArea) && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    Area:{' '}
+                                    {rec.departmentArea ||
+                                      getDemaadiItemAreaInfo(rec.itemCode, rec.department)
+                                        ?.departmentArea}
+                                  </span>
+                                </>
+                              )}
                             </div>
                           </div>
                           <span className="inline-flex shrink-0 items-center gap-1 self-end text-[10px] font-bold text-slate-500 whitespace-nowrap sm:self-center">
@@ -1400,6 +1572,14 @@ export function StockReceivingPanel({
                     <span>
                       Dept: <strong className="text-[#0B1220]">{selectedDepartment}</strong>
                     </span>
+                    {(selectedDepartmentArea || resolvedSelectedItemArea?.departmentArea) && (
+                      <span>
+                        Area:{' '}
+                        <strong className="text-[#0B1220]">
+                          {selectedDepartmentArea || resolvedSelectedItemArea?.departmentArea}
+                        </strong>
+                      </span>
+                    )}
                   </div>
                 </div>
 

@@ -1,5 +1,9 @@
 import {type FormEvent, useEffect, useState} from 'react';
 import {Barcode, Check, Plus, RotateCcw, Search, WifiOff, X} from 'lucide-react';
+import {
+  getDemaadiItemAreaInfo,
+  loadDemaadiItemAreaIndex,
+} from '../constants/csvDepartments.ts';
 import {searchLocalItems} from '../db/catalogDb.ts';
 import type {CatalogItem, LookupResponse} from '../types/catalog.ts';
 import {scaledClampStyle} from '../utils/textScale.ts';
@@ -70,6 +74,32 @@ export function PriceDisplayCard({
   const [assignSearching, setAssignSearching] = useState(false);
   const [assignBusyCode, setAssignBusyCode] = useState<string | null>(null);
   const [assignError, setAssignError] = useState<string | null>(null);
+  const [areaIndexVersion, setAreaIndexVersion] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    void loadDemaadiItemAreaIndex().then((loaded) => {
+      if (loaded && active) {
+        setAreaIndexVersion((v) => v + 1);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const itemAreaInfo = item
+    ? (() => {
+        void areaIndexVersion;
+        return getDemaadiItemAreaInfo(item.itemCode, item.department);
+      })()
+    : null;
+  const displayedDepartment = itemAreaInfo?.department || item?.department || '—';
+  const displayedDepartmentArea =
+    itemAreaInfo?.departmentArea ||
+    (item?.department && item.department.trim().toLowerCase() !== displayedDepartment.toLowerCase()
+      ? item.department.trim()
+      : '—');
 
   useEffect(() => {
     setShowLinkInput(false);
@@ -717,6 +747,39 @@ export function PriceDisplayCard({
               className="truncate font-mono font-bold text-slate-800"
             >
               {item ? item.sales || '0' : '—'}
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-1.5 grid grid-cols-1 gap-x-3 gap-y-1 border-t border-slate-100 pt-1.5 sm:mt-2 sm:grid-cols-2 sm:pt-2">
+          <div className="min-w-0">
+            <p
+              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
+              className="font-semibold text-slate-400 uppercase"
+            >
+              Department
+            </p>
+            <p
+              style={scaledClampStyle(0.9, 2.7, 1.25, textScale, 1.2)}
+              className="truncate font-bold text-slate-800"
+              title={displayedDepartment}
+            >
+              {item ? displayedDepartment : '—'}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p
+              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
+              className="font-semibold text-slate-400 uppercase"
+            >
+              Department Area
+            </p>
+            <p
+              style={scaledClampStyle(0.9, 2.7, 1.25, textScale, 1.2)}
+              className="truncate font-bold text-slate-800"
+              title={displayedDepartmentArea}
+            >
+              {item ? displayedDepartmentArea : '—'}
             </p>
           </div>
         </div>

@@ -1,4 +1,8 @@
 import {
+  DEMAADI_CSV_DEPARTMENTS,
+  getDepartmentForArea,
+} from '../constants/csvDepartments.ts';
+import {
   DEFAULT_STORE_DEPARTMENTS,
   mergeDepartmentOptions,
   normalizeDepartmentLabel,
@@ -2485,12 +2489,14 @@ export async function getKnownCatalogDepartments(): Promise<string[]> {
         const depts: string[] = [];
         for (const item of items) {
           if (item && typeof item.department === 'string' && item.department.trim()) {
-            depts.push(item.department);
+            const raw = item.department.trim();
+            const parentDept = getDepartmentForArea(raw);
+            depts.push(parentDept || raw);
           }
         }
-        resolve(mergeDepartmentOptions(DEFAULT_STORE_DEPARTMENTS, depts));
+        resolve(mergeDepartmentOptions(DEMAADI_CSV_DEPARTMENTS, depts));
       };
-      req.onerror = () => resolve([...DEFAULT_STORE_DEPARTMENTS]);
+      req.onerror = () => resolve([...DEMAADI_CSV_DEPARTMENTS]);
     });
   } catch {
     return [...DEFAULT_STORE_DEPARTMENTS];
@@ -2720,6 +2726,7 @@ export async function saveStockReceipt(
     itemName: string;
     barcode?: string;
     department: string;
+    departmentArea?: string;
     cartons: number;
     quantity: number;
     receivedDate: string;
@@ -2731,6 +2738,7 @@ export async function saveStockReceipt(
   isOnline: boolean,
 ): Promise<{receipt: StockReceiptRecord; savedOffline: boolean}> {
   const cleanDepartment = normalizeDepartmentLabel(input.department);
+  const cleanDepartmentArea = input.departmentArea?.trim() || undefined;
   if (!cleanDepartment) {
     throw new Error('Select a department before saving stock receipts.');
   }
@@ -2746,6 +2754,7 @@ export async function saveStockReceipt(
           itemName: input.itemName,
           barcode: input.barcode,
           department: cleanDepartment,
+          departmentArea: cleanDepartmentArea,
           storeBranch: input.storeBranch,
           cartons: input.cartons,
           quantity: input.quantity,
@@ -2759,14 +2768,18 @@ export async function saveStockReceipt(
         message?: string;
       };
       if (res.ok && data.receipt) {
+        const mergedReceipt: StockReceiptRecord =
+          cleanDepartmentArea && !data.receipt.departmentArea
+            ? {...data.receipt, departmentArea: cleanDepartmentArea}
+            : data.receipt;
         const db = await openDatabase().catch(() => null);
         if (db) {
           const cached = (await getMeta<StockReceiptRecord[]>(db, META_CACHED_RECEIPTS)) ?? [];
-          await setMetaEntries(db, [[META_CACHED_RECEIPTS, [data.receipt, ...cached]]]).catch(
+          await setMetaEntries(db, [[META_CACHED_RECEIPTS, [mergedReceipt, ...cached]]]).catch(
             () => {},
           );
         }
-        return {receipt: data.receipt, savedOffline: false};
+        return {receipt: mergedReceipt, savedOffline: false};
       }
       if (res.status >= 400 && res.status < 500) {
         validationError = new Error(
@@ -2788,6 +2801,7 @@ export async function saveStockReceipt(
     itemName: input.itemName.trim() || normalizeCode(input.itemCode),
     barcode: input.barcode ? normalizeCode(input.barcode) : undefined,
     department: cleanDepartment,
+    departmentArea: cleanDepartmentArea,
     cartons: input.cartons,
     quantity: input.quantity,
     receivedDate: input.receivedDate,

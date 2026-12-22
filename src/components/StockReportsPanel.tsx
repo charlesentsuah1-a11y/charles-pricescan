@@ -335,6 +335,7 @@ export function StockReportsPanel({
   const [compareSummary, setCompareSummary] = useState<PriceComparisonRunSummary | null>(null);
   const [compareScope, setCompareScope] = useState<PriceComparisonScope>('all');
   const [compareDepts, setCompareDepts] = useState<string[]>([]);
+  const [compareAreas, setCompareAreas] = useState<string[]>([]);
   const [compareSearch, setCompareSearch] = useState('');
   const [compareSortBy, setCompareSortBy] = useState<PriceCompareSortBy>('diffDesc');
   const [catalogDepts, setCatalogDepts] = useState<string[]>([]);
@@ -980,17 +981,43 @@ export function StockReportsPanel({
   }, [compareRecords]);
 
   const compareDepartmentOptions = useMemo(() => {
-    const depts = [
-      ...compareRecords.map((r) => r.department || 'GENERAL'),
-      ...priceHistoryRecords.map((r) => r.department || 'GENERAL'),
-      ...promoHistoryRecords.map((r) => r.department || 'GENERAL'),
+    const deptSet = new Set<string>(DEMAADI_CSV_DEPARTMENTS);
+    const rawList = [
+      ...catalogDepts,
+      ...compareRecords.map((r) => r.department || ''),
+      ...priceHistoryRecords.map((r) => r.department || ''),
+      ...promoHistoryRecords.map((r) => r.department || ''),
     ];
-    return mergeDepartmentOptions(catalogDepts, depts);
+    for (const raw of rawList) {
+      const clean = (raw || '').trim();
+      if (!clean) continue;
+      const parent = getDepartmentForArea(clean);
+      deptSet.add(parent || clean);
+    }
+    return Array.from(deptSet).sort((a, b) => a.localeCompare(b));
   }, [catalogDepts, compareRecords, priceHistoryRecords, promoHistoryRecords]);
 
+  const compareAreaOptions = useMemo(() => {
+    const areaSet = new Set<string>();
+    if (compareDepts.length > 0) {
+      for (const d of compareDepts) {
+        const matchedKey = DEMAADI_CSV_DEPARTMENTS.find(
+          (name) => name.toLowerCase() === d.trim().toLowerCase(),
+        );
+        const areas = matchedKey ? DEMAADI_CSV_DEPARTMENT_AREAS[matchedKey] || [] : [];
+        for (const a of areas) areaSet.add(a);
+      }
+    } else {
+      for (const a of ALL_DEMAADI_DEPARTMENT_AREAS) areaSet.add(a);
+    }
+    return Array.from(areaSet).filter(Boolean).sort((a, b) => a.localeCompare(b));
+  }, [compareDepts]);
+
   const filteredPriceHistoryRows = useMemo(() => {
+    void areaIndexVersion;
     const q = compareSearch.trim().toUpperCase();
     const deptSet = new Set(compareDepts.map((d) => normalizeDepartmentLabel(d).toLowerCase()));
+    const areaSet = new Set(compareAreas.map((a) => a.trim().toLowerCase()));
 
     const filtered = priceHistoryRecords.filter((rec) => {
       const diff = computePriceDifference(rec.previousPrice, rec.newPrice);
@@ -1000,16 +1027,25 @@ export function StockReportsPanel({
       if (priceFromDate && rec.dateRecorded < priceFromDate) return false;
       if (priceToDate && rec.dateRecorded > priceToDate) return false;
       if (priceChangeFilter !== 'all' && resolvedChangeType !== priceChangeFilter) return false;
-      if (deptSet.size > 0) {
-        const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
-        if (!deptSet.has(recDept)) return false;
+      const deptInfo = getDemaadiItemAreaInfo(rec.itemCode, rec.department);
+      const resolvedDept = normalizeDepartmentLabel(
+        deptInfo?.department || rec.department || 'GENERAL',
+      ).toLowerCase();
+      const resolvedArea = (deptInfo?.departmentArea || rec.department || '').trim().toLowerCase();
+      if (deptSet.size > 0 && !deptSet.has(resolvedDept)) {
+        return false;
+      }
+      if (areaSet.size > 0 && !areaSet.has(resolvedArea)) {
+        return false;
       }
       if (q) {
         const hit =
           rec.itemCode.toUpperCase().includes(q) ||
           rec.itemName.toUpperCase().includes(q) ||
           (rec.barcode || '').toUpperCase().includes(q) ||
-          (rec.department || '').toUpperCase().includes(q);
+          (rec.department || '').toUpperCase().includes(q) ||
+          resolvedDept.toUpperCase().includes(q) ||
+          resolvedArea.toUpperCase().includes(q);
         if (!hit) return false;
       }
       return true;
@@ -1057,7 +1093,9 @@ export function StockReportsPanel({
     priceToDate,
     priceChangeFilter,
     compareDepts,
+    compareAreas,
     compareSearch,
+    areaIndexVersion,
     compareSortBy,
   ]);
 
@@ -1103,8 +1141,10 @@ export function StockReportsPanel({
   }, [promoHistoryRecords, historyDateFilter, promoFromDate, promoToDate, today]);
 
   const filteredPromoHistoryRows = useMemo(() => {
+    void areaIndexVersion;
     const q = compareSearch.trim().toUpperCase();
     const deptSet = new Set(compareDepts.map((d) => normalizeDepartmentLabel(d).toLowerCase()));
+    const areaSet = new Set(compareAreas.map((a) => a.trim().toLowerCase()));
 
     const filtered = promoHistoryRecords.filter((rec) => {
       if (historyDateFilter && rec.dateRecorded !== historyDateFilter) return false;
@@ -1125,16 +1165,25 @@ export function StockReportsPanel({
       }
 
       if (promoReasonFilter !== 'all' && rec.changeReason !== promoReasonFilter) return false;
-      if (deptSet.size > 0) {
-        const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
-        if (!deptSet.has(recDept)) return false;
+      const deptInfo = getDemaadiItemAreaInfo(rec.itemCode, rec.department);
+      const resolvedDept = normalizeDepartmentLabel(
+        deptInfo?.department || rec.department || 'GENERAL',
+      ).toLowerCase();
+      const resolvedArea = (deptInfo?.departmentArea || rec.department || '').trim().toLowerCase();
+      if (deptSet.size > 0 && !deptSet.has(resolvedDept)) {
+        return false;
+      }
+      if (areaSet.size > 0 && !areaSet.has(resolvedArea)) {
+        return false;
       }
       if (q) {
         const hit =
           rec.itemCode.toUpperCase().includes(q) ||
           rec.itemName.toUpperCase().includes(q) ||
           (rec.barcode || '').toUpperCase().includes(q) ||
-          (rec.department || '').toUpperCase().includes(q);
+          (rec.department || '').toUpperCase().includes(q) ||
+          resolvedDept.toUpperCase().includes(q) ||
+          resolvedArea.toUpperCase().includes(q);
         if (!hit) return false;
       }
       return true;
@@ -1186,30 +1235,43 @@ export function StockReportsPanel({
     promoStatusFilter,
     promoReasonFilter,
     compareDepts,
+    compareAreas,
     compareSearch,
     compareSortBy,
+    areaIndexVersion,
     today,
   ]);
 
   const activePriceReportRows = useMemo(() => {
+    void areaIndexVersion;
     const q = compareSearch.trim().toUpperCase();
     const deptSet = new Set(compareDepts.map((d) => normalizeDepartmentLabel(d).toLowerCase()));
+    const areaSet = new Set(compareAreas.map((a) => a.trim().toLowerCase()));
 
     const filtered = compareRecords.filter((rec) => {
       if (priceReportKind === 'price_change' && !rec.hasPriceChange) return false;
       if (priceReportKind === 'promo_change' && !rec.hasPromoChange) return false;
       if (priceReportKind === 'new_promo' && !rec.isNewPromo) return false;
       if (priceReportKind === 'ended_promo' && !rec.isEndedPromo) return false;
-      if (deptSet.size > 0) {
-        const recDept = normalizeDepartmentLabel(rec.department || 'GENERAL').toLowerCase();
-        if (!deptSet.has(recDept)) return false;
+      const deptInfo = getDemaadiItemAreaInfo(rec.itemCode, rec.department);
+      const resolvedDept = normalizeDepartmentLabel(
+        deptInfo?.department || rec.department || 'GENERAL',
+      ).toLowerCase();
+      const resolvedArea = (deptInfo?.departmentArea || rec.department || '').trim().toLowerCase();
+      if (deptSet.size > 0 && !deptSet.has(resolvedDept)) {
+        return false;
+      }
+      if (areaSet.size > 0 && !areaSet.has(resolvedArea)) {
+        return false;
       }
       if (q) {
         const hit =
           rec.itemCode.toUpperCase().includes(q) ||
           rec.itemName.toUpperCase().includes(q) ||
           (rec.barcode || '').toUpperCase().includes(q) ||
-          (rec.department || '').toUpperCase().includes(q);
+          (rec.department || '').toUpperCase().includes(q) ||
+          resolvedDept.toUpperCase().includes(q) ||
+          resolvedArea.toUpperCase().includes(q);
         if (!hit) return false;
       }
       return true;
@@ -1252,7 +1314,15 @@ export function StockReportsPanel({
       sorted.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
     }
     return sorted;
-  }, [compareRecords, priceReportKind, compareDepts, compareSearch, compareSortBy]);
+  }, [
+    compareRecords,
+    priceReportKind,
+    compareDepts,
+    compareAreas,
+    compareSearch,
+    compareSortBy,
+    areaIndexVersion,
+  ]);
 
   const handleRunPriceComparison = async () => {
     if (compareRunning) return;
@@ -2153,6 +2223,7 @@ export function StockReportsPanel({
 
   const hasActiveCompareFilters =
     compareDepts.length > 0 ||
+    compareAreas.length > 0 ||
     Boolean(compareSearch.trim()) ||
     Boolean(historyDateFilter) ||
     Boolean(priceFromDate) ||
@@ -2167,6 +2238,7 @@ export function StockReportsPanel({
     promoReasonFilter !== 'all';
   const clearCompareFilters = () => {
     setCompareDepts([]);
+    setCompareAreas([]);
     setCompareSearch('');
     setHistoryDateFilter('');
     setPriceFromDate('');
@@ -3791,6 +3863,16 @@ export function StockReportsPanel({
           className={FILTER_FIELD_CLASS}
         />
 
+        <MultiSelectFilter
+          id="promo-area-filter"
+          label="Department Areas"
+          allLabel="All Areas"
+          options={compareAreaOptions}
+          selected={compareAreas}
+          onChange={setCompareAreas}
+          className={FILTER_FIELD_CLASS}
+        />
+
         <div className={FILTER_SEARCH_CLASS}>
           <label htmlFor="promo-search-input" className="block text-xs font-bold text-slate-600">
             Search Item Code / Name
@@ -4040,6 +4122,16 @@ export function StockReportsPanel({
           options={compareDepartmentOptions}
           selected={compareDepts}
           onChange={setCompareDepts}
+          className={FILTER_FIELD_CLASS}
+        />
+
+        <MultiSelectFilter
+          id="price-area-filter"
+          label="Department Areas"
+          allLabel="All Areas"
+          options={compareAreaOptions}
+          selected={compareAreas}
+          onChange={setCompareAreas}
           className={FILTER_FIELD_CLASS}
         />
 

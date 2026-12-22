@@ -1,25 +1,6 @@
-export const DEFAULT_STORE_DEPARTMENTS: readonly string[] = [
-  'APPLIANCES & ELECTRICALS',
-  'BABY & MATERNITY',
-  'BAKERY',
-  'BATTERIES & ACCESSORIES',
-  'BEVERAGES',
-  'CANNED & PACKAGED FOODS',
-  'COSMETICS & BEAUTY',
-  'DAIRY & CHILLED',
-  'ELECTRONICS',
-  'FROZEN FOODS',
-  'GENERAL MERCHANDISE',
-  'GROCERIES & STAPLES',
-  'HARDWARE & TOOLS',
-  'HOME & KITCHENWARE',
-  'HOUSEHOLD & CLEANING',
-  'PERSONAL CARE & TOILETRIES',
-  'PHARMACY & HEALTH',
-  'SNACKS & CONFECTIONERY',
-  'STATIONERY & OFFICE',
-  'TEXTILES & APPAREL',
-] as const;
+import {DEMAADI_CSV_DEPARTMENTS} from './csvDepartments.ts';
+
+export const DEFAULT_STORE_DEPARTMENTS: readonly string[] = DEMAADI_CSV_DEPARTMENTS;
 
 export function normalizeDepartmentLabel(raw: unknown): string {
   if (typeof raw !== 'string') return '';

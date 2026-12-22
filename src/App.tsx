@@ -2367,15 +2367,16 @@ export default function App() {
     >
       {/* Themed Top App Bar */}
       <header className="sticky top-0 z-30 shrink-0 bg-[var(--theme-header-bg)] text-[var(--theme-header-ink)] shadow-sm">
-        <div className="mx-auto flex h-11 max-w-6xl items-center justify-between gap-1.5 px-2 sm:h-14 sm:gap-3 sm:px-6">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
+        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 py-1.5 sm:px-4 lg:min-h-14 lg:flex-nowrap lg:gap-2 lg:px-6 lg:py-1.5">
+          {/* Brand & Back Navigation */}
+          <div className="order-1 flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2 lg:flex-none">
             {activePanel !== 'home' && (
               <button
                 type="button"
                 onClick={handleHeaderBack}
                 aria-label="Back to home operations"
                 title="Back to Home"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:w-10"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9"
               >
                 <ArrowLeft className="h-4 w-4 sm:h-5 sm:w-5" />
               </button>
@@ -2402,102 +2403,146 @@ export default function App() {
             </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+          {/* Connection Status Pill (Row 1 right on mobile/tablet, inline on lg+) */}
+          <div className="order-2 flex shrink-0 items-center lg:ml-auto">
             <ConnectionModePill
               mode={connectionMode}
               pendingCount={pendingSyncCount}
               lastSyncAt={dailySyncStatus?.lastSyncAt || dbStats?.lastDailySyncAt || null}
             />
-            {/* Database Icon (Admin) / Background Sync Spinner */}
-            {(() => {
-              const isAdmin = currentUser.role === 'admin';
-              return isAdmin ? (
+          </div>
+
+          {/* Exit / Sign Out (always visible on Row 1 far right) */}
+          <div className="order-3 flex shrink-0 items-center lg:order-4">
+            <button
+              type="button"
+              onClick={handleExitButton}
+              aria-label={activePanel === 'home' ? 'Sign out' : 'Exit to home tiles'}
+              title={activePanel === 'home' ? 'Sign Out' : 'Exit to Home'}
+              className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-full bg-white/15 px-2 text-xs font-bold text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:px-3"
+            >
+              <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              <span className="hidden sm:inline">
+                {activePanel === 'home' ? 'Sign Out' : 'Exit'}
+              </span>
+            </button>
+          </div>
+
+          {/* Utility & App Navigation Controls (wrapped full-width Row 2 on mobile/tablet, inline before Exit on lg+) */}
+          <div className="order-4 flex w-full flex-wrap items-center justify-between gap-1 border-t border-white/15 pt-1 lg:order-3 lg:w-auto lg:flex-nowrap lg:justify-end lg:gap-2 lg:border-t-0 lg:pt-0">
+            <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 lg:flex-nowrap">
+              {/* Database Icon (Admin) / Background Sync Spinner */}
+              {(() => {
+                const isAdmin = currentUser.role === 'admin';
+                return isAdmin ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsScanning(false);
+                      setActivePanel((prev) => (prev === 'database' ? 'home' : 'database'));
+                    }}
+                    aria-label={
+                      isSyncing
+                        ? 'Syncing catalog — view database'
+                        : 'Open internal database and recent scans'
+                    }
+                    title={
+                      isSyncing
+                        ? 'Updating database from live catalog server'
+                        : 'Database & recent scans'
+                    }
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
+                      isSyncing
+                        ? 'bg-white/15 text-white'
+                        : activePanel === 'database'
+                          ? 'bg-white/25 text-white'
+                          : 'bg-white/10 text-white hover:bg-white/20 lg:bg-transparent lg:hover:bg-white/15'
+                    }`}
+                  >
+                    {isSyncing ? (
+                      <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+                    ) : (
+                      <Database className="h-4 w-4 shrink-0" />
+                    )}
+                  </button>
+                ) : isSyncing ? (
+                  <span
+                    title="Syncing catalog in background"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white sm:h-9 sm:w-9"
+                  >
+                    <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+                  </span>
+                ) : null;
+              })()}
+
+              {/* Admin User Control Button (Admins only) */}
+              {currentUser.role === 'admin' && (
                 <button
                   type="button"
                   onClick={() => {
                     setIsScanning(false);
-                    setActivePanel((prev) => (prev === 'database' ? 'home' : 'database'));
+                    setActivePanel((prev) => (prev === 'admin' ? 'home' : 'admin'));
                   }}
-                  aria-label={
-                    isSyncing
-                      ? 'Syncing catalog — view database'
-                      : 'Open internal database and recent scans'
-                  }
-                  title={
-                    isSyncing
-                      ? 'Updating database from live catalog server'
-                      : 'Database & recent scans'
-                  }
-                  className={`flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3 ${
-                    isSyncing
-                      ? 'bg-white/15 text-white'
-                      : activePanel === 'database'
-                        ? 'bg-white/25 text-white'
-                        : 'text-white hover:bg-white/15'
+                  aria-label="Manage user approvals and accounts"
+                  title="Admin User Control"
+                  className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
+                    activePanel === 'admin'
+                      ? 'bg-white/25 text-white'
+                      : 'bg-white/10 text-white hover:bg-white/20 lg:bg-transparent lg:hover:bg-white/15'
                   }`}
                 >
-                  {isSyncing ? (
-                    <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
-                  ) : (
-                    <Database className="h-4 w-4 shrink-0" />
+                  <ShieldCheck className="h-4 w-4 sm:h-5 sm:w-5" />
+                  {pendingAdminCount > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#FCD223] px-1 text-[10px] font-extrabold text-[#0B1220]">
+                      {pendingAdminCount}
+                    </span>
                   )}
                 </button>
-              ) : isSyncing ? (
-                <span
-                  title="Syncing catalog in background"
-                  className="flex h-8 shrink-0 items-center justify-center rounded-full bg-white/15 px-2 text-white sm:h-10 sm:px-3"
-                >
-                  <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
-                </span>
-              ) : null;
-            })()}
+              )}
 
-            {/* Admin User Control Button (Admins only) */}
-            {currentUser.role === 'admin' && (
+              {/* User Profile & Password Change Button */}
               <button
                 type="button"
                 onClick={() => {
                   setIsScanning(false);
-                  setActivePanel((prev) => (prev === 'admin' ? 'home' : 'admin'));
+                  setActivePanel((prev) => (prev === 'profile' ? 'home' : 'profile'));
                 }}
-                aria-label="Manage user approvals and accounts"
-                title="Admin User Control"
-                className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:w-10 ${
-                  activePanel === 'admin' ? 'bg-white/25 text-white' : 'text-white hover:bg-white/15'
+                aria-label="Open profile and password settings"
+                title={`Profile (@${currentUser.username})`}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
+                  activePanel === 'profile'
+                    ? 'bg-white/25 text-white'
+                    : 'bg-white/10 text-white hover:bg-white/20 lg:bg-transparent lg:hover:bg-white/15'
                 }`}
               >
-                <ShieldCheck className="h-4 w-4 sm:h-5 sm:w-5" />
-                {pendingAdminCount > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#FCD223] px-1 text-[10px] font-extrabold text-[#0B1220]">
-                    {pendingAdminCount}
-                  </span>
-                )}
+                <UserIcon className="h-4 w-4 sm:h-5 sm:w-5" />
               </button>
-            )}
 
-            {/* User Profile & Password Change Button */}
-            <button
-              type="button"
-              onClick={() => {
-                setIsScanning(false);
-                setActivePanel((prev) => (prev === 'profile' ? 'home' : 'profile'));
-              }}
-              aria-label="Open profile and password settings"
-              title={`Profile (@${currentUser.username})`}
-              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:w-10 ${
-                activePanel === 'profile' ? 'bg-white/25 text-white' : 'text-white hover:bg-white/15'
-              }`}
-            >
-              <UserIcon className="h-4 w-4 sm:h-5 sm:w-5" />
-            </button>
+              <PWAInstallButton compact />
 
-            <PWAInstallButton compact />
+              {/* Fullscreen Toggle (shown where supported) */}
+              {canFullscreen && (
+                <button
+                  type="button"
+                  onClick={handleToggleFullscreen}
+                  aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                  title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 lg:bg-transparent lg:hover:bg-white/15"
+                >
+                  {isFullscreen ? (
+                    <Minimize2 className="h-4 w-4 sm:h-5 sm:w-5" />
+                  ) : (
+                    <Maximize2 className="h-4 w-4 sm:h-5 sm:w-5" />
+                  )}
+                </button>
+              )}
+            </div>
 
-            {/* Text Scale Adjuster (- T 1x..20x +) */}
+            {/* Text Scale Adjuster (- T 0.5x..2.0x +) */}
             <div
               role="group"
               aria-label="Adjust display text size"
-              className="flex items-center rounded-full bg-white/15 px-0.5 py-0.5 sm:px-1.5 sm:py-1"
+              className="flex shrink-0 items-center rounded-full bg-white/15 px-0.5 py-0.5 sm:px-1.5 sm:py-1"
             >
               <button
                 type="button"
@@ -2509,7 +2554,7 @@ export default function App() {
                 <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
               </button>
 
-              <label className="relative flex min-w-[40px] cursor-pointer items-center justify-center px-1 font-mono text-[10px] font-bold text-white sm:min-w-[52px] sm:text-xs">
+              <label className="relative flex min-w-[38px] cursor-pointer items-center justify-center px-1 font-mono text-[10px] font-bold whitespace-nowrap text-white sm:min-w-[52px] sm:text-xs">
                 <span className="pointer-events-none select-none">
                   <span className="font-serif text-[11px] font-semibold sm:text-sm">T</span>{' '}
                   {`${textScale.toFixed(1)}x`}
@@ -2540,37 +2585,6 @@ export default function App() {
                 <Plus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
               </button>
             </div>
-
-            {/* Fullscreen Toggle (shown where supported) */}
-            {canFullscreen && (
-              <button
-                type="button"
-                onClick={handleToggleFullscreen}
-                aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-                title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white transition-colors hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:w-10"
-              >
-                {isFullscreen ? (
-                  <Minimize2 className="h-4 w-4 sm:h-5 sm:w-5" />
-                ) : (
-                  <Maximize2 className="h-4 w-4 sm:h-5 sm:w-5" />
-                )}
-              </button>
-            )}
-
-            {/* Exit Button: sub-page -> tile landing, tile landing -> sign out */}
-            <button
-              type="button"
-              onClick={handleExitButton}
-              aria-label={activePanel === 'home' ? 'Sign out' : 'Exit to home tiles'}
-              title={activePanel === 'home' ? 'Sign Out' : 'Exit to Home'}
-              className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-full bg-white/15 px-2 text-xs font-bold text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-10 sm:px-3"
-            >
-              <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-              <span className="hidden sm:inline">
-                {activePanel === 'home' ? 'Sign Out' : 'Exit'}
-              </span>
-            </button>
           </div>
         </div>
       </header>
