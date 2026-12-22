@@ -82,18 +82,18 @@ export function PWAInstallButton({compact = false, label}: PWAInstallButtonProps
   return (
     <>
       {compact ? (
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
           <button
             type="button"
             onClick={() => void handleShareApk()}
             aria-label="Share App APK"
             title="Share App APK"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9"
           >
             {sharedApp ? (
-              <Check className="h-4 w-4 shrink-0 text-[#FCD223]" />
+              <Check className="h-3.5 w-3.5 shrink-0 text-[#FCD223] sm:h-4 sm:w-4" />
             ) : (
-              <Share2 className="h-4 w-4 shrink-0" />
+              <Share2 className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
             )}
           </button>
           {!isInstalled && (
@@ -102,9 +102,9 @@ export function PWAInstallButton({compact = false, label}: PWAInstallButtonProps
               onClick={() => void handleAction()}
               aria-label={buttonLabel}
               title={buttonLabel}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9"
             >
-              <Download className="h-4 w-4 shrink-0" />
+              <Download className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
             </button>
           )}
         </div>

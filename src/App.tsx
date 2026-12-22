@@ -17,7 +17,6 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
-import {AdBannerBar} from './components/AdBannerBar.tsx';
 import {AuthGate, type AuthSuccessOptions} from './components/AuthGate.tsx';
 import {ConnectionLostBadge, ConnectionModePill} from './components/ConnectionLostBadge.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
@@ -2428,9 +2427,9 @@ export default function App() {
             </button>
           </div>
 
-          {/* Utility & App Navigation Controls (wrapped full-width Row 2 on mobile/tablet, inline before Exit on lg+) */}
-          <div className="order-4 flex w-full flex-wrap items-center justify-between gap-1 border-t border-white/15 pt-1 lg:order-3 lg:w-auto lg:flex-nowrap lg:justify-end lg:gap-2 lg:border-t-0 lg:pt-0">
-            <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 lg:flex-nowrap">
+          {/* Utility & App Navigation Controls (single horizontal row on mobile/tablet, inline before Exit on lg+) */}
+          <div className="order-4 flex w-full flex-nowrap items-center justify-between gap-1 overflow-x-auto border-t border-white/15 pt-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden lg:order-3 lg:w-auto lg:justify-end lg:gap-2 lg:overflow-visible lg:border-t-0 lg:pt-0">
+            <div className="flex shrink-0 flex-nowrap items-center gap-1 sm:gap-1.5">
               {/* Database Icon (Admin) / Background Sync Spinner */}
               {(() => {
                 const isAdmin = currentUser.role === 'admin';
@@ -2451,7 +2450,7 @@ export default function App() {
                         ? 'Updating database from live catalog server'
                         : 'Database & recent scans'
                     }
-                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
                       isSyncing
                         ? 'bg-white/15 text-white'
                         : activePanel === 'database'
@@ -2460,17 +2459,17 @@ export default function App() {
                     }`}
                   >
                     {isSyncing ? (
-                      <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+                      <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin sm:h-4 sm:w-4" />
                     ) : (
-                      <Database className="h-4 w-4 shrink-0" />
+                      <Database className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
                     )}
                   </button>
                 ) : isSyncing ? (
                   <span
                     title="Syncing catalog in background"
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white sm:h-9 sm:w-9"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/15 text-white sm:h-9 sm:w-9"
                   >
-                    <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin sm:h-4 sm:w-4" />
                   </span>
                 ) : null;
               })()}
@@ -2485,15 +2484,15 @@ export default function App() {
                   }}
                   aria-label="Manage user approvals and accounts"
                   title="Admin User Control"
-                  className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
+                  className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
                     activePanel === 'admin'
                       ? 'bg-white/25 text-white'
                       : 'bg-white/10 text-white hover:bg-white/20 lg:bg-transparent lg:hover:bg-white/15'
                   }`}
                 >
-                  <ShieldCheck className="h-4 w-4 sm:h-5 sm:w-5" />
+                  <ShieldCheck className="h-3.5 w-3.5 sm:h-5 sm:w-5" />
                   {pendingAdminCount > 0 && (
-                    <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#FCD223] px-1 text-[10px] font-extrabold text-[#0B1220]">
+                    <span className="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[#FCD223] px-0.5 text-[9px] font-extrabold text-[#0B1220] sm:h-4 sm:min-w-[16px] sm:px-1 sm:text-[10px]">
                       {pendingAdminCount}
                     </span>
                   )}
@@ -2509,13 +2508,13 @@ export default function App() {
                 }}
                 aria-label="Open profile and password settings"
                 title={`Profile (@${currentUser.username})`}
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 ${
                   activePanel === 'profile'
                     ? 'bg-white/25 text-white'
                     : 'bg-white/10 text-white hover:bg-white/20 lg:bg-transparent lg:hover:bg-white/15'
                 }`}
               >
-                <UserIcon className="h-4 w-4 sm:h-5 sm:w-5" />
+                <UserIcon className="h-3.5 w-3.5 sm:h-5 sm:w-5" />
               </button>
 
               <PWAInstallButton compact />
@@ -2527,12 +2526,12 @@ export default function App() {
                   onClick={handleToggleFullscreen}
                   aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
                   title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 lg:bg-transparent lg:hover:bg-white/15"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-9 sm:w-9 lg:bg-transparent lg:hover:bg-white/15"
                 >
                   {isFullscreen ? (
-                    <Minimize2 className="h-4 w-4 sm:h-5 sm:w-5" />
+                    <Minimize2 className="h-3.5 w-3.5 sm:h-5 sm:w-5" />
                   ) : (
-                    <Maximize2 className="h-4 w-4 sm:h-5 sm:w-5" />
+                    <Maximize2 className="h-3.5 w-3.5 sm:h-5 sm:w-5" />
                   )}
                 </button>
               )}
@@ -2554,9 +2553,9 @@ export default function App() {
                 <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
               </button>
 
-              <label className="relative flex min-w-[38px] cursor-pointer items-center justify-center px-1 font-mono text-[10px] font-bold whitespace-nowrap text-white sm:min-w-[52px] sm:text-xs">
+              <label className="relative flex min-w-[34px] cursor-pointer items-center justify-center px-0.5 font-mono text-[10px] leading-none font-bold whitespace-nowrap text-white sm:min-w-[52px] sm:px-1 sm:text-xs">
                 <span className="pointer-events-none select-none">
-                  <span className="font-serif text-[11px] font-semibold sm:text-sm">T</span>{' '}
+                  <span className="font-serif text-[10px] font-semibold sm:text-sm">T</span>{' '}
                   {`${textScale.toFixed(1)}x`}
                 </span>
                 <select
@@ -2588,9 +2587,6 @@ export default function App() {
           </div>
         </div>
       </header>
-
-      {/* Dedicated Advertising Space immediately below top navigation toolbar on every page */}
-      <AdBannerBar maxWidthClass="max-w-6xl" />
 
       {/* Compact icon-first connection-lost notice (Net vs DB) */}
       <ConnectionLostBadge

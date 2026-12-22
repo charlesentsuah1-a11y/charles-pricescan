@@ -10,7 +10,6 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
-import {AdBannerBar} from './AdBannerBar.tsx';
 import {apiUrl} from '../utils/apiUrl.ts';
 import {
   type GhanaMomoNetwork,
@@ -210,8 +209,6 @@ export function SubscriptionLockScreen({
           </div>
         </div>
       </header>
-
-      <AdBannerBar maxWidthClass="max-w-2xl" />
 
       <main className="app-scaled-surface mx-auto flex w-full max-w-lg flex-1 flex-col justify-center px-3.5 py-5 sm:px-5">
         <div className="w-full rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">

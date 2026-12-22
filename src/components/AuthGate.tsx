@@ -16,7 +16,6 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import {AdBannerBar} from './AdBannerBar.tsx';
 import {ConnectionLostBadge} from './ConnectionLostBadge.tsx';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import type {ConnectionIssue} from '../hooks/useOnlineStatus.ts';
@@ -679,8 +678,6 @@ export function AuthGate({
           </div>
         </div>
       </header>
-
-      <AdBannerBar maxWidthClass="max-w-md" />
 
       <ConnectionLostBadge
         issue={connectionIssue ?? (isOnline ? 'none' : 'internet')}
