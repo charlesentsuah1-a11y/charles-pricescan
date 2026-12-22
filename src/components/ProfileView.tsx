@@ -713,7 +713,7 @@ export function ProfileView({
               <HardDriveDownload className="h-4 w-4 shrink-0 text-[#0B63B8]" />
               <p className="truncate text-xs text-slate-600">
                 {dbStats
-                  ? `${dbStats.totalItems.toLocaleString()} items · ${dbStats.barcodesCount.toLocaleString()} barcodes offline`
+                  ? `${(dbStats.totalItems ?? 0).toLocaleString()} items · ${(dbStats.barcodesCount ?? 0).toLocaleString()} barcodes offline`
                   : 'Offline storage ready'}
               </p>
             </div>

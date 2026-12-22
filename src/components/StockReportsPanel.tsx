@@ -159,13 +159,30 @@ const PRICE_COMPARE_SORT_LABELS: Record<PriceCompareSortBy, string> = {
   checkedDesc: 'Latest Checked',
 };
 
-function formatGhs(val: number): string {
-  return val > 0 ? val.toFixed(2) : '—';
+function safeNum(val: number | string | null | undefined): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  return Number.isFinite(n) ? n : 0;
 }
 
-function formatDiff(val: number): string {
-  if (Math.abs(val) < 0.005) return '0.00';
-  return `${val > 0 ? '+' : ''}${val.toFixed(2)}`;
+function safeMoneyOrDash(val: number | string | null | undefined): string {
+  if (val === null || val === undefined || val === '') return '-';
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return '-';
+  return n.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function formatGhs(val: number | string | null | undefined): string {
+  const n = safeNum(val);
+  return n > 0 ? n.toFixed(2) : '—';
+}
+
+function formatDiff(val: number | string | null | undefined): string {
+  const n = safeNum(val);
+  if (Math.abs(n) < 0.005) return '0.00';
+  return `${n > 0 ? '+' : ''}${n.toFixed(2)}`;
 }
 
 function diffDaysFromToday(dateStr: string, todayStr: string): number | null {
@@ -1316,8 +1333,8 @@ export function StockReportsPanel({
       setRegNotice({
         ok: failedCount === 0,
         text: noChanges
-          ? `Refreshed ${mergedSummary.comparedCount.toLocaleString()} item(s) against latest baseline — NO CHANGE detected (${failedCount} failed, ${attentionCount} attention).`
-          : `Sync ${mergedSummary.syncRef || ''} complete — scanned ${mergedSummary.comparedCount.toLocaleString()}, ${mergedSummary.priceChangeCount} price change(s), ${mergedSummary.promoChangeCount} promo change(s), ${mergedSummary.newPromoCount} new promo(s), ${promoUpdated} promo(s) updated, ${mergedSummary.endedPromoCount} ended, ${updatedDb} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`,
+          ? `Refreshed ${safeNum(mergedSummary.comparedCount).toLocaleString()} item(s) against latest baseline — NO CHANGE detected (${failedCount} failed, ${attentionCount} attention).`
+          : `Sync ${mergedSummary.syncRef || ''} complete — scanned ${safeNum(mergedSummary.comparedCount).toLocaleString()}, ${mergedSummary.priceChangeCount ?? 0} price change(s), ${mergedSummary.promoChangeCount ?? 0} promo change(s), ${mergedSummary.newPromoCount ?? 0} new promo(s), ${promoUpdated} promo(s) updated, ${mergedSummary.endedPromoCount ?? 0} ended, ${updatedDb} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`,
       });
     } catch (err) {
       setRegNotice({
@@ -1707,9 +1724,9 @@ export function StockReportsPanel({
             pdfMaxChars: 16,
             pdfRatio: 11,
             getValue: (r) => {
-              if (r.isNewPromo) return `NEW (${r.livePromoPrice.toFixed(2)})`;
+              if (r.isNewPromo) return `NEW (${safeNum(r.livePromoPrice).toFixed(2)})`;
               if (r.isEndedPromo) {
-                return `${formatPromoStatusDisplay('Ended')} (was ${r.dbPromoPrice.toFixed(2)})`;
+                return `${formatPromoStatusDisplay('Ended')} (was ${safeNum(r.dbPromoPrice).toFixed(2)})`;
               }
               if (r.hasPromoChange) return formatDiff(r.promoDiff);
               return '—';
@@ -2555,9 +2572,9 @@ export function StockReportsPanel({
                         ? 'text-[#0F8A4B]'
                         : 'text-slate-500';
                   const promoStatusText = rec.isNewPromo
-                    ? `NEW GH₵ ${rec.livePromoPrice.toFixed(2)}`
+                    ? `NEW GH₵ ${safeNum(rec.livePromoPrice).toFixed(2)}`
                     : rec.isEndedPromo
-                      ? `${formatPromoStatusDisplay('Ended')} (was ${rec.dbPromoPrice.toFixed(2)})`
+                      ? `${formatPromoStatusDisplay('Ended')} (was ${safeNum(rec.dbPromoPrice).toFixed(2)})`
                       : rec.hasPromoChange
                         ? formatDiff(rec.promoDiff)
                         : '—';
@@ -4086,13 +4103,13 @@ export function StockReportsPanel({
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
               <p className="text-[11px] font-bold text-slate-500">Total Cartons</p>
               <p className="font-mono text-lg font-extrabold text-[#0B63B8] tabular-nums">
-                {receiptTotalCartons.toLocaleString()}
+                {safeNum(receiptTotalCartons).toLocaleString()}
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
               <p className="text-[11px] font-bold text-slate-500">Total Quantity</p>
               <p className="font-mono text-lg font-extrabold text-[#0F8A4B] tabular-nums">
-                {receiptTotalQty.toLocaleString()}
+                {safeNum(receiptTotalQty).toLocaleString()}
               </p>
             </div>
           </div>
@@ -4441,7 +4458,7 @@ export function StockReportsPanel({
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
                   <span className="font-mono text-lg font-extrabold text-[#0B1220] tabular-nums">
-                    {count.toLocaleString()}
+                    {safeNum(count).toLocaleString()}
                   </span>
                   <Icon className={`h-4 w-4 ${accentText}`} />
                 </div>
@@ -4464,21 +4481,21 @@ export function StockReportsPanel({
               {
                 id: 'all' as const,
                 label: 'All Price Changes',
-                value: priceHistorySummary.total.toLocaleString(),
+                value: safeNum(priceHistorySummary.total).toLocaleString(),
                 activeClass: 'border-slate-900 bg-slate-100 text-[#0B1220]',
                 labelClass: 'text-slate-700',
               },
               {
                 id: 'increase' as const,
                 label: 'Price Increases',
-                value: priceHistorySummary.increases.toLocaleString(),
+                value: safeNum(priceHistorySummary.increases).toLocaleString(),
                 activeClass: 'border-[#C8161D] bg-[#FFF5F5] text-[#C8161D]',
                 labelClass: 'text-[#C8161D]',
               },
               {
                 id: 'reduction' as const,
                 label: 'Price Reductions',
-                value: priceHistorySummary.reductions.toLocaleString(),
+                value: safeNum(priceHistorySummary.reductions).toLocaleString(),
                 activeClass: 'border-[#0F8A4B] bg-[#ECF9F1] text-[#0F8A4B]',
                 labelClass: 'text-[#0F8A4B]',
               },
@@ -4519,8 +4536,8 @@ export function StockReportsPanel({
                     : 'text-[#0B1220]'
               }`}
             >
-              {priceHistorySummary.netDiff > 0 ? '+' : ''}
-              GH₵ {priceHistorySummary.netDiff.toFixed(2)}
+              {safeNum(priceHistorySummary.netDiff) > 0 ? '+' : ''}
+              GH₵ {safeNum(priceHistorySummary.netDiff).toFixed(2)}
             </span>
           </div>
         </div>
@@ -4547,37 +4564,37 @@ export function StockReportsPanel({
                 <div>
                   <span className="block text-[10px] font-semibold text-slate-500">Scanned</span>
                   <span className="font-mono text-xs font-extrabold text-[#0B1220] tabular-nums">
-                    {compareSummary.comparedCount.toLocaleString()}
+                    {safeNum(compareSummary.comparedCount).toLocaleString()}
                   </span>
                 </div>
                 <div>
                   <span className="block text-[10px] font-semibold text-slate-500">Price Chg</span>
                   <span className="font-mono text-xs font-extrabold text-[#C8161D] tabular-nums">
-                    {compareSummary.priceChangeCount.toLocaleString()}
+                    {safeNum(compareSummary.priceChangeCount).toLocaleString()}
                   </span>
                 </div>
                 <div>
                   <span className="block text-[10px] font-semibold text-slate-500">Promo Price</span>
                   <span className="font-mono text-xs font-extrabold text-[#B45309] tabular-nums">
-                    {compareSummary.promoChangeCount.toLocaleString()}
+                    {safeNum(compareSummary.promoChangeCount).toLocaleString()}
                   </span>
                 </div>
                 <div>
                   <span className="block text-[10px] font-semibold text-slate-500">New Promos</span>
                   <span className="font-mono text-xs font-extrabold text-[#0F8A4B] tabular-nums">
-                    {compareSummary.newPromoCount.toLocaleString()}
+                    {safeNum(compareSummary.newPromoCount).toLocaleString()}
                   </span>
                 </div>
                 <div>
                   <span className="block text-[10px] font-semibold text-slate-500">Promo Upd</span>
                   <span className="font-mono text-xs font-extrabold text-[#0B63B8] tabular-nums">
-                    {(compareSummary.promoUpdatedCount ?? 0).toLocaleString()}
+                    {safeNum(compareSummary.promoUpdatedCount).toLocaleString()}
                   </span>
                 </div>
                 <div>
                   <span className="block text-[10px] font-semibold text-slate-500">Ended</span>
                   <span className="font-mono text-xs font-extrabold text-[#C8161D] tabular-nums">
-                    {compareSummary.endedPromoCount.toLocaleString()}
+                    {safeNum(compareSummary.endedPromoCount).toLocaleString()}
                   </span>
                 </div>
                 <div>
@@ -4703,16 +4720,13 @@ export function StockReportsPanel({
                               <span className="line-clamp-2">{rec.itemName}</span>
                             </td>
                             <td className="px-3.5 py-2.5 text-right font-mono text-slate-700 tabular-nums">
-                              {rec.price.toLocaleString(undefined, {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
+                              {safeMoneyOrDash(rec.price)}
                             </td>
                             <td className="px-3.5 py-2.5 font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
                               {formattedExp}
                             </td>
                             <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                              {rec.balanceQty.toLocaleString(undefined, {
+                              {safeNum(rec.balanceQty).toLocaleString(undefined, {
                                 minimumFractionDigits: 2,
                                 maximumFractionDigits: 2,
                               })}
@@ -4733,10 +4747,7 @@ export function StockReportsPanel({
                               {rec.lotNo}
                             </td>
                             <td className="px-3.5 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                              {rec.valueOfGoods.toLocaleString(undefined, {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
+                              {safeMoneyOrDash(rec.valueOfGoods)}
                             </td>
                           </tr>
                         );
@@ -4771,11 +4782,7 @@ export function StockReportsPanel({
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">
-                            Price{' '}
-                            {rec.price.toLocaleString(undefined, {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                            })}
+                            Price {safeMoneyOrDash(rec.price)}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono font-semibold text-slate-800">
@@ -4784,7 +4791,7 @@ export function StockReportsPanel({
                           <span aria-hidden="true">·</span>
                           <span className="font-mono font-bold text-slate-900 tabular-nums">
                             Qty{' '}
-                            {rec.balanceQty.toLocaleString(undefined, {
+                            {safeNum(rec.balanceQty).toLocaleString(undefined, {
                               minimumFractionDigits: 2,
                               maximumFractionDigits: 2,
                             })}
@@ -4801,11 +4808,7 @@ export function StockReportsPanel({
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono font-bold text-slate-900 tabular-nums">
-                            Val GH₵{' '}
-                            {rec.valueOfGoods.toLocaleString(undefined, {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                            })}
+                            Val GH₵ {safeMoneyOrDash(rec.valueOfGoods)}
                           </span>
                         </div>
                       </li>
@@ -4815,13 +4818,13 @@ export function StockReportsPanel({
 
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/70 px-4 py-3 text-xs text-slate-600">
                   <span className="font-mono tabular-nums">
-                    Showing {((regData.page - 1) * regData.pageSize + 1).toLocaleString()}–
+                    Showing {((safeNum(regData.page) - 1) * safeNum(regData.pageSize) + 1).toLocaleString()}–
                     {Math.min(
-                      regData.page * regData.pageSize,
-                      regData.summary.matchingRecords,
+                      safeNum(regData.page) * safeNum(regData.pageSize),
+                      safeNum(regData.summary?.matchingRecords),
                     ).toLocaleString()}{' '}
-                    of {regData.summary.matchingRecords.toLocaleString()} lots · Page{' '}
-                    {regData.page.toLocaleString()} of {regData.totalPages.toLocaleString()}
+                    of {safeNum(regData.summary?.matchingRecords).toLocaleString()} lots · Page{' '}
+                    {safeNum(regData.page).toLocaleString()} of {safeNum(regData.totalPages).toLocaleString()}
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -5428,9 +5431,9 @@ export function StockReportsPanel({
           >
             <p className="text-[11px] font-semibold text-slate-500">Price Changes</p>
             <p className="font-mono text-sm font-extrabold text-[#0B1220] tabular-nums">
-              {priceHistorySummary.total.toLocaleString()}
+              {safeNum(priceHistorySummary.total).toLocaleString()}
               <span className="ml-1.5 text-[11px] font-semibold text-slate-500">
-                ↑{priceHistorySummary.increases} · ↓{priceHistorySummary.reductions}
+                ↑{priceHistorySummary.increases ?? 0} · ↓{priceHistorySummary.reductions ?? 0}
               </span>
             </p>
           </button>
@@ -5444,9 +5447,9 @@ export function StockReportsPanel({
           >
             <p className="text-[11px] font-semibold text-slate-500">Promo Changes</p>
             <p className="font-mono text-sm font-extrabold text-[#0B1220] tabular-nums">
-              {promoHistoryStatusCounts.total.toLocaleString()}
+              {safeNum(promoHistoryStatusCounts.total).toLocaleString()}
               <span className="ml-1.5 text-[11px] font-semibold text-[#0F8A4B]">
-                {promoHistoryStatusCounts.active} active
+                {promoHistoryStatusCounts.active ?? 0} active
               </span>
             </p>
           </button>
@@ -5461,10 +5464,10 @@ export function StockReportsPanel({
           >
             <p className="text-[11px] font-semibold text-slate-500">New / Ended Promos</p>
             <p className="font-mono text-sm font-extrabold text-[#B45309] tabular-nums">
-              {priceCategoryCounts.new_promo.toLocaleString()}
+              {safeNum(priceCategoryCounts.new_promo).toLocaleString()}
               <span className="mx-1 text-slate-300">/</span>
               <span className="text-[#C8161D]">
-                {(promoHistoryStatusCounts.ended || priceCategoryCounts.ended_promo).toLocaleString()}
+                {safeNum(promoHistoryStatusCounts.ended || priceCategoryCounts.ended_promo).toLocaleString()}
               </span>
             </p>
           </button>

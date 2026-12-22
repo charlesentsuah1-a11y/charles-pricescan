@@ -48,7 +48,7 @@ export function buildExpiryCsvBuffer(
     );
     lines.push(
       escapeCsvCell(
-        `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}`,
+        `Matching Lots: ${(meta.summary?.matchingRecords ?? 0).toLocaleString()} | Balance Qty: ${(meta.summary?.totalQty ?? 0).toLocaleString()} | Total Value: GHS ${(meta.summary?.totalValue ?? 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${(meta.summary?.expiredCount ?? 0).toLocaleString()} | Close <=30 days: ${(meta.summary?.expiring30DaysCount ?? 0).toLocaleString()}`,
       ),
     );
     lines.push('');
@@ -259,7 +259,7 @@ export function buildExpiryXlsxBuffer(
     `<row r="3">${xmlStrCell(
       0,
       3,
-      `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}`,
+      `Matching Lots: ${(meta.summary?.matchingRecords ?? 0).toLocaleString()} | Balance Qty: ${(meta.summary?.totalQty ?? 0).toLocaleString()} | Total Value: GHS ${(meta.summary?.totalValue ?? 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${(meta.summary?.expiredCount ?? 0).toLocaleString()} | Close <=30 days: ${(meta.summary?.expiring30DaysCount ?? 0).toLocaleString()}`,
       4,
     )}</row>`,
   );
@@ -428,7 +428,7 @@ export function buildExpiryXlsBuffer(
 ): Buffer {
   const rows: string[] = [];
   const metaLine = `Generated: ${meta.todayStr} | Report Date: ${meta.reportDate || meta.todayStr} | Filters: ${meta.filtersSummary} | Sort: ${meta.sortLabel}`;
-  const summaryLine = `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}`;
+  const summaryLine = `Matching Lots: ${(meta.summary?.matchingRecords ?? 0).toLocaleString()} | Balance Qty: ${(meta.summary?.totalQty ?? 0).toLocaleString()} | Total Value: GHS ${(meta.summary?.totalValue ?? 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${(meta.summary?.expiredCount ?? 0).toLocaleString()} | Close <=30 days: ${(meta.summary?.expiring30DaysCount ?? 0).toLocaleString()}`;
 
   rows.push(`<Row><Cell ss:StyleID="Title"><Data ss:Type="String">${escapeXml(`DEMAADI - ${meta.title}`)}</Data></Cell></Row>`);
   rows.push(`<Row><Cell ss:StyleID="Meta"><Data ss:Type="String">${escapeXml(metaLine)}</Data></Cell></Row>`);
@@ -534,7 +534,7 @@ export function buildExpiryOdsBuffer(
 ): Buffer {
   const rows: string[] = [];
   const metaLine = `Generated: ${meta.todayStr} | Report Date: ${meta.reportDate || meta.todayStr} | Filters: ${meta.filtersSummary} | Sort: ${meta.sortLabel}`;
-  const summaryLine = `Matching Lots: ${meta.summary.matchingRecords.toLocaleString()} | Balance Qty: ${meta.summary.totalQty.toLocaleString()} | Total Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${meta.summary.expiredCount.toLocaleString()} | Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}`;
+  const summaryLine = `Matching Lots: ${(meta.summary?.matchingRecords ?? 0).toLocaleString()} | Balance Qty: ${(meta.summary?.totalQty ?? 0).toLocaleString()} | Total Value: GHS ${(meta.summary?.totalValue ?? 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${(meta.summary?.expiredCount ?? 0).toLocaleString()} | Close <=30 days: ${(meta.summary?.expiring30DaysCount ?? 0).toLocaleString()}`;
 
   rows.push(`<table:table-row>${odsStrCell(`DEMAADI - ${meta.title}`, 'ceTitle')}</table:table-row>`);
   rows.push(`<table:table-row>${odsStrCell(metaLine, 'ceMeta')}</table:table-row>`);
@@ -745,7 +745,7 @@ export function buildExpiryPdfBuffer(
       );
       cursorY -= 14;
 
-      const kpiText = `Lots: ${meta.summary.matchingRecords.toLocaleString()}   Qty: ${meta.summary.totalQty.toLocaleString()}   Value: GHS ${meta.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}   Expired: ${meta.summary.expiredCount.toLocaleString()}   Close <=30 days: ${meta.summary.expiring30DaysCount.toLocaleString()}${
+      const kpiText = `Lots: ${(meta.summary?.matchingRecords ?? 0).toLocaleString()}   Qty: ${(meta.summary?.totalQty ?? 0).toLocaleString()}   Value: GHS ${(meta.summary?.totalValue ?? 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}   Expired: ${(meta.summary?.expiredCount ?? 0).toLocaleString()}   Close <=30 days: ${(meta.summary?.expiring30DaysCount ?? 0).toLocaleString()}${
         truncated ? `   (PDF shows top ${MAX_PDF_ROWS.toLocaleString()} rows; use Excel/CSV for full export)` : ''
       }`;
       cmds.push(`0.95 0.96 0.97 rg ${marginX} ${cursorY - 6} ${tableWidth} 18 re f`);
@@ -793,15 +793,15 @@ export function buildExpiryPdfBuffer(
           String(serialNo),
           normalizeItemCodeNumber(rec.itemCode),
           rec.itemName,
-          rec.price.toFixed(2),
+          rec.price != null && Number.isFinite(Number(rec.price)) ? Number(rec.price).toFixed(2) : '-',
           formatConsistentDate(rec.expiryDate) || rec.expiryDate,
-          rec.balanceQty.toFixed(2),
+          Number.isFinite(Number(rec.balanceQty)) ? Number(rec.balanceQty).toFixed(2) : '0.00',
           remarkInfo.label,
           rec.store,
           rec.zone,
           rec.department,
           rec.lotNo,
-          rec.valueOfGoods.toFixed(2),
+          Number.isFinite(Number(rec.valueOfGoods)) ? Number(rec.valueOfGoods).toFixed(2) : '0.00',
         ];
 
         for (let ci = 0; ci < cols.length; ci += 1) {
@@ -829,8 +829,8 @@ export function buildExpiryPdfBuffer(
       cmds.push(`0.043 0.071 0.125 RG 0.8 w ${marginX} ${totalY + 12} m ${pageWidth - marginX} ${totalY + 12} l S`);
       cmds.push(pdfTextOp('F2', 7.1, cols[0].x, totalY, '0.043 0.071 0.125', 'TOTAL'));
       cmds.push(pdfTextOp('F2', 7.1, cols[2].x, totalY, '0.043 0.071 0.125', pdfSafeText(`${records.length.toLocaleString()} lots`, cols[2].max)));
-      cmds.push(pdfTextOp('F2', 7.1, cols[5].x, totalY, '0.043 0.071 0.125', pdfSafeText(meta.summary.totalQty.toFixed(2), cols[5].max)));
-      cmds.push(pdfTextOp('F2', 7.1, cols[11].x, totalY, '0.043 0.071 0.125', pdfSafeText(meta.summary.totalValue.toFixed(2), cols[11].max)));
+      cmds.push(pdfTextOp('F2', 7.1, cols[5].x, totalY, '0.043 0.071 0.125', pdfSafeText(Number(meta.summary?.totalQty ?? 0).toFixed(2), cols[5].max)));
+      cmds.push(pdfTextOp('F2', 7.1, cols[11].x, totalY, '0.043 0.071 0.125', pdfSafeText(Number(meta.summary?.totalValue ?? 0).toFixed(2), cols[11].max)));
     }
 
     // Footer

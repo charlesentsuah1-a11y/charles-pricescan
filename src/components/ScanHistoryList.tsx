@@ -352,31 +352,31 @@ export function ScanHistoryList({
               <div>
                 <p className="text-xs font-medium text-slate-500">App Uses</p>
                 <p className="mt-0.5 font-mono text-lg font-bold text-[#C8161D]">
-                  {dbStats ? dbStats.appUses.toLocaleString() : '—'}
+                  {dbStats ? (dbStats.appUses ?? 0).toLocaleString() : '—'}
                 </p>
               </div>
               <div>
                 <p className="text-xs font-medium text-slate-500">Stored Items</p>
                 <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
-                  {dbStats ? dbStats.totalItems.toLocaleString() : '—'}
+                  {dbStats ? (dbStats.totalItems ?? 0).toLocaleString() : '—'}
                 </p>
               </div>
               <div>
                 <p className="text-xs font-medium text-slate-500">Barcodes</p>
                 <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
-                  {dbStats ? dbStats.barcodesCount.toLocaleString() : '—'}
+                  {dbStats ? (dbStats.barcodesCount ?? 0).toLocaleString() : '—'}
                 </p>
               </div>
               <div>
                 <p className="text-xs font-medium text-slate-500">Live Synced</p>
                 <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
-                  {dbStats ? dbStats.liveUpdatedCount.toLocaleString() : '—'}
+                  {dbStats ? (dbStats.liveUpdatedCount ?? 0).toLocaleString() : '—'}
                 </p>
               </div>
               <div>
                 <p className="text-xs font-medium text-slate-500">New Added</p>
                 <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
-                  {dbStats ? dbStats.customAddedCount.toLocaleString() : '—'}
+                  {dbStats ? (dbStats.customAddedCount ?? 0).toLocaleString() : '—'}
                 </p>
               </div>
             </div>
@@ -386,10 +386,10 @@ export function ScanHistoryList({
             <p>
               App usage:{' '}
               <span className="font-mono font-semibold text-slate-800">
-                {dbStats ? dbStats.appUses.toLocaleString() : '0'} total uses
+                {dbStats ? (dbStats.appUses ?? 0).toLocaleString() : '0'} total uses
               </span>
               {dbStats
-                ? ` · ${dbStats.totalLookups.toLocaleString()} lookups · ${dbStats.totalSignIns.toLocaleString()} sign-ins`
+                ? ` · ${(dbStats.totalLookups ?? 0).toLocaleString()} lookups · ${(dbStats.totalSignIns ?? 0).toLocaleString()} sign-ins`
                 : ''}
             </p>
             <p className="truncate">
@@ -696,33 +696,33 @@ export function ScanHistoryList({
             <div>
               <p className="text-xs font-medium text-slate-500">Indexed Lots</p>
               <p className="mt-0.5 font-mono text-lg font-bold text-slate-900 tabular-nums">
-                {expirySummary ? expirySummary.summary.totalRecords.toLocaleString() : '—'}
+                {expirySummary ? (expirySummary.summary?.totalRecords ?? 0).toLocaleString() : '—'}
               </p>
             </div>
             <div>
               <p className="text-xs font-medium text-slate-500">Zones</p>
               <p className="mt-0.5 font-mono text-lg font-bold text-slate-900 tabular-nums">
-                {expirySummary ? expirySummary.zonesCount.toLocaleString() : '—'}
+                {expirySummary ? (expirySummary.zonesCount ?? 0).toLocaleString() : '—'}
               </p>
             </div>
             <div>
               <p className="text-xs font-medium text-slate-500">Depts / Sub Groups</p>
               <p className="mt-0.5 font-mono text-lg font-bold text-slate-900 tabular-nums">
                 {expirySummary
-                  ? `${expirySummary.departmentsCount} / ${expirySummary.subGroupsCount}`
+                  ? `${expirySummary.departmentsCount ?? 0} / ${expirySummary.subGroupsCount ?? 0}`
                   : '—'}
               </p>
             </div>
             <div>
               <p className="text-xs font-medium text-[#C8161D]">Expired Lots</p>
               <p className="mt-0.5 font-mono text-lg font-bold text-[#C8161D] tabular-nums">
-                {expirySummary ? expirySummary.summary.expiredCount.toLocaleString() : '—'}
+                {expirySummary ? (expirySummary.summary?.expiredCount ?? 0).toLocaleString() : '—'}
               </p>
             </div>
             <div>
               <p className="text-xs font-medium text-[#D97706]">Close ≤30 days</p>
               <p className="mt-0.5 font-mono text-lg font-bold text-[#D97706] tabular-nums">
-                {expirySummary ? expirySummary.summary.expiring30DaysCount.toLocaleString() : '—'}
+                {expirySummary ? (expirySummary.summary?.expiring30DaysCount ?? 0).toLocaleString() : '—'}
               </p>
             </div>
           </div>

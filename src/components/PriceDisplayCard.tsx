@@ -20,8 +20,11 @@ interface PriceDisplayCardProps {
   onDismissPendingBarcode?: () => void;
 }
 
-function formatPriceDisplay(raw: string): string {
-  const cleaned = raw.trim();
+function formatPriceDisplay(raw: string | number | null | undefined): string {
+  if (raw === null || raw === undefined) {
+    return '—';
+  }
+  const cleaned = String(raw).trim();
   if (!cleaned) {
     return '—';
   }

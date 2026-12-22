@@ -1288,7 +1288,7 @@ export function AdminUsersPanel({
           <div>
             <p className="text-xs font-medium text-slate-500">Uses</p>
             <p className="font-mono text-sm font-bold text-[#C8161D] sm:text-base">
-              {appUsage ? appUsage.totalUses.toLocaleString() : '—'}
+              {appUsage ? (appUsage.totalUses ?? 0).toLocaleString() : '—'}
             </p>
           </div>
         </div>
@@ -1430,10 +1430,10 @@ export function AdminUsersPanel({
                 <span>Shop-Wise Reports &amp; Activity</span>
               </h3>
               <p className="text-xs text-slate-500">
-                {shopReports.companyTotalBranchesActive} active shop
-                {shopReports.companyTotalBranchesActive === 1 ? '' : 's'} ·{' '}
-                {shopReports.companyTotalLookups.toLocaleString()} lookups ·{' '}
-                {shopReports.companyTotalBarcodesLinked.toLocaleString()} barcodes
+                {shopReports.companyTotalBranchesActive ?? 0} active shop
+                {(shopReports.companyTotalBranchesActive ?? 0) === 1 ? '' : 's'} ·{' '}
+                {(shopReports.companyTotalLookups ?? 0).toLocaleString()} lookups ·{' '}
+                {(shopReports.companyTotalBarcodesLinked ?? 0).toLocaleString()} barcodes
               </p>
             </div>
             <button
@@ -1802,9 +1802,9 @@ export function AdminUsersPanel({
                         </span>
                         <span>
                           <strong className="font-semibold text-slate-700">
-                            {(u.useCount ?? signInCount).toLocaleString()}
+                            {(u.useCount ?? signInCount ?? 0).toLocaleString()}
                           </strong>{' '}
-                          app use{(u.useCount ?? signInCount) === 1 ? '' : 's'}
+                          app use{(u.useCount ?? signInCount ?? 0) === 1 ? '' : 's'}
                         </span>
                       </div>
                     </div>

@@ -1032,16 +1032,16 @@ export async function exportExpiryRegisterOffline(
     todayStr: payload.todayStr,
     filtersSummary: payload.filtersSummary,
     sortLabel: payload.sortLabel,
-    summaryLine: `Lots: ${payload.summary.matchingRecords.toLocaleString()} | Qty: ${payload.summary.totalQty.toLocaleString()} | Value: GHS ${payload.summary.totalValue.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${payload.summary.expiredCount.toLocaleString()} | Expiring/Near <=30d: ${payload.summary.expiring30DaysCount.toLocaleString()}`,
+    summaryLine: `Lots: ${(payload.summary?.matchingRecords ?? 0).toLocaleString()} | Qty: ${(payload.summary?.totalQty ?? 0).toLocaleString()} | Value: GHS ${(payload.summary?.totalValue ?? 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${(payload.summary?.expiredCount ?? 0).toLocaleString()} | Expiring/Near <=30d: ${(payload.summary?.expiring30DaysCount ?? 0).toLocaleString()}`,
     filenameBase: `expiry-report-${payload.todayStr}`,
     sheetName: 'Expiry Report',
     columns,
-    rows: payload.records,
+    rows: payload.records ?? [],
     totalsRow: {
       0: 'TOTAL',
-      2: `${payload.records.length.toLocaleString()} lots`,
-      5: payload.summary.totalQty,
-      11: payload.summary.totalValue,
+      2: `${(payload.records?.length ?? 0).toLocaleString()} lots`,
+      5: payload.summary?.totalQty ?? 0,
+      11: payload.summary?.totalValue ?? 0,
     },
   });
 }
