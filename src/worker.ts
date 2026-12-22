@@ -38,14 +38,21 @@ import {DEFAULT_STORE_BRANCHES} from './constants/storeBranches.ts';
 import type {
   AdRecord,
   CatalogItem,
+  DailySyncProgress,
+  DailySyncStatusResponse,
+  PriceComparisonCategory,
   PriceComparisonRecord,
   PriceHistoryRecord,
   PromoHistoryRecord,
+  SyncAttentionItem,
 } from './types/catalog.ts';
 import {
+  APP_TIMEZONE,
+  computePromoLifecycleStatus,
   evaluatePromoHistoryRetention,
   extractUpstreamPromoDates,
   getMonitorDateString,
+  normalizeMonitorDate,
   shouldRetainPriceHistoryRecord,
 } from './utils/pricePromoMonitor.ts';
 
@@ -59,7 +66,40 @@ const RECOVER_COMPLETE_ID_MAX_ATTEMPTS = 6;
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const UPSTREAM_HOST = atob('aXRlbS5tZWxjb20uY29t');
 const DEFAULT_UPSTREAM_LOOKUP_URL = `http://${UPSTREAM_HOST}/postfolder/ajaxpost.php`;
+const DAILY_SYNC_SETTINGS_KEY = 'daily_sync_status';
+const DAILY_SYNC_CONCURRENCY = 8;
+const DAILY_SYNC_STALE_RUNNING_MS = 5 * 60 * 1000;
+const DAILY_SYNC_CONSECUTIVE_ERROR_ABORT = 10;
 
+interface WorkerExecutionContext {
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+interface StoredWorkerDailySyncMeta {
+  syncRef: string | null;
+  lastSyncDate: string | null;
+  lastSyncAt: string | null;
+  lastSyncSummary: string | null;
+  lastTriggerSource: 'scheduled' | 'manual' | null;
+  lastTriggerBy: string | null;
+  checkedCount: number;
+  scannedCount: number;
+  priceChangeCount: number;
+  promoChangeCount: number;
+  newPromoCount: number;
+  promoUpdatedCount: number;
+  endedPromoCount: number;
+  updatedProductsCount: number;
+  attentionCount: number;
+  failedCount: number;
+  attentionItems: SyncAttentionItem[];
+  running?: boolean;
+  runningStartedAt?: string | null;
+  progress?: DailySyncProgress | null;
+}
+
+let workerDailySyncRunning = false;
+let workerDailySyncProgress: DailySyncProgress | null = null;
 let syncedEnvAdminFingerprint: string | null = null;
 
 function isSecureRequest(request: Request): boolean {
@@ -317,7 +357,794 @@ async function ensureEnvAdminInD1(db: D1Database, env: WorkerEnv): Promise<void>
   syncedEnvAdminFingerprint = fingerprint;
 }
 
-async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string): Promise<Response> {
+function parseWorkerPrice(raw: unknown): number {
+  if (raw === null || raw === undefined) return 0;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? raw : 0;
+  }
+  const cleaned = String(raw).replace(/[^0-9.-]/g, '').trim();
+  if (!cleaned) return 0;
+  const parsed = Number.parseFloat(cleaned);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function getNextMidnightGmtIso(now: Date = new Date()): string {
+  const nextUtc = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0),
+  );
+  return nextUtc.toISOString();
+}
+
+function createEmptyDailySyncMeta(): StoredWorkerDailySyncMeta {
+  return {
+    syncRef: null,
+    lastSyncDate: null,
+    lastSyncAt: null,
+    lastSyncSummary: null,
+    lastTriggerSource: null,
+    lastTriggerBy: null,
+    checkedCount: 0,
+    scannedCount: 0,
+    priceChangeCount: 0,
+    promoChangeCount: 0,
+    newPromoCount: 0,
+    promoUpdatedCount: 0,
+    endedPromoCount: 0,
+    updatedProductsCount: 0,
+    attentionCount: 0,
+    failedCount: 0,
+    attentionItems: [],
+    running: false,
+    runningStartedAt: null,
+    progress: null,
+  };
+}
+
+async function readWorkerDailySyncMeta(db: D1Database): Promise<StoredWorkerDailySyncMeta> {
+  try {
+    const row = await db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .bind(DAILY_SYNC_SETTINGS_KEY)
+      .first<{value: string}>();
+    if (!row?.value) return createEmptyDailySyncMeta();
+    const parsed = JSON.parse(row.value) as Partial<StoredWorkerDailySyncMeta>;
+    const runningStartedAt =
+      typeof parsed.runningStartedAt === 'string' ? parsed.runningStartedAt : null;
+    const isFreshRunning =
+      Boolean(parsed.running) &&
+      Boolean(runningStartedAt) &&
+      Date.now() - Date.parse(runningStartedAt || '') < DAILY_SYNC_STALE_RUNNING_MS;
+    return {
+      syncRef: typeof parsed.syncRef === 'string' ? parsed.syncRef : null,
+      lastSyncDate: typeof parsed.lastSyncDate === 'string' ? parsed.lastSyncDate : null,
+      lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : null,
+      lastSyncSummary: typeof parsed.lastSyncSummary === 'string' ? parsed.lastSyncSummary : null,
+      lastTriggerSource:
+        parsed.lastTriggerSource === 'manual' || parsed.lastTriggerSource === 'scheduled'
+          ? parsed.lastTriggerSource
+          : null,
+      lastTriggerBy: typeof parsed.lastTriggerBy === 'string' ? parsed.lastTriggerBy : null,
+      checkedCount: Number(parsed.checkedCount ?? 0),
+      scannedCount: Number(parsed.scannedCount ?? parsed.checkedCount ?? 0),
+      priceChangeCount: Number(parsed.priceChangeCount ?? 0),
+      promoChangeCount: Number(parsed.promoChangeCount ?? 0),
+      newPromoCount: Number(parsed.newPromoCount ?? 0),
+      promoUpdatedCount: Number(parsed.promoUpdatedCount ?? 0),
+      endedPromoCount: Number(parsed.endedPromoCount ?? 0),
+      updatedProductsCount: Number(parsed.updatedProductsCount ?? 0),
+      attentionCount: Number(parsed.attentionCount ?? 0),
+      failedCount: Number(parsed.failedCount ?? 0),
+      attentionItems: Array.isArray(parsed.attentionItems) ? parsed.attentionItems : [],
+      running: isFreshRunning,
+      runningStartedAt: isFreshRunning ? runningStartedAt : null,
+      progress: isFreshRunning ? (parsed.progress ?? null) : null,
+    };
+  } catch {
+    return createEmptyDailySyncMeta();
+  }
+}
+
+async function writeWorkerDailySyncMeta(
+  db: D1Database,
+  meta: StoredWorkerDailySyncMeta,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    )
+    .bind(DAILY_SYNC_SETTINGS_KEY, JSON.stringify(meta), nowIso)
+    .run();
+}
+
+async function buildWorkerDailySyncStatusResponse(
+  db: D1Database,
+  override?: {running?: boolean; progress?: DailySyncProgress | null},
+): Promise<DailySyncStatusResponse> {
+  const meta = await readWorkerDailySyncMeta(db);
+  const currentGmtDate = getMonitorDateString();
+  const running = override?.running ?? (workerDailySyncRunning || Boolean(meta.running));
+  const progress =
+    override?.progress !== undefined
+      ? override.progress
+      : workerDailySyncRunning
+        ? workerDailySyncProgress
+        : meta.running
+          ? meta.progress ?? null
+          : null;
+  return {
+    ok: true,
+    schedulerActive: true,
+    scheduleTime: '00:00',
+    timezone: APP_TIMEZONE,
+    running,
+    syncRef: meta.syncRef,
+    lastSyncDate: meta.lastSyncDate,
+    lastSyncAt: meta.lastSyncAt,
+    lastSyncSummary: meta.lastSyncSummary,
+    currentGmtDate,
+    syncedToday: meta.lastSyncDate === currentGmtDate,
+    lastTriggerSource: meta.lastTriggerSource,
+    lastTriggerBy: meta.lastTriggerBy,
+    nextScheduledSyncAt: getNextMidnightGmtIso(),
+    checkedCount: meta.checkedCount,
+    scannedCount: meta.scannedCount,
+    priceChangeCount: meta.priceChangeCount,
+    promoChangeCount: meta.promoChangeCount,
+    newPromoCount: meta.newPromoCount,
+    promoUpdatedCount: meta.promoUpdatedCount,
+    endedPromoCount: meta.endedPromoCount,
+    updatedProductsCount: meta.updatedProductsCount,
+    attentionCount: meta.attentionCount,
+    failedCount: meta.failedCount,
+    attentionItems: meta.attentionItems,
+    progress,
+  };
+}
+
+async function runWorkerDailySync(
+  db: D1Database,
+  env: WorkerEnv,
+  options?: {
+    force?: boolean;
+    triggerSource?: 'scheduled' | 'manual';
+    triggeredBy?: string | null;
+  },
+): Promise<DailySyncStatusResponse> {
+  const today = getMonitorDateString();
+  if (workerDailySyncRunning) {
+    return buildWorkerDailySyncStatusResponse(db);
+  }
+  const existingMeta = await readWorkerDailySyncMeta(db);
+  if (!options?.force && existingMeta.lastSyncDate === today) {
+    return buildWorkerDailySyncStatusResponse(db);
+  }
+
+  const effectiveTriggerSource: 'scheduled' | 'manual' =
+    options?.triggerSource ?? (options?.force ? 'manual' : 'scheduled');
+  const effectiveTriggeredBy =
+    options?.triggeredBy ??
+    (effectiveTriggerSource === 'manual' ? 'manual-user' : 'auto-00:00-gmt');
+
+  workerDailySyncRunning = true;
+  const syncRef = `SYNC-${today.replace(/-/g, '')}-${Date.now().toString(36).toUpperCase()}`;
+  const syncStartedAt = new Date().toISOString();
+  workerDailySyncProgress = {
+    phase: 'loading',
+    syncRef,
+    totalCount: 0,
+    processedCount: 0,
+    percent: 0,
+    startedAt: syncStartedAt,
+    priceChangeCount: 0,
+    promoChangeCount: 0,
+    newPromoCount: 0,
+    promoUpdatedCount: 0,
+    endedPromoCount: 0,
+    updatedProductsCount: 0,
+    attentionCount: 0,
+    failedCount: 0,
+  };
+
+  try {
+    await writeWorkerDailySyncMeta(db, {
+      ...existingMeta,
+      running: true,
+      runningStartedAt: syncStartedAt,
+      progress: workerDailySyncProgress,
+    }).catch(() => {});
+
+    const [{results: productRows}, {results: promoRows}] = await Promise.all([
+      db
+        .prepare(
+          `SELECT
+             p.item_code,
+             p.barcode,
+             p.barcodes_json,
+             p.item_name,
+             p.department,
+             p.pack_size,
+             p.type,
+             p.store_branch,
+             pr.selling_price,
+             pr.promo_price,
+             pr.promo_start_date,
+             pr.promo_end_date,
+             pr.wh_qty,
+             pr.shop_qty,
+             pr.sales_qty,
+             pr.grn_date,
+             pr.pen_po
+           FROM products p
+           LEFT JOIN prices pr ON upper(pr.item_code) = upper(p.item_code)
+           ORDER BY upper(p.item_code) ASC`,
+        )
+        .all<Record<string, unknown>>(),
+      db
+        .prepare('SELECT * FROM promo_history ORDER BY detected_at DESC LIMIT 5000')
+        .all<Record<string, unknown>>(),
+    ]);
+
+    const targetRows = (productRows || []).filter(
+      (r) => typeof r.item_code === 'string' && r.item_code.trim().length > 0,
+    );
+
+    const latestPromoByItem = new Map<string, Record<string, unknown>>();
+    for (const pr of promoRows || []) {
+      const code = String(pr.item_code || '').trim().toUpperCase();
+      if (code && !latestPromoByItem.has(code)) {
+        latestPromoByItem.set(code, pr);
+      }
+    }
+
+    let checkedCount = 0;
+    let reachableCount = 0;
+    let priceChangeCount = 0;
+    let promoChangeCount = 0;
+    let newPromoCount = 0;
+    let promoUpdatedCount = 0;
+    let endedPromoCount = 0;
+    let updatedProductsCount = 0;
+    let attentionCount = 0;
+    let failedCount = 0;
+    let consecutiveUpstreamErrors = 0;
+    let abortedDueToUpstream = false;
+    const attentionItems: SyncAttentionItem[] = [];
+    const nowIso = new Date().toISOString();
+
+    workerDailySyncProgress = {
+      phase: 'scanning',
+      syncRef,
+      totalCount: targetRows.length,
+      processedCount: 0,
+      percent: targetRows.length === 0 ? 100 : 0,
+      startedAt: syncStartedAt,
+      priceChangeCount: 0,
+      promoChangeCount: 0,
+      newPromoCount: 0,
+      promoUpdatedCount: 0,
+      endedPromoCount: 0,
+      updatedProductsCount: 0,
+      attentionCount: 0,
+      failedCount: 0,
+    };
+
+    let cursor = 0;
+    async function syncWorker() {
+      while (cursor < targetRows.length) {
+        if (abortedDueToUpstream) break;
+        const idx = cursor;
+        cursor += 1;
+        const row = targetRows[idx];
+        const itemCode = String(row.item_code || '').trim().toUpperCase();
+        if (!itemCode) continue;
+
+        const lookup = await queryUpstreamCatalogWorker(itemCode, env);
+        checkedCount += 1;
+
+        if (lookup.status === 'upstream_error') {
+          consecutiveUpstreamErrors += 1;
+          failedCount += 1;
+          attentionCount += 1;
+          if (attentionItems.length < 25) {
+            attentionItems.push({
+              itemCode,
+              itemName: String(row.item_name || itemCode),
+              reason: lookup.message || 'Upstream catalog lookup failed.',
+              occurredAt: new Date().toISOString(),
+            });
+          }
+          if (
+            reachableCount === 0 &&
+            consecutiveUpstreamErrors >= DAILY_SYNC_CONSECUTIVE_ERROR_ABORT
+          ) {
+            abortedDueToUpstream = true;
+          }
+          continue;
+        }
+
+        consecutiveUpstreamErrors = 0;
+        reachableCount += 1;
+
+        if (lookup.status !== 'found' || !lookup.item) {
+          continue;
+        }
+
+        const live = lookup.item;
+        const liveCode = (live.itemCode || itemCode).trim().toUpperCase();
+        const prevPromoRec = latestPromoByItem.get(liveCode);
+
+        const dbSellingPrice = parseWorkerPrice(row.selling_price);
+        const rawDbPromo = parseWorkerPrice(row.promo_price);
+        const dbPromoPrice =
+          rawDbPromo > 0
+            ? rawDbPromo
+            : prevPromoRec && String(prevPromoRec.promo_status || '') !== 'Ended'
+              ? parseWorkerPrice(prevPromoRec.promo_price)
+              : 0;
+        const prevPromoStart =
+          normalizeMonitorDate(row.promo_start_date) ||
+          normalizeMonitorDate(prevPromoRec?.promo_start_date);
+        const prevPromoEnd =
+          normalizeMonitorDate(row.promo_end_date) ||
+          normalizeMonitorDate(prevPromoRec?.promo_end_date);
+
+        const liveSellingPrice = parseWorkerPrice(live.sellingPrice);
+        const rawLivePromoPrice = parseWorkerPrice(live.promoPrice);
+        const livePromoStart = normalizeMonitorDate(live.promoStartDate);
+        const livePromoEnd = normalizeMonitorDate(live.promoEndDate);
+
+        const livePromoExpiredByDate = Boolean(livePromoEnd && livePromoEnd < today);
+        const hasValidLivePromo = rawLivePromoPrice > 0 && !livePromoExpiredByDate;
+        const effectiveLivePromoPrice = hasValidLivePromo ? rawLivePromoPrice : 0;
+
+        const hasPriceChange =
+          dbSellingPrice > 0 &&
+          liveSellingPrice > 0 &&
+          Math.abs(liveSellingPrice - dbSellingPrice) >= 0.005;
+        const priceDiff = hasPriceChange
+          ? Math.round((liveSellingPrice - dbSellingPrice) * 100) / 100
+          : 0;
+        const priceDiffPct =
+          hasPriceChange && dbSellingPrice > 0
+            ? Math.round((priceDiff / dbSellingPrice) * 10000) / 100
+            : null;
+
+        const isPromoPriceChanged =
+          dbPromoPrice > 0 &&
+          hasValidLivePromo &&
+          Math.abs(effectiveLivePromoPrice - dbPromoPrice) >= 0.005;
+        const isPromoPeriodChanged =
+          dbPromoPrice > 0 &&
+          hasValidLivePromo &&
+          ((Boolean(livePromoStart) && livePromoStart !== prevPromoStart) ||
+            (Boolean(livePromoEnd) && livePromoEnd !== prevPromoEnd));
+
+        const isNewPromo = dbPromoPrice <= 0 && hasValidLivePromo;
+        const isEndedPromo = dbPromoPrice > 0 && !hasValidLivePromo;
+        const hasPromoChange = isPromoPriceChanged;
+        const promoDiff = hasPromoChange
+          ? Math.round((effectiveLivePromoPrice - dbPromoPrice) * 100) / 100
+          : 0;
+        const promoDiffPct =
+          hasPromoChange && dbPromoPrice > 0
+            ? Math.round((promoDiff / dbPromoPrice) * 10000) / 100
+            : null;
+
+        const resolvedSellingPrice = liveSellingPrice > 0 ? liveSellingPrice : dbSellingPrice;
+        const existingBarcode = row.barcode ? String(row.barcode).trim().toUpperCase() : '';
+        const existingBarcodes = new Set<string>();
+        if (existingBarcode) existingBarcodes.add(existingBarcode);
+        if (row.barcodes_json) {
+          try {
+            const parsedBc = JSON.parse(String(row.barcodes_json));
+            if (Array.isArray(parsedBc)) {
+              for (const b of parsedBc) {
+                if (typeof b === 'string' && b.trim()) {
+                  existingBarcodes.add(b.trim().toUpperCase());
+                }
+              }
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+        const mergedBarcodes = new Set<string>(existingBarcodes);
+        const liveBarcode = live.barcode ? String(live.barcode).trim().toUpperCase() : '';
+        if (liveBarcode) mergedBarcodes.add(liveBarcode);
+        if (Array.isArray(live.barcodes)) {
+          for (const b of live.barcodes) {
+            if (typeof b === 'string' && b.trim()) mergedBarcodes.add(b.trim().toUpperCase());
+          }
+        }
+
+        const existingName = String(row.item_name || '').trim();
+        const existingDept = String(row.department || '').trim();
+        const liveName = String(live.itemName || '').trim();
+        const liveDept = String(live.department || '').trim();
+
+        const hasCatalogMetadataChange =
+          Boolean(liveName && liveName !== existingName) ||
+          Boolean(liveDept && liveDept !== existingDept) ||
+          Boolean(liveBarcode && liveBarcode !== existingBarcode) ||
+          mergedBarcodes.size > existingBarcodes.size;
+
+        const anyChange =
+          hasPriceChange || isNewPromo || isEndedPromo || hasPromoChange || isPromoPeriodChanged;
+
+        if (!anyChange && !hasCatalogMetadataChange) {
+          continue;
+        }
+
+        const finalName = liveName || existingName || liveCode;
+        const finalDept = liveDept || existingDept || '';
+        const finalBarcode = liveBarcode || existingBarcode || '';
+        const finalBarcodesJson = JSON.stringify(Array.from(mergedBarcodes));
+        const finalPromoStart = hasValidLivePromo ? livePromoStart || prevPromoStart : '';
+        const finalPromoEnd = hasValidLivePromo ? livePromoEnd || prevPromoEnd : '';
+        const finalSellingPriceStr =
+          resolvedSellingPrice > 0
+            ? String(resolvedSellingPrice)
+            : String(row.selling_price || '');
+        const finalPromoPriceStr = hasValidLivePromo ? String(effectiveLivePromoPrice) : '';
+
+        const stmts = [
+          db
+            .prepare(
+              `INSERT INTO products (
+                 id, item_code, barcode, barcodes_json, item_name, department, pack_size, type, store_branch, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(item_code) DO UPDATE SET
+                 barcode = CASE WHEN excluded.barcode != '' THEN excluded.barcode ELSE products.barcode END,
+                 barcodes_json = excluded.barcodes_json,
+                 item_name = CASE WHEN excluded.item_name != '' THEN excluded.item_name ELSE products.item_name END,
+                 department = CASE WHEN excluded.department != '' THEN excluded.department ELSE products.department END,
+                 pack_size = CASE WHEN excluded.pack_size != '' THEN excluded.pack_size ELSE products.pack_size END,
+                 type = CASE WHEN excluded.type != '' THEN excluded.type ELSE products.type END,
+                 updated_at = excluded.updated_at`,
+            )
+            .bind(
+              liveCode,
+              liveCode,
+              finalBarcode,
+              finalBarcodesJson,
+              finalName,
+              finalDept,
+              String(live.packSize || row.pack_size || ''),
+              String(live.type || row.type || ''),
+              String(row.store_branch || 'Demaadi'),
+              nowIso,
+              nowIso,
+            ),
+          db
+            .prepare(
+              `INSERT INTO prices (
+                 id, item_code, barcode, selling_price, promo_price, promo_start_date, promo_end_date,
+                 currency, store, wh_qty, shop_qty, sales_qty, grn_date, pen_po, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, 'GHS', ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(item_code) DO UPDATE SET
+                 barcode = CASE WHEN excluded.barcode != '' THEN excluded.barcode ELSE prices.barcode END,
+                 selling_price = CASE WHEN excluded.selling_price != '' THEN excluded.selling_price ELSE prices.selling_price END,
+                 promo_price = excluded.promo_price,
+                 promo_start_date = excluded.promo_start_date,
+                 promo_end_date = excluded.promo_end_date,
+                 wh_qty = excluded.wh_qty,
+                 shop_qty = excluded.shop_qty,
+                 sales_qty = excluded.sales_qty,
+                 grn_date = CASE WHEN excluded.grn_date != '' THEN excluded.grn_date ELSE prices.grn_date END,
+                 pen_po = excluded.pen_po,
+                 updated_at = excluded.updated_at`,
+            )
+            .bind(
+              liveCode,
+              liveCode,
+              finalBarcode,
+              finalSellingPriceStr,
+              finalPromoPriceStr,
+              finalPromoStart,
+              finalPromoEnd,
+              String(row.store_branch || 'Demaadi'),
+              String(live.wh || row.wh_qty || '0'),
+              String(live.shop || row.shop_qty || '0'),
+              String(live.sales || row.sales_qty || '0'),
+              String(live.grnDate || row.grn_date || ''),
+              String(live.penPo || row.pen_po || '0'),
+              nowIso,
+            ),
+        ];
+
+        if (anyChange) {
+          const categories: PriceComparisonCategory[] = [];
+          if (hasPriceChange) categories.push('price_change');
+          if (hasPromoChange) categories.push('promo_change');
+          if (isNewPromo) categories.push('new_promo');
+          if (isEndedPromo) categories.push('ended_promo');
+
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO price_comparisons (
+                   id, report_date, item_code, barcode, item_name, department,
+                   db_selling_price, db_promo_price, live_selling_price, live_promo_price,
+                   price_diff, price_diff_pct, promo_diff, promo_diff_pct,
+                   has_price_change, has_promo_change, is_new_promo, is_ended_promo,
+                   categories_json, checked_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                   barcode = excluded.barcode,
+                   item_name = excluded.item_name,
+                   department = excluded.department,
+                   db_selling_price = excluded.db_selling_price,
+                   db_promo_price = excluded.db_promo_price,
+                   live_selling_price = excluded.live_selling_price,
+                   live_promo_price = excluded.live_promo_price,
+                   price_diff = excluded.price_diff,
+                   price_diff_pct = excluded.price_diff_pct,
+                   promo_diff = excluded.promo_diff,
+                   promo_diff_pct = excluded.promo_diff_pct,
+                   has_price_change = excluded.has_price_change,
+                   has_promo_change = excluded.has_promo_change,
+                   is_new_promo = excluded.is_new_promo,
+                   is_ended_promo = excluded.is_ended_promo,
+                   categories_json = excluded.categories_json,
+                   checked_at = excluded.checked_at`,
+              )
+              .bind(
+                `${today}::${liveCode}`,
+                today,
+                liveCode,
+                finalBarcode,
+                finalName,
+                finalDept || 'GENERAL',
+                dbSellingPrice,
+                dbPromoPrice,
+                resolvedSellingPrice,
+                effectiveLivePromoPrice,
+                priceDiff,
+                priceDiffPct,
+                promoDiff,
+                promoDiffPct,
+                hasPriceChange ? 1 : 0,
+                hasPromoChange ? 1 : 0,
+                isNewPromo ? 1 : 0,
+                isEndedPromo ? 1 : 0,
+                JSON.stringify(categories),
+                nowIso,
+              ),
+          );
+
+          if (hasPriceChange) {
+            stmts.push(
+              db
+                .prepare(
+                  `INSERT INTO price_history (
+                     id, item_code, barcode, item_name, department,
+                     previous_price, new_price, price_diff, price_diff_pct, change_type,
+                     date_recorded, detected_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     new_price = excluded.new_price,
+                     price_diff = excluded.price_diff,
+                     price_diff_pct = excluded.price_diff_pct,
+                     change_type = excluded.change_type,
+                     detected_at = excluded.detected_at`,
+                )
+                .bind(
+                  `${today}::${liveCode}::${syncRef}`,
+                  liveCode,
+                  finalBarcode,
+                  finalName,
+                  finalDept || 'GENERAL',
+                  dbSellingPrice,
+                  liveSellingPrice,
+                  priceDiff,
+                  priceDiffPct,
+                  priceDiff > 0 ? 'increase' : 'reduction',
+                  today,
+                  nowIso,
+                ),
+            );
+          }
+
+          if (
+            isNewPromo ||
+            isEndedPromo ||
+            hasPromoChange ||
+            isPromoPeriodChanged ||
+            (hasPriceChange && hasValidLivePromo)
+          ) {
+            const promoStatus = isEndedPromo
+              ? 'Ended'
+              : computePromoLifecycleStatus({
+                  promoPrice: effectiveLivePromoPrice,
+                  promoStartDate: finalPromoStart,
+                  promoEndDate: finalPromoEnd,
+                  todayStr: today,
+                });
+            const changeReason = isNewPromo
+              ? 'new_promo'
+              : isEndedPromo
+                ? 'ended'
+                : hasPromoChange
+                  ? 'price_changed'
+                  : isPromoPeriodChanged
+                    ? 'period_changed'
+                    : 'regular_price_changed';
+            stmts.push(
+              db
+                .prepare(
+                  `INSERT INTO promo_history (
+                     id, item_code, barcode, item_name, department,
+                     normal_price, promo_price, promo_start_date, promo_end_date,
+                     date_recorded, promo_status, change_reason, ended_date, detected_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     normal_price = excluded.normal_price,
+                     promo_price = excluded.promo_price,
+                     promo_start_date = excluded.promo_start_date,
+                     promo_end_date = excluded.promo_end_date,
+                     promo_status = excluded.promo_status,
+                     change_reason = excluded.change_reason,
+                     ended_date = excluded.ended_date,
+                     detected_at = excluded.detected_at`,
+                )
+                .bind(
+                  `${today}::${liveCode}::${syncRef}`,
+                  liveCode,
+                  finalBarcode,
+                  finalName,
+                  finalDept || 'GENERAL',
+                  resolvedSellingPrice,
+                  isEndedPromo ? dbPromoPrice : effectiveLivePromoPrice,
+                  isEndedPromo ? prevPromoStart || '' : finalPromoStart,
+                  isEndedPromo ? livePromoEnd || prevPromoEnd || today : finalPromoEnd,
+                  today,
+                  promoStatus,
+                  changeReason,
+                  isEndedPromo ? livePromoEnd || prevPromoEnd || today : '',
+                  nowIso,
+                ),
+            );
+          }
+        }
+
+        try {
+          await db.batch(stmts);
+          updatedProductsCount += 1;
+          if (hasPriceChange) priceChangeCount += 1;
+          if (hasPromoChange) promoChangeCount += 1;
+          if (isNewPromo) newPromoCount += 1;
+          if (hasPromoChange || isPromoPeriodChanged) promoUpdatedCount += 1;
+          if (isEndedPromo) endedPromoCount += 1;
+        } catch (err) {
+          failedCount += 1;
+          attentionCount += 1;
+          if (attentionItems.length < 25) {
+            attentionItems.push({
+              itemCode: liveCode,
+              itemName: finalName,
+              reason: err instanceof Error ? err.message : 'Database update failed.',
+              occurredAt: new Date().toISOString(),
+            });
+          }
+        }
+
+        if (checkedCount % 25 === 0) {
+          const pct =
+            targetRows.length > 0
+              ? Math.min(100, Math.round((checkedCount / targetRows.length) * 100))
+              : 100;
+          workerDailySyncProgress = {
+            phase: 'scanning',
+            syncRef,
+            totalCount: targetRows.length,
+            processedCount: checkedCount,
+            percent: pct,
+            currentItemCode: liveCode,
+            startedAt: syncStartedAt,
+            priceChangeCount,
+            promoChangeCount,
+            newPromoCount,
+            promoUpdatedCount,
+            endedPromoCount,
+            updatedProductsCount,
+            attentionCount,
+            failedCount,
+          };
+        }
+      }
+    }
+
+    if (targetRows.length > 0) {
+      await Promise.all(
+        Array.from(
+          {length: Math.min(DAILY_SYNC_CONCURRENCY, Math.max(1, targetRows.length))},
+          () => syncWorker(),
+        ),
+      );
+    }
+
+    // Status-sync existing promo history records (marks expired promos as Ended without deleting audit history)
+    const syncCompleted = !abortedDueToUpstream && (reachableCount > 0 || targetRows.length === 0);
+    if (syncCompleted && promoRows && promoRows.length > 0) {
+      const statusUpdates = [];
+      for (const r of promoRows) {
+        const rec: PromoHistoryRecord = {
+          id: String(r.id),
+          itemCode: String(r.item_code),
+          itemName: String(r.item_name),
+          department: String(r.department || ''),
+          normalPrice: Number(r.normal_price || 0),
+          promoPrice: Number(r.promo_price || 0),
+          promoStartDate: String(r.promo_start_date || ''),
+          promoEndDate: String(r.promo_end_date || ''),
+          dateRecorded: String(r.date_recorded),
+          promoStatus:
+            r.promo_status === 'Upcoming' || r.promo_status === 'Ended' ? r.promo_status : 'Active',
+          changeReason: (r.change_reason as PromoHistoryRecord['changeReason']) || 'new_promo',
+          endedDate: r.ended_date ? String(r.ended_date) : undefined,
+          detectedAt: String(r.detected_at),
+        };
+        const verdict = evaluatePromoHistoryRetention(rec, today);
+        if (verdict.updatedRecord) {
+          statusUpdates.push(
+            db
+              .prepare('UPDATE promo_history SET promo_status = ?, ended_date = ? WHERE id = ?')
+              .bind(verdict.updatedRecord.promoStatus, verdict.updatedRecord.endedDate || '', rec.id),
+          );
+        }
+      }
+      if (statusUpdates.length > 0) {
+        await db.batch(statusUpdates).catch(() => {});
+      }
+    }
+
+    const summary = syncCompleted
+      ? `Sync ${syncRef} complete — scanned ${checkedCount} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`
+      : abortedDueToUpstream
+        ? `Sync ${syncRef} stopped early — live catalog portal unreachable (existing database preserved).`
+        : `Sync ${syncRef} scanned ${checkedCount} item(s); live catalog portal was unreachable (existing database preserved).`;
+
+    const finishedAt = new Date().toISOString();
+    const nextMeta: StoredWorkerDailySyncMeta = {
+      syncRef,
+      lastSyncDate: syncCompleted ? today : existingMeta.lastSyncDate,
+      lastSyncAt: finishedAt,
+      lastSyncSummary: summary,
+      lastTriggerSource: effectiveTriggerSource,
+      lastTriggerBy: effectiveTriggeredBy,
+      checkedCount,
+      scannedCount: checkedCount,
+      priceChangeCount,
+      promoChangeCount,
+      newPromoCount,
+      promoUpdatedCount,
+      endedPromoCount,
+      updatedProductsCount,
+      attentionCount,
+      failedCount,
+      attentionItems,
+      running: false,
+      runningStartedAt: null,
+      progress: null,
+    };
+
+    await writeWorkerDailySyncMeta(db, nextMeta);
+    return buildWorkerDailySyncStatusResponse(db, {running: false, progress: null});
+  } finally {
+    workerDailySyncRunning = false;
+    workerDailySyncProgress = null;
+  }
+}
+
+async function handleApiRoute(
+  request: Request,
+  env: WorkerEnv,
+  pathname: string,
+  ctx?: WorkerExecutionContext,
+): Promise<Response> {
   if (request.method === 'OPTIONS') {
     return optionsResponse(request, env);
   }
@@ -1956,6 +2783,124 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
     return jsonResponse(request, {ok: true, removedPriceCount, removedPromoCount});
   }
 
+  // Daily Midnight Sync Status & Manual Trigger (Cloudflare Worker + D1)
+  if (pathname === '/api/catalog/daily-sync/status' && request.method === 'GET') {
+    try {
+      const status = await buildWorkerDailySyncStatusResponse(db);
+      return jsonResponse(request, status, 200, undefined, env);
+    } catch (err) {
+      return jsonResponse(
+        request,
+        {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Unable to load daily sync status.',
+        },
+        500,
+        undefined,
+        env,
+      );
+    }
+  }
+
+  if (pathname === '/api/catalog/daily-sync/run' && request.method === 'POST') {
+    try {
+      const auth = await getSessionUser(db, request);
+      if (!auth) {
+        return jsonResponse(
+          request,
+          {ok: false, message: 'Authentication required.'},
+          401,
+          undefined,
+          env,
+        );
+      }
+      if (isBlockedAccountStatus(auth.user.status)) {
+        return jsonResponse(
+          request,
+          {ok: false, status: auth.user.status, message: 'Account access restricted.'},
+          403,
+          undefined,
+          env,
+        );
+      }
+      if (auth.user.status === 'pending') {
+        return jsonResponse(
+          request,
+          {ok: false, status: auth.user.status, message: 'Your account is pending approval.'},
+          403,
+          undefined,
+          env,
+        );
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        force?: unknown;
+        async?: unknown;
+      };
+      const force = body.force !== false;
+      const runAsync = body.async === true;
+      const triggerSource: 'scheduled' | 'manual' = force ? 'manual' : 'scheduled';
+      const triggeredBy = force
+        ? auth.user.username || auth.user.email || 'manual-user'
+        : 'auto-00:00-gmt';
+
+      if (runAsync && ctx?.waitUntil) {
+        if (!workerDailySyncRunning) {
+          const startedAt = new Date().toISOString();
+          const pendingProgress: DailySyncProgress = {
+            phase: 'loading',
+            syncRef: `SYNC-${getMonitorDateString().replace(/-/g, '')}-PENDING`,
+            totalCount: 0,
+            processedCount: 0,
+            percent: 0,
+            startedAt,
+            priceChangeCount: 0,
+            promoChangeCount: 0,
+            newPromoCount: 0,
+            promoUpdatedCount: 0,
+            endedPromoCount: 0,
+            updatedProductsCount: 0,
+            attentionCount: 0,
+            failedCount: 0,
+          };
+          const task = runWorkerDailySync(db, env, {
+            force,
+            triggerSource,
+            triggeredBy,
+          }).catch((err) => {
+            console.error('[Demaadi Worker Sync] Async run failed:', err);
+          });
+          ctx.waitUntil(task);
+          const snapshot = await buildWorkerDailySyncStatusResponse(db, {
+            running: true,
+            progress: workerDailySyncProgress ?? pendingProgress,
+          });
+          return jsonResponse(request, snapshot, 202, undefined, env);
+        }
+        const status = await buildWorkerDailySyncStatusResponse(db);
+        return jsonResponse(request, status, 202, undefined, env);
+      }
+
+      const status = await runWorkerDailySync(db, env, {
+        force,
+        triggerSource,
+        triggeredBy,
+      });
+      return jsonResponse(request, status, 200, undefined, env);
+    } catch (err) {
+      return jsonResponse(
+        request,
+        {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Daily sync failed.',
+        },
+        500,
+        undefined,
+        env,
+      );
+    }
+  }
+
   // Application Version API
   if (pathname === '/api/app/version' && request.method === 'GET') {
     const resp = jsonResponse(request, {
@@ -2548,11 +3493,15 @@ async function handleApiRoute(request: Request, env: WorkerEnv, pathname: string
 }
 
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: WorkerEnv,
+    ctx?: WorkerExecutionContext,
+  ): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith('/api/') || url.pathname === '/health') {
-      return handleApiRoute(request, env, url.pathname);
+      return handleApiRoute(request, env, url.pathname, ctx);
     }
 
     if (env.ASSETS) {
@@ -2560,5 +3509,29 @@ export default {
     }
 
     return new Response('Static assets binding ASSETS is not configured.', {status: 500});
+  },
+
+  async scheduled(
+    _controller: unknown,
+    env: WorkerEnv,
+    ctx?: WorkerExecutionContext,
+  ): Promise<void> {
+    if (!env.DB) return;
+    const task = ensureD1Schema(env.DB)
+      .then(() =>
+        runWorkerDailySync(env.DB, env, {
+          force: false,
+          triggerSource: 'scheduled',
+          triggeredBy: 'auto-00:00-gmt',
+        }),
+      )
+      .catch((err) => {
+        console.error('[Demaadi 00:00 GMT Cron Sync] Failed:', err);
+      });
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(task);
+    } else {
+      await task;
+    }
   },
 };
