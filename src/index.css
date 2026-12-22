@@ -31,6 +31,8 @@
   --theme-tile-3-ink: #FFFFFF;
   --theme-tile-3-muted: #D1FAE5;
   --theme-tile-3-accent: #FCD116;
+  --app-text-scale: 1;
+  --app-font-size: calc(0.875rem * var(--app-text-scale, 1));
 }
 
 @layer base {
@@ -42,6 +44,7 @@
     margin: 0;
     padding: 0;
     font-family: var(--font-sans);
+    font-size: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
     scroll-behavior: smooth;
     overflow-x: clip;
     overscroll-behavior: none;
@@ -57,6 +60,33 @@
   .font-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Equalize all typography sizes globally and drive them from the Font Setting */
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6,
+  p,
+  span,
+  a,
+  li,
+  label,
+  button,
+  input,
+  select,
+  textarea,
+  th,
+  td,
+  small,
+  strong,
+  em,
+  code,
+  pre,
+  div {
+    font-size: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1))) !important;
   }
 }
 
@@ -170,26 +200,29 @@
   max-height: 36dvh;
 }
 
-/* 2x default text scale across the app, dynamically controlled by settings (--app-text-scale) */
-.app-scaled-surface {
-  --text-xs: calc(clamp(1.02rem, 3.1vw, 1.5rem) * var(--app-text-scale, 1));
-  --text-sm: calc(clamp(1.14rem, 3.5vw, 1.75rem) * var(--app-text-scale, 1));
-  --text-base: calc(clamp(1.28rem, 4.1vw, 2rem) * var(--app-text-scale, 1));
-  --text-lg: calc(clamp(1.45rem, 4.6vw, 2.25rem) * var(--app-text-scale, 1));
-  --text-xl: calc(clamp(1.65rem, 5.2vw, 2.5rem) * var(--app-text-scale, 1));
-  --text-2xl: calc(clamp(1.85rem, 5.8vw, 3rem) * var(--app-text-scale, 1));
-  --text-3xl: calc(clamp(2.05rem, 6.5vw, 3.75rem) * var(--app-text-scale, 1));
+/* Unified global text scale across every surface, driven by settings (--app-text-scale) */
+.app-scaled-surface,
+.receipt-standard-scale {
+  --text-xs: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
+  --text-sm: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
+  --text-base: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
+  --text-lg: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
+  --text-xl: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
+  --text-2xl: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
+  --text-3xl: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1)));
 }
 
-/* Preserve previously reversed compact receipt page font sizes at 1x while still controlled by settings */
-.receipt-standard-scale {
-  --text-xs: calc(0.75rem * var(--app-text-scale, 1));
-  --text-sm: calc(0.875rem * var(--app-text-scale, 1));
-  --text-base: calc(1rem * var(--app-text-scale, 1));
-  --text-lg: calc(1.125rem * var(--app-text-scale, 1));
-  --text-xl: calc(1.25rem * var(--app-text-scale, 1));
-  --text-2xl: calc(1.5rem * var(--app-text-scale, 1));
-  --text-3xl: calc(1.875rem * var(--app-text-scale, 1));
+/* Override utility & arbitrary Tailwind font-size classes so every font stays equal */
+[class*="text-["],
+.text-xs,
+.text-sm,
+.text-base,
+.text-lg,
+.text-xl,
+.text-2xl,
+.text-3xl,
+.text-4xl {
+  font-size: var(--app-font-size, calc(0.875rem * var(--app-text-scale, 1))) !important;
 }
 
 @media (min-width: 1024px) {

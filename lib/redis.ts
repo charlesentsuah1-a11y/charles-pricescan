@@ -842,7 +842,15 @@ export async function deleteUserRecord(target: RedisUserRecord): Promise<void> {
 export async function createSession(email: string): Promise<{token: string; expiresAt: string}> {
   const normEmail = normalizeEmail(email);
   const token = crypto.randomBytes(32).toString('hex');
-  await getRedis().set(`session:${token}`, normEmail, {ex: SESSION_TTL_SECONDS});
+  const key = `session:${token}`;
+  await getRedis().set(key, normEmail, {ex: SESSION_TTL_SECONDS});
+  if (isUpstashConfigured()) {
+    try {
+      await getLocalRedisFallback().set(key, normEmail, {ex: SESSION_TTL_SECONDS});
+    } catch {
+      // Non-fatal fallback mirror failure
+    }
+  }
   return {
     token,
     expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
@@ -852,21 +860,50 @@ export async function createSession(email: string): Promise<{token: string; expi
 export async function getSessionEmail(token: string): Promise<string | null> {
   const cleanToken = token.trim();
   if (!cleanToken) return null;
-  const email = await getRedis().get<string>(`session:${cleanToken}`);
-  if (!email) return null;
-  return normalizeEmail(String(email));
+  const key = `session:${cleanToken}`;
+  const email = await getRedis().get<string>(key);
+  if (email) {
+    return normalizeEmail(String(email));
+  }
+  if (isUpstashConfigured()) {
+    try {
+      const fallbackEmail = await getLocalRedisFallback().get<string>(key);
+      if (fallbackEmail) {
+        return normalizeEmail(String(fallbackEmail));
+      }
+    } catch {
+      // Non-fatal fallback read failure
+    }
+  }
+  return null;
 }
 
 export async function refreshSession(token: string): Promise<void> {
   const cleanToken = token.trim();
   if (!cleanToken) return;
-  await getRedis().expire(`session:${cleanToken}`, SESSION_TTL_SECONDS);
+  const key = `session:${cleanToken}`;
+  await getRedis().expire(key, SESSION_TTL_SECONDS);
+  if (isUpstashConfigured()) {
+    try {
+      await getLocalRedisFallback().expire(key, SESSION_TTL_SECONDS);
+    } catch {
+      // Non-fatal fallback mirror failure
+    }
+  }
 }
 
 export async function deleteSession(token: string): Promise<void> {
   const cleanToken = token.trim();
   if (!cleanToken) return;
-  await getRedis().del(`session:${cleanToken}`);
+  const key = `session:${cleanToken}`;
+  await getRedis().del(key);
+  if (isUpstashConfigured()) {
+    try {
+      await getLocalRedisFallback().del(key);
+    } catch {
+      // Non-fatal fallback mirror failure
+    }
+  }
 }
 
 // --- App Data Collections in Redis (Hash + List of IDs) ---

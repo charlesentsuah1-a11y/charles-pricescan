@@ -120,7 +120,20 @@ let seedPromise: Promise<void> | null = null;
 let dailySyncPromise: Promise<DatabaseStats> | null = null;
 let authTokenGetter: () => string | null = () => null;
 let unauthorizedHandler: ((reason?: string) => void) | null = null;
+let tokenRefreshedHandler: ((token: string, user?: AuthUser) => void) | null = null;
 let inMemoryDeviceId: string | null = null;
+
+const PERSISTED_AUTH_TOKEN_FALLBACK_KEY = 'demaadi_auth_token_v1';
+
+function readFallbackAuthToken(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PERSISTED_AUTH_TOKEN_FALLBACK_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 export function getOrCreateClientDeviceId(): string {
   if (inMemoryDeviceId) {
@@ -137,9 +150,11 @@ export function getOrCreateClientDeviceId(): string {
 export function setCatalogAuthCallbacks(options: {
   getToken: () => string | null;
   onUnauthorized?: (reason?: string) => void;
+  onTokenRefreshed?: (token: string, user?: AuthUser) => void;
 }): void {
   authTokenGetter = options.getToken;
   unauthorizedHandler = options.onUnauthorized ?? null;
+  tokenRefreshedHandler = options.onTokenRefreshed ?? null;
 }
 
 interface AuthedFetchOptions extends RequestInit {
@@ -148,7 +163,7 @@ interface AuthedFetchOptions extends RequestInit {
 
 async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promise<Response> {
   const {skipUnauthorizedRedirect = false, ...fetchInit} = init;
-  const tokenUsed = authTokenGetter();
+  const tokenUsed = authTokenGetter() || readFallbackAuthToken();
   const headers = new Headers(fetchInit.headers);
   if (tokenUsed) {
     headers.set('Authorization', `Bearer ${tokenUsed}`);
@@ -161,41 +176,52 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
     headers,
   });
 
+  if (response.status === 401) {
+    try {
+      const refreshHeaders = new Headers({
+        'X-Device-Id': getOrCreateClientDeviceId(),
+      });
+      if (tokenUsed) {
+        refreshHeaders.set('Authorization', `Bearer ${tokenUsed}`);
+      }
+      const sessionRes = await fetch(apiUrl('/api/auth/session'), {
+        method: 'GET',
+        credentials: 'include',
+        headers: refreshHeaders,
+      });
+      if (sessionRes.ok) {
+        const sessionBody = (await sessionRes.json().catch(() => ({}))) as {
+          token?: string;
+          user?: AuthUser;
+        };
+        if (sessionBody.token) {
+          tokenRefreshedHandler?.(sessionBody.token, sessionBody.user);
+          const retryHeaders = new Headers(fetchInit.headers);
+          retryHeaders.set('Authorization', `Bearer ${sessionBody.token}`);
+          retryHeaders.set('X-Device-Id', getOrCreateClientDeviceId());
+          return fetch(apiUrl(input), {
+            credentials: 'include',
+            ...fetchInit,
+            headers: retryHeaders,
+          });
+        }
+      }
+      if (!skipUnauthorizedRedirect && tokenUsed && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
+    } catch {
+      // Network error during verification
+    }
+    return response;
+  }
+
   if (
     !skipUnauthorizedRedirect &&
     tokenUsed &&
-    (response.status === 401 || response.status === 403) &&
+    response.status === 403 &&
     unauthorizedHandler
   ) {
-    if (authTokenGetter() !== tokenUsed) {
-      return response;
-    }
-    if (response.status === 401) {
-      try {
-        const sessionRes = await fetch(apiUrl('/api/auth/session'), {
-          method: 'GET',
-          credentials: 'include',
-          headers: {
-            'X-Device-Id': getOrCreateClientDeviceId(),
-          },
-        });
-        if (sessionRes.ok) {
-          const sessionBody = (await sessionRes.json().catch(() => ({}))) as {token?: string};
-          if (sessionBody.token) {
-            const retryHeaders = new Headers(fetchInit.headers);
-            retryHeaders.set('Authorization', `Bearer ${sessionBody.token}`);
-            retryHeaders.set('X-Device-Id', getOrCreateClientDeviceId());
-            return fetch(apiUrl(input), {
-              credentials: 'include',
-              ...fetchInit,
-              headers: retryHeaders,
-            });
-          }
-        }
-        unauthorizedHandler();
-      } catch {
-        // Network error during verification
-      }
+    if ((authTokenGetter() || readFallbackAuthToken()) !== tokenUsed) {
       return response;
     }
 
@@ -4281,6 +4307,23 @@ export async function syncDailyHistoryFromServer(): Promise<void> {
   ]);
 }
 
+export async function getPendingOfflineSyncCount(): Promise<number> {
+  try {
+    const db = await openDatabase();
+    const [pendingReceipts, pendingScans, pendingUsage] = await Promise.all([
+      getMeta<unknown[]>(db, META_PENDING_RECEIPTS).catch(() => []),
+      getMeta<unknown[]>(db, META_PENDING_D1_SCANS).catch(() => []),
+      getMeta<number>(db, META_PENDING_USAGE_USES).catch(() => 0),
+    ]);
+    const rCount = Array.isArray(pendingReceipts) ? pendingReceipts.length : 0;
+    const sCount = Array.isArray(pendingScans) ? pendingScans.length : 0;
+    const uCount = typeof pendingUsage === 'number' && pendingUsage > 0 ? 1 : 0;
+    return rCount + sCount + uCount;
+  } catch {
+    return 0;
+  }
+}
+
 export async function triggerServerDailySyncWithResult(options?: {
   force?: boolean;
   async?: boolean;
@@ -4289,7 +4332,7 @@ export async function triggerServerDailySyncWithResult(options?: {
     return {
       ok: false,
       status: null,
-      error: 'No internet connection detected. Reconnect to run a manual sync.',
+      error: 'Offline mode — online synchronization is unavailable until reconnected.',
     };
   }
   const force = options?.force ?? true;
@@ -4299,7 +4342,6 @@ export async function triggerServerDailySyncWithResult(options?: {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({force, async: runAsync}),
-      skipUnauthorizedRedirect: true,
     });
     const rawBody = (await res.json().catch(() => ({}))) as Partial<DailySyncStatusResponse> & {
       message?: string;
@@ -4307,7 +4349,7 @@ export async function triggerServerDailySyncWithResult(options?: {
     if (!res.ok) {
       const errorMsg =
         res.status === 401
-          ? 'Please sign in online to trigger a manual sync.'
+          ? 'Online sync session could not be verified — check connection or sign in again.'
           : res.status === 403
             ? rawBody.message || 'You do not have permission to run a manual sync.'
             : rawBody.message || `Manual sync failed (HTTP ${res.status}).`;

@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import express, {type NextFunction, type Request, type Response} from 'express';
 import {
   type RedisUserRecord,
@@ -1262,18 +1264,7 @@ export function createAuthRouter(): express.Router {
         getAppUsageSummary(),
       ]);
 
-      const now = new Date().toISOString();
-      const validatedUsers: RedisUserRecord[] = [];
-      for (const u of allUsers) {
-        if (u.status !== 'approved') {
-          const updated = await updateExistingUser(u, {...u, status: 'approved', updatedAt: now});
-          validatedUsers.push(updated);
-        } else {
-          validatedUsers.push(u);
-        }
-      }
-
-      const sorted = [...validatedUsers].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const sorted = [...allUsers].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
       res.json({
         users: sorted.map(toPublicUser),
@@ -1287,6 +1278,480 @@ export function createAuthRouter(): express.Router {
       next(err);
     }
   });
+
+  // --- Legacy Account Recovery & Migration Audit (Admin-only, never exposes credentials/hashes) ---
+
+  interface ParsedLegacyUserRow {
+    sourceFile: string;
+    id: string;
+    username: string;
+    email: string;
+    fullName: string;
+    phoneNumber?: string;
+    storeBranch?: string;
+    role: UserRole;
+    status: UserStatus;
+    passwordHash: string;
+    subscriptionStatus?: SubscriptionStatus;
+    trialStartedAt?: string;
+    trialExpiresAt?: string;
+    subscriptionStartDate?: string;
+    subscriptionEndDate?: string;
+    momoPaymentNumber?: string;
+    momoNetwork?: 'MTN' | 'Telecel' | 'AT';
+    paystackReference?: string;
+    createdAt: string;
+    updatedAt: string;
+    lastLoginAt?: string;
+    signInCount?: number;
+  }
+
+  interface LegacyMigrationAccountEntry {
+    id: string;
+    username: string;
+    email: string;
+    fullName: string;
+    storeBranch?: string;
+    role: UserRole;
+    status: UserStatus;
+    createdAt: string;
+    lastLoginAt?: string;
+    sources: string[];
+    migrationStatus: 'exists' | 'missing' | 'duplicate' | 'needs_review';
+    note: string;
+  }
+
+  interface LegacyMigrationLogEntry {
+    reconciledAt: string;
+    triggeredBy: string;
+    backupKey: string | null;
+    importedCount: number;
+    skippedExistingCount: number;
+    skippedDuplicateCount: number;
+    failedCount: number;
+    importedEmails: string[];
+  }
+
+  function parseSqlTuple(raw: string): Array<string | null> {
+    const values: Array<string | null> = [];
+    let i = 0;
+    const len = raw.length;
+    while (i < len) {
+      while (i < len && /\s/.test(raw[i]!)) i += 1;
+      if (i >= len) break;
+      if (raw[i] === "'") {
+        i += 1;
+        let out = '';
+        while (i < len) {
+          if (raw[i] === "'" && raw[i + 1] === "'") {
+            out += "'";
+            i += 2;
+          } else if (raw[i] === "'") {
+            i += 1;
+            break;
+          } else {
+            out += raw[i]!;
+            i += 1;
+          }
+        }
+        values.push(out);
+      } else {
+        let token = '';
+        while (i < len && raw[i] !== ',') {
+          token += raw[i]!;
+          i += 1;
+        }
+        const trimmed = token.trim();
+        values.push(trimmed.toUpperCase() === 'NULL' ? null : trimmed);
+      }
+      while (i < len && /\s/.test(raw[i]!)) i += 1;
+      if (raw[i] === ',') i += 1;
+    }
+    return values;
+  }
+
+  function extractClosingParen(text: string, openIndex: number): number {
+    let depth = 0;
+    let inString = false;
+    for (let i = openIndex; i < text.length; i += 1) {
+      const ch = text[i]!;
+      if (inString) {
+        if (ch === "'" && text[i + 1] === "'") {
+          i += 1;
+        } else if (ch === "'") {
+          inString = false;
+        }
+      } else if (ch === "'") {
+        inString = true;
+      } else if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function parseLegacySqlUsers(fileName: 'd1-users.sql' | 'd1-seed.sql'): {
+    available: boolean;
+    rows: ParsedLegacyUserRow[];
+  } {
+    const dataDir = path.resolve(process.cwd(), 'data');
+    const resolved = path.resolve(dataDir, fileName);
+    if (!resolved.startsWith(dataDir + path.sep) || !fs.existsSync(resolved)) {
+      return {available: false, rows: []};
+    }
+
+    const sql = fs.readFileSync(resolved, 'utf8');
+    const rows: ParsedLegacyUserRow[] = [];
+    const marker = 'INSERT INTO users (';
+    let cursor = 0;
+
+    while (cursor < sql.length) {
+      const startIdx = sql.indexOf(marker, cursor);
+      if (startIdx === -1) break;
+      const colsOpen = startIdx + 'INSERT INTO users '.length;
+      const colsClose = extractClosingParen(sql, colsOpen);
+      if (colsClose === -1) break;
+      const valuesMarkerIdx = sql.indexOf('VALUES', colsClose);
+      if (valuesMarkerIdx === -1) break;
+      const valsOpen = sql.indexOf('(', valuesMarkerIdx);
+      if (valsOpen === -1) break;
+      const valsClose = extractClosingParen(sql, valsOpen);
+      if (valsClose === -1) break;
+      cursor = valsClose + 1;
+
+      const cols = sql
+        .slice(colsOpen + 1, colsClose)
+        .split(',')
+        .map((c) => c.trim().replace(/^["'`]|["'`]$/g, '').toLowerCase());
+      const vals = parseSqlTuple(sql.slice(valsOpen + 1, valsClose));
+      if (cols.length !== vals.length) continue;
+
+      const record: Record<string, string | null> = {};
+      for (let idx = 0; idx < cols.length; idx += 1) {
+        record[cols[idx]!] = vals[idx] ?? null;
+      }
+
+      const id = (record.id || '').trim();
+      const email = normalizeEmail(record.email || '');
+      const username = normalizeUsername(record.username || '');
+      const passwordHash = (record.password_hash || '').trim();
+      if (!id || !email || !username) continue;
+
+      const rawRole = (record.role || '').toLowerCase();
+      const role: UserRole = rawRole === 'admin' ? 'admin' : 'user';
+      const rawStatus = (record.status || '').toLowerCase();
+      const status: UserStatus =
+        rawStatus === 'pending' || rawStatus === 'rejected' || rawStatus === 'suspended'
+          ? rawStatus
+          : 'approved';
+      const rawSub = (record.subscription_status || '').toLowerCase();
+      const subscriptionStatus: SubscriptionStatus | undefined =
+        rawSub === 'trial' || rawSub === 'active' || rawSub === 'expired' || rawSub === 'exempt'
+          ? rawSub
+          : undefined;
+      const rawNetwork = (record.momo_network || '').trim();
+      const momoNetwork =
+        rawNetwork === 'MTN' || rawNetwork === 'Telecel' || rawNetwork === 'AT'
+          ? rawNetwork
+          : undefined;
+      const parsedSignIns = Number.parseInt(record.sign_in_count || '0', 10);
+
+      rows.push({
+        sourceFile: fileName,
+        id,
+        username,
+        email,
+        fullName: (record.full_name || username).trim().slice(0, 80),
+        phoneNumber: record.phone_number?.trim() || undefined,
+        storeBranch: record.store_branch?.trim() || undefined,
+        role,
+        status,
+        passwordHash,
+        subscriptionStatus,
+        trialStartedAt: record.signup_date?.trim() || undefined,
+        trialExpiresAt: record.trial_end_date?.trim() || undefined,
+        subscriptionStartDate: record.subscription_start_date?.trim() || undefined,
+        subscriptionEndDate: record.subscription_end_date?.trim() || undefined,
+        momoPaymentNumber: record.momo_payment_number?.trim() || undefined,
+        momoNetwork,
+        paystackReference: record.paystack_reference?.trim() || undefined,
+        createdAt: record.created_at?.trim() || new Date().toISOString(),
+        updatedAt: record.updated_at?.trim() || new Date().toISOString(),
+        lastLoginAt: record.last_login_at?.trim() || undefined,
+        signInCount: Number.isFinite(parsedSignIns) && parsedSignIns >= 0 ? parsedSignIns : 0,
+      });
+    }
+
+    return {available: true, rows};
+  }
+
+  async function buildLegacyMigrationAudit() {
+    const liveUsers = await listAllUsers();
+    const d1UsersParsed = parseLegacySqlUsers('d1-users.sql');
+    const d1SeedParsed = parseLegacySqlUsers('d1-seed.sql');
+
+    const liveByEmail = new Map<string, RedisUserRecord>();
+    const liveById = new Map<string, RedisUserRecord>();
+    const liveByUsername = new Map<string, RedisUserRecord>();
+    for (const u of liveUsers) {
+      liveByEmail.set(normalizeEmail(u.email), u);
+      liveById.set(u.id, u);
+      liveByUsername.set(normalizeUsername(u.username), u);
+    }
+
+    const discovered = new Map<
+      string,
+      {row: ParsedLegacyUserRow; sources: Set<string>; conflict: boolean}
+    >();
+
+    for (const source of [d1UsersParsed, d1SeedParsed]) {
+      for (const row of source.rows) {
+        const key = row.email;
+        const existing = discovered.get(key);
+        if (existing) {
+          existing.sources.add(row.sourceFile);
+          if (existing.row.id !== row.id || existing.row.username !== row.username) {
+            existing.conflict = true;
+          }
+        } else {
+          discovered.set(key, {
+            row,
+            sources: new Set([row.sourceFile]),
+            conflict: false,
+          });
+        }
+      }
+    }
+
+    const accounts: LegacyMigrationAccountEntry[] = [];
+    const missingRows: ParsedLegacyUserRow[] = [];
+    let alreadyExisting = 0;
+    let duplicateCount = 0;
+    let needsReviewCount = 0;
+
+    // Include live users in report (read-only, zero credential exposure)
+    const seenEmails = new Set<string>();
+    for (const [email, entry] of discovered.entries()) {
+      seenEmails.add(email);
+      const liveMatchByEmail = liveByEmail.get(email);
+      const liveMatchById = liveById.get(entry.row.id);
+      const liveMatchByUsername = liveByUsername.get(entry.row.username);
+
+      const hasValidHash = Boolean(
+        entry.row.passwordHash && entry.row.passwordHash.includes(':'),
+      );
+
+      let migrationStatus: LegacyMigrationAccountEntry['migrationStatus'] = 'missing';
+      let note = 'Present in legacy SQL archive and ready to import.';
+
+      if (liveMatchByEmail) {
+        alreadyExisting += 1;
+        migrationStatus = 'exists';
+        note = 'Verified in active database.';
+      } else if (liveMatchById || liveMatchByUsername) {
+        duplicateCount += 1;
+        migrationStatus = 'duplicate';
+        note = 'Matches an existing account ID or username — skipped to prevent duplicates.';
+      } else if (entry.conflict || !hasValidHash) {
+        needsReviewCount += 1;
+        migrationStatus = 'needs_review';
+        note = entry.conflict
+          ? 'Conflicting ID/username across archive files.'
+          : 'Missing compatible password hash format.';
+      } else {
+        missingRows.push(entry.row);
+      }
+
+      accounts.push({
+        id: entry.row.id,
+        username: entry.row.username,
+        email: entry.row.email,
+        fullName: entry.row.fullName,
+        storeBranch: entry.row.storeBranch,
+        role: entry.row.role,
+        status: entry.row.status,
+        createdAt: entry.row.createdAt,
+        lastLoginAt: entry.row.lastLoginAt,
+        sources: Array.from(entry.sources),
+        migrationStatus,
+        note,
+      });
+    }
+
+    for (const live of liveUsers) {
+      const email = normalizeEmail(live.email);
+      if (seenEmails.has(email)) continue;
+      alreadyExisting += 1;
+      accounts.push({
+        id: live.id,
+        username: live.username,
+        email: live.email,
+        fullName: live.fullName,
+        storeBranch: live.storeBranch,
+        role: live.role,
+        status: live.status,
+        createdAt: live.createdAt,
+        lastLoginAt: live.lastLoginAt,
+        sources: ['active-db'],
+        migrationStatus: 'exists',
+        note: 'Active database record.',
+      });
+    }
+
+    let lastMigrationLog: LegacyMigrationLogEntry | null = null;
+    try {
+      const redis = getRedis();
+      const rawLog = await redis.get<string | LegacyMigrationLogEntry>('users:migration_log');
+      if (rawLog) {
+        lastMigrationLog =
+          typeof rawLog === 'string'
+            ? (JSON.parse(rawLog) as LegacyMigrationLogEntry)
+            : rawLog;
+      }
+    } catch {
+      lastMigrationLog = null;
+    }
+
+    const backendStatus = getRedisBackendStatus();
+    return {
+      report: {
+        generatedAt: new Date().toISOString(),
+        activeBackend: backendStatus,
+        remoteSourcesReachable: backendStatus === 'upstash-redis',
+        sources: [
+          {
+            name: 'active-db',
+            available: true,
+            count: liveUsers.length,
+          },
+          {
+            name: 'd1-users.sql',
+            available: d1UsersParsed.available,
+            count: d1UsersParsed.rows.length,
+          },
+          {
+            name: 'd1-seed.sql',
+            available: d1SeedParsed.available,
+            count: d1SeedParsed.rows.length,
+          },
+        ],
+        totalDiscovered: accounts.length,
+        alreadyExisting,
+        missingCount: missingRows.length,
+        duplicateCount,
+        failedCount: 0,
+        needsReviewCount,
+        accounts: accounts.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        lastMigrationLog,
+      },
+      missingRows,
+      liveUsers,
+    };
+  }
+
+  router.get(
+    '/admin/users/migration-report',
+    requireApprovedUser,
+    requireAdmin,
+    async (_req, res, next) => {
+      try {
+        const {report} = await buildLegacyMigrationAudit();
+        res.json(report);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/users/reconcile-legacy',
+    requireApprovedUser,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const {report, missingRows, liveUsers} = await buildLegacyMigrationAudit();
+        const redis = getRedis();
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupKey = `users:backup:${timestamp}`;
+        let backupSaved: string | null = null;
+
+        if (missingRows.length > 0) {
+          await redis.set(
+            backupKey,
+            JSON.stringify(liveUsers.map(toPublicUser)),
+          );
+          backupSaved = backupKey;
+        }
+
+        let importedCount = 0;
+        let failedCount = 0;
+        const importedEmails: string[] = [];
+
+        for (const row of missingRows) {
+          try {
+            if (
+              (await userExistsByEmail(row.email)) ||
+              (await getUserById(row.id)) ||
+              (await getUserByUsername(row.username))
+            ) {
+              continue;
+            }
+            const record: RedisUserRecord = {
+              id: row.id,
+              name: row.fullName,
+              fullName: row.fullName,
+              email: row.email,
+              username: row.username,
+              storeBranch: row.storeBranch,
+              passwordHash: row.passwordHash,
+              role: row.role === 'admin' ? 'admin' : 'user',
+              status: row.status,
+              createdAt: row.createdAt,
+              updatedAt: new Date().toISOString(),
+              lastLoginAt: row.lastLoginAt,
+              signInCount: row.signInCount ?? 0,
+              subscriptionStatus: row.subscriptionStatus,
+              trialStartedAt: row.trialStartedAt,
+              trialExpiresAt: row.trialExpiresAt,
+              subscriptionStartDate: row.subscriptionStartDate,
+              subscriptionEndDate: row.subscriptionEndDate,
+              momoPaymentNumber: row.momoPaymentNumber,
+              momoNetwork: row.momoNetwork,
+              paystackReference: row.paystackReference,
+            };
+            await saveNewUser(record);
+            importedCount += 1;
+            importedEmails.push(row.email);
+          } catch {
+            failedCount += 1;
+          }
+        }
+
+        const logEntry: LegacyMigrationLogEntry = {
+          reconciledAt: new Date().toISOString(),
+          triggeredBy: req.authUser?.username || 'admin',
+          backupKey: backupSaved,
+          importedCount,
+          skippedExistingCount: report.alreadyExisting,
+          skippedDuplicateCount: report.duplicateCount,
+          failedCount,
+          importedEmails,
+        };
+        await redis.set('users:migration_log', JSON.stringify(logEntry));
+
+        const updated = await buildLegacyMigrationAudit();
+        res.json({
+          ...updated.report,
+          reconciliationResult: logEntry,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   router.post('/admin/users', requireApprovedUser, requireAdmin, async (req, res, next) => {
     try {

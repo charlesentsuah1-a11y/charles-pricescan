@@ -38,26 +38,40 @@ export function saveScaleIndex(index: number): void {
   }
 }
 
+export const BASE_UNIFIED_FONT_REM = 0.875; // 14px at 1x scale
+
+export function applyGlobalTextScale(textScale: number): void {
+  if (typeof document === 'undefined') {
+    return;
+  }
+  const safeScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
+  const root = document.documentElement;
+  root.style.setProperty('--app-text-scale', String(safeScale));
+  root.style.setProperty('--app-font-size', `calc(${BASE_UNIFIED_FONT_REM}rem * ${safeScale})`);
+}
+
 export function scaledClampStyle(
-  minRem: number,
-  vw: number,
-  maxRem: number,
+  _minRem: number,
+  _vw: number,
+  _maxRem: number,
   textScale = 1,
-  lineHeight = 1.2,
+  lineHeight = 1.35,
 ): CSSProperties {
+  const safeScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
   return {
-    fontSize: `calc(clamp(${minRem}rem, ${vw}vw, ${maxRem}rem) * ${textScale})`,
+    fontSize: `var(--app-font-size, calc(${BASE_UNIFIED_FONT_REM}rem * ${safeScale}))`,
     lineHeight,
   };
 }
 
 export function scaledRemStyle(
-  baseRem: number,
+  _baseRem: number,
   textScale = 1,
-  lineHeight = 1.2,
+  lineHeight = 1.35,
 ): CSSProperties {
+  const safeScale = Number.isFinite(textScale) && textScale > 0 ? textScale : 1;
   return {
-    fontSize: `calc(${baseRem}rem * ${textScale})`,
+    fontSize: `var(--app-font-size, calc(${BASE_UNIFIED_FONT_REM}rem * ${safeScale}))`,
     lineHeight,
   };
 }

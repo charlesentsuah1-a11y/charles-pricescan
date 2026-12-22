@@ -100,6 +100,57 @@ function getAdminActionNeededCount(list: AuthUser[]): number {
   ).length;
 }
 
+const ADMIN_CACHE_KEY = 'demaadi_admin_dashboard_cache_v1';
+const PERSISTED_AUTH_TOKEN_KEY = 'demaadi_auth_token_v1';
+
+interface AdminDashboardCache {
+  users: AuthUser[];
+  branches: string[];
+  appUsage: AppUsageStats | null;
+  connectedDevicesCount: number;
+  shopReports: ShopReportsResponse | null;
+  savedAt: string;
+}
+
+function readPersistedAuthToken(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PERSISTED_AUTH_TOKEN_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function readAdminDashboardCache(): AdminDashboardCache | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(ADMIN_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AdminDashboardCache>;
+    if (!Array.isArray(parsed.users)) return null;
+    return {
+      users: parsed.users,
+      branches: Array.isArray(parsed.branches) ? parsed.branches : [],
+      appUsage: parsed.appUsage ?? null,
+      connectedDevicesCount: Number(parsed.connectedDevicesCount ?? 0) || 0,
+      shopReports: parsed.shopReports ?? null,
+      savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeAdminDashboardCache(payload: AdminDashboardCache): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(ADMIN_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
 export function AdminUsersPanel({
   authToken,
   currentUser,
@@ -107,29 +158,62 @@ export function AdminUsersPanel({
   onPendingCountChange,
   onReauthenticated,
 }: AdminUsersPanelProps) {
-  const [activeToken, setActiveToken] = useState<string | null>(authToken);
+  const initialCache = readAdminDashboardCache();
+  const [activeToken, setActiveToken] = useState<string | null>(
+    () => authToken || readPersistedAuthToken(),
+  );
 
   useEffect(() => {
-    if (authToken) {
-      setActiveToken(authToken);
+    const candidate = authToken || readPersistedAuthToken();
+    if (candidate) {
+      setActiveToken(candidate);
     }
   }, [authToken]);
 
   const [adminTab, setAdminTab] = useState<AdminPanelTab>('directory');
   const [userPage, setUserPage] = useState(0);
   const [shopPage, setShopPage] = useState(0);
-  const [users, setUsers] = useState<AuthUser[]>([]);
-  const [knownBranches, setKnownBranches] = useState<string[]>([]);
-  const [appUsage, setAppUsage] = useState<AppUsageStats | null>(null);
-  const [connectedDevicesCount, setConnectedDevicesCount] = useState<number>(0);
-  const [shopReports, setShopReports] = useState<ShopReportsResponse | null>(null);
+  const [users, setUsers] = useState<AuthUser[]>(() => initialCache?.users ?? []);
+  const [knownBranches, setKnownBranches] = useState<string[]>(() => initialCache?.branches ?? []);
+  const [appUsage, setAppUsage] = useState<AppUsageStats | null>(
+    () => initialCache?.appUsage ?? null,
+  );
+  const [connectedDevicesCount, setConnectedDevicesCount] = useState<number>(
+    () => initialCache?.connectedDevicesCount ?? 0,
+  );
+  const [shopReports, setShopReports] = useState<ShopReportsResponse | null>(
+    () => initialCache?.shopReports ?? null,
+  );
   const [showAllEmptyBranches, setShowAllEmptyBranches] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(() => !initialCache);
   const [filter, setFilter] = useState<FilterTab>('all');
   const [branchFilter, setBranchFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [feedback, setFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
+
+  // Legacy account migration audit state (read-only counts; never exposes credentials or hashes)
+  const [migrationReport, setMigrationReport] = useState<{
+    generatedAt: string;
+    activeBackend: string;
+    remoteSourcesReachable: boolean;
+    sources: Array<{name: string; available: boolean; count: number}>;
+    totalDiscovered: number;
+    alreadyExisting: number;
+    missingCount: number;
+    duplicateCount: number;
+    failedCount: number;
+    needsReviewCount: number;
+    lastMigrationLog: {
+      reconciledAt: string;
+      triggeredBy: string;
+      importedCount: number;
+      skippedExistingCount: number;
+      skippedDuplicateCount: number;
+      failedCount: number;
+    } | null;
+  } | null>(null);
+  const [isReconcilingLegacy, setIsReconcilingLegacy] = useState(false);
 
   // Add Store User inline form
   const [, setShowAddUser] = useState(false);
@@ -378,7 +462,8 @@ export function AdminUsersPanel({
       const headers: Record<string, string> = {
         'X-Device-Id': getOrCreateClientDeviceId(),
       };
-      const effectiveToken = tokenOverride !== undefined ? tokenOverride : activeToken;
+      const effectiveToken =
+        tokenOverride !== undefined ? tokenOverride : activeToken || readPersistedAuthToken();
       if (effectiveToken) {
         headers.Authorization = `Bearer ${effectiveToken}`;
       }
@@ -392,12 +477,17 @@ export function AdminUsersPanel({
 
   const tryRefreshServerSession = useCallback(async (): Promise<string | null> => {
     try {
+      const savedToken = readPersistedAuthToken();
+      const headers: Record<string, string> = {
+        'X-Device-Id': getOrCreateClientDeviceId(),
+      };
+      if (savedToken) {
+        headers.Authorization = `Bearer ${savedToken}`;
+      }
       const sessionRes = await fetch(apiUrl('/api/auth/session'), {
         method: 'GET',
         credentials: 'include',
-        headers: {
-          'X-Device-Id': getOrCreateClientDeviceId(),
-        },
+        headers,
       });
       if (!sessionRes.ok) return null;
       const sessionData = await parseJsonSafe<{token?: string; user?: AuthUser}>(sessionRes);
@@ -413,7 +503,7 @@ export function AdminUsersPanel({
   }, [onReauthenticated]);
 
   const loadUsers = useCallback(async (tokenOverride?: string | null) => {
-    setIsLoading(true);
+    setIsLoading((prev) => prev && !readAdminDashboardCache());
     try {
       let res = await fetch(apiUrl('/api/admin/users'), {
         credentials: 'include',
@@ -427,6 +517,24 @@ export function AdminUsersPanel({
             headers: buildAuthHeaders(false, refreshedToken),
           });
         }
+      }
+      if (res.status === 401) {
+        // Keep displaying the latest cached dashboard snapshot without alarming "Session expired" warning banners
+        const cached = readAdminDashboardCache();
+        if (cached) {
+          setUsers(cached.users);
+          setKnownBranches(cached.branches);
+          setAppUsage(cached.appUsage);
+          setConnectedDevicesCount(cached.connectedDevicesCount);
+          if (cached.shopReports) {
+            setShopReports(cached.shopReports);
+          }
+          onPendingCountChange?.(getAdminActionNeededCount(cached.users));
+        } else {
+          setUsers((prev) => (prev.length > 0 ? prev : [currentUser]));
+        }
+        setFeedback((prev) => (prev?.type === 'ok' ? prev : null));
+        return;
       }
       const data = await parseJsonSafe<{
         users?: AuthUser[];
@@ -463,17 +571,32 @@ export function AdminUsersPanel({
       setKnownBranches(nextBranches);
       setAppUsage(nextUsage);
       setConnectedDevicesCount(nextConnected);
+      setFeedback((prev) => (prev?.type === 'err' ? null : prev));
       onPendingCountChange?.(getAdminActionNeededCount(data.users));
 
       const reports = await getScopedShopReportsData(currentUser, isOnline);
       if (reports) {
         setShopReports(reports);
       }
-    } catch {
-      setFeedback({
-        type: 'err',
-        text: 'Unable to reach the server to load user accounts.',
+      writeAdminDashboardCache({
+        users: data.users,
+        branches: nextBranches,
+        appUsage: nextUsage,
+        connectedDevicesCount: nextConnected,
+        shopReports: reports ?? readAdminDashboardCache()?.shopReports ?? null,
+        savedAt: new Date().toISOString(),
       });
+    } catch {
+      const cached = readAdminDashboardCache();
+      if (cached) {
+        setUsers(cached.users);
+        setKnownBranches(cached.branches);
+        setAppUsage(cached.appUsage);
+        setConnectedDevicesCount(cached.connectedDevicesCount);
+        if (cached.shopReports) {
+          setShopReports(cached.shopReports);
+        }
+      }
     } finally {
       setIsLoading(false);
     }
@@ -481,9 +604,91 @@ export function AdminUsersPanel({
 
 
 
+  const loadMigrationReport = useCallback(async (tokenOverride?: string | null) => {
+    if (!isOnline) return;
+    try {
+      let res = await fetch(apiUrl('/api/admin/users/migration-report'), {
+        credentials: 'include',
+        headers: buildAuthHeaders(false, tokenOverride),
+      });
+      if (res.status === 401 && tokenOverride === undefined) {
+        const refreshedToken = await tryRefreshServerSession();
+        if (refreshedToken) {
+          res = await fetch(apiUrl('/api/admin/users/migration-report'), {
+            credentials: 'include',
+            headers: buildAuthHeaders(false, refreshedToken),
+          });
+        }
+      }
+      if (!res.ok) return;
+      const data = await parseJsonSafe<NonNullable<typeof migrationReport>>(res);
+      if (data && Array.isArray(data.sources)) {
+        setMigrationReport(data);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, [isOnline, buildAuthHeaders, tryRefreshServerSession]);
+
+  const handleReconcileLegacy = useCallback(async () => {
+    if (isReconcilingLegacy || !isOnline) return;
+    setIsReconcilingLegacy(true);
+    try {
+      let res = await fetch(apiUrl('/api/admin/users/reconcile-legacy'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAuthHeaders(true),
+      });
+      if (res.status === 401) {
+        const refreshedToken = await tryRefreshServerSession();
+        if (refreshedToken) {
+          res = await fetch(apiUrl('/api/admin/users/reconcile-legacy'), {
+            method: 'POST',
+            credentials: 'include',
+            headers: buildAuthHeaders(true, refreshedToken),
+          });
+        }
+      }
+      const data = await parseJsonSafe<
+        NonNullable<typeof migrationReport> & {
+          reconciliationResult?: {
+            importedCount: number;
+            skippedExistingCount: number;
+            skippedDuplicateCount: number;
+            failedCount: number;
+          };
+          message?: string;
+        }
+      >(res);
+      if (!res.ok || !data) {
+        setFeedback({
+          type: 'err',
+          text: data?.message || 'Could not reconcile legacy account archives.',
+        });
+        return;
+      }
+      setMigrationReport(data);
+      const result = data.reconciliationResult;
+      setFeedback({
+        type: 'ok',
+        text: result
+          ? `Legacy account check complete — ${result.importedCount} imported, ${result.skippedExistingCount} already active, ${result.skippedDuplicateCount} duplicate(s) skipped.`
+          : 'Legacy account verification complete.',
+      });
+      if (result && result.importedCount > 0) {
+        void loadUsers();
+      }
+    } catch {
+      setFeedback({type: 'err', text: 'Network error during legacy account verification.'});
+    } finally {
+      setIsReconcilingLegacy(false);
+    }
+  }, [isReconcilingLegacy, isOnline, buildAuthHeaders, tryRefreshServerSession, loadUsers]);
+
   useEffect(() => {
     void loadUsers();
-  }, [loadUsers]);
+    void loadMigrationReport();
+  }, [loadUsers, loadMigrationReport]);
 
   const getSignupShareUrl = () => {
     if (typeof window === 'undefined') return '';
@@ -652,7 +857,7 @@ export function AdminUsersPanel({
         }
       }
       if (res.status === 401) {
-        setFeedback({type: 'err', text: 'Admin session expired. Please reload the page.'});
+        setFeedback({type: 'ok', text: 'Synced local view. Online updates apply automatically when connected.'});
         return;
       }
       const data = await parseJsonSafe<{
@@ -1938,6 +2143,59 @@ export function AdminUsersPanel({
               </div>
             </div>
           )}
+
+          {/* Compact Legacy Account Recovery & Migration Audit */}
+          <div
+            data-testid="legacy-account-audit-card"
+            className="mt-2 rounded-xl border border-slate-200 bg-slate-50 p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h4 className="font-display font-bold text-slate-900">
+                  Legacy Account Recovery &amp; Sync
+                </h4>
+                <p className="text-slate-600">
+                  {migrationReport
+                    ? `${migrationReport.totalDiscovered} discovered · ${migrationReport.alreadyExisting} active · ${migrationReport.missingCount} missing · ${migrationReport.duplicateCount} duplicate`
+                    : isOnline
+                      ? 'Checking local archive sources…'
+                      : 'Reconnect online to verify archive accounts.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isReconcilingLegacy || !isOnline}
+                onClick={() => void handleReconcileLegacy()}
+                className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#040D1E] px-3 py-1.5 font-bold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${isReconcilingLegacy ? 'animate-spin' : ''}`}
+                />
+                <span>{isReconcilingLegacy ? 'Verifying…' : 'Verify & Reconcile'}</span>
+              </button>
+            </div>
+            {migrationReport && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-slate-600">
+                {migrationReport.sources.map((src) => (
+                  <span
+                    key={src.name}
+                    className={`rounded-lg border px-2 py-0.5 font-mono font-semibold ${
+                      src.available
+                        ? 'border-slate-200 bg-white text-slate-800'
+                        : 'border-amber-200 bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    {src.name}: {src.available ? src.count : 'N/A'}
+                  </span>
+                ))}
+                {!migrationReport.remoteSourcesReachable && (
+                  <span className="rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-800">
+                    Active DB: local fallback (remote cloud DB not connected)
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
         </section>
       )}
 

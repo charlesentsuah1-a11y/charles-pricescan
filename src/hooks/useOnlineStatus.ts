@@ -8,10 +8,12 @@ const FAILURES_BEFORE_OFFLINE = 2;
 const DB_STATUS_EVENT = 'demaadi:db-status';
 
 export type ConnectionIssue = 'none' | 'internet' | 'database';
+export type ConnectionMode = 'online' | 'offline' | 'reconnecting';
 
 export interface ConnectionStatus {
   isOnline: boolean;
   issue: ConnectionIssue;
+  mode: ConnectionMode;
 }
 
 export function reportSourceDbStatus(ok: boolean): void {
@@ -71,7 +73,7 @@ async function probeServerReachability(): Promise<'ok' | 'internet' | 'database'
 export function useConnectionStatus(): ConnectionStatus {
   const [status, setStatus] = useState<ConnectionStatus>(() => {
     const online = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
-    return {isOnline: online, issue: online ? 'none' : 'internet'};
+    return {isOnline: online, issue: online ? 'none' : 'internet', mode: online ? 'online' : 'offline'};
   });
 
   useEffect(() => {
@@ -95,7 +97,7 @@ export function useConnectionStatus(): ConnectionStatus {
       if (!active || probeInFlight) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         consecutiveFailures = FAILURES_BEFORE_OFFLINE;
-        setStatus({isOnline: false, issue: 'internet'});
+        setStatus({isOnline: false, issue: 'internet', mode: 'offline'});
         scheduleNext(false);
         return;
       }
@@ -106,20 +108,23 @@ export function useConnectionStatus(): ConnectionStatus {
         if (result === 'ok') {
           consecutiveFailures = 0;
           setStatus((prev) =>
-            prev.isOnline && prev.issue === 'none' ? prev : {isOnline: true, issue: 'none'},
+            prev.isOnline && prev.issue === 'none' && prev.mode === 'online'
+              ? prev
+              : {isOnline: true, issue: 'none', mode: 'online'},
           );
           scheduleNext(true);
         } else if (result === 'database') {
           consecutiveFailures = 0;
-          setStatus({isOnline: true, issue: 'database'});
+          setStatus({isOnline: true, issue: 'database', mode: 'reconnecting'});
           scheduleNext(false);
         } else {
           consecutiveFailures += 1;
           if (consecutiveFailures >= FAILURES_BEFORE_OFFLINE) {
-            setStatus({isOnline: false, issue: 'internet'});
+            setStatus({isOnline: false, issue: 'internet', mode: 'offline'});
             scheduleNext(false);
           } else {
             // Re-verify quickly before switching to offline mode on a single slow response
+            setStatus((prev) => (prev.mode === 'reconnecting' ? prev : {...prev, mode: 'reconnecting'}));
             scheduleNext(false);
           }
         }
@@ -130,28 +135,34 @@ export function useConnectionStatus(): ConnectionStatus {
 
     const handleOnline = () => {
       consecutiveFailures = 0;
-      setStatus({isOnline: true, issue: 'none'});
+      setStatus((prev) =>
+        prev.isOnline && prev.issue === 'none' && prev.mode === 'online'
+          ? prev
+          : {isOnline: true, issue: 'none', mode: 'reconnecting'},
+      );
       void checkConnectivity();
     };
 
     const handleOffline = () => {
       consecutiveFailures = FAILURES_BEFORE_OFFLINE;
-      setStatus({isOnline: false, issue: 'internet'});
+      setStatus({isOnline: false, issue: 'internet', mode: 'offline'});
       scheduleNext(false);
     };
 
     const handleDbStatus = (event: Event) => {
       const ok = Boolean((event as CustomEvent<{ok?: boolean}>).detail?.ok);
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        setStatus({isOnline: false, issue: 'internet'});
+        setStatus({isOnline: false, issue: 'internet', mode: 'offline'});
         return;
       }
       setStatus((prev) => {
         if (!prev.isOnline) return prev;
         if (ok) {
-          return prev.issue === 'database' ? {isOnline: true, issue: 'none'} : prev;
+          return prev.issue === 'database' || prev.mode === 'reconnecting'
+            ? {isOnline: true, issue: 'none', mode: 'online'}
+            : prev;
         }
-        return prev.issue === 'database' ? prev : {isOnline: true, issue: 'database'};
+        return prev.issue === 'database' ? prev : {isOnline: true, issue: 'database', mode: 'reconnecting'};
       });
     };
 

@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import {AdBannerBar} from './components/AdBannerBar.tsx';
 import {AuthGate, type AuthSuccessOptions} from './components/AuthGate.tsx';
-import {ConnectionLostBadge} from './components/ConnectionLostBadge.tsx';
+import {ConnectionLostBadge, ConnectionModePill} from './components/ConnectionLostBadge.tsx';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {SubscriptionLockScreen} from './components/SubscriptionLockScreen.tsx';
 import {
@@ -46,7 +46,12 @@ import {
   saveOfflineActiveSession,
   saveOnlineAuthSession,
 } from './utils/offlineAuth.ts';
-import {TEXT_SCALE_STEPS, loadSavedScaleIndex, saveScaleIndex} from './utils/textScale.ts';
+import {
+  TEXT_SCALE_STEPS,
+  applyGlobalTextScale,
+  loadSavedScaleIndex,
+  saveScaleIndex,
+} from './utils/textScale.ts';
 import {
   type AppThemeId,
   applyAppTheme,
@@ -100,6 +105,7 @@ import {
   fetchStockReceipts,
   getDatabaseStats,
   getOrCreateClientDeviceId,
+  getPendingOfflineSyncCount,
   getTodayDateString,
   linkBarcodeToItem,
   lookupItemSmart,
@@ -140,6 +146,30 @@ type ActivePanel =
   | 'admin';
 
 const ONLINE_SESSION_FLAG_KEY = 'demaadi_has_online_session_v1';
+const PERSISTED_AUTH_TOKEN_KEY = 'demaadi_auth_token_v1';
+
+function loadPersistedAuthToken(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PERSISTED_AUTH_TOKEN_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedAuthToken(token: string | null): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (token && token.trim()) {
+      window.localStorage.setItem(PERSISTED_AUTH_TOKEN_KEY, token.trim());
+    } else {
+      window.localStorage.removeItem(PERSISTED_AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function setOnlineSessionFlag(active: boolean): void {
   try {
@@ -220,7 +250,7 @@ function lockPortraitOrientation(): void {
 }
 
 export default function App() {
-  const {isOnline, issue: connectionIssue} = useConnectionStatus();
+  const {isOnline, issue: connectionIssue, mode: connectionMode} = useConnectionStatus();
 
   // Authentication & role state backed by Upstash Redis session cookie
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
@@ -291,6 +321,8 @@ export default function App() {
   const [dailySyncStatus, setDailySyncStatus] = useState<DailySyncStatusResponse | null>(null);
   const [manualSyncNotice, setManualSyncNotice] = useState<{ok: boolean; text: string} | null>(null);
   const [reportSyncActive, setReportSyncActive] = useState(false);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [canFullscreen] = useState(() => isFullscreenSupported());
@@ -318,6 +350,7 @@ export default function App() {
   const hasRecordedSessionUseRef = useRef(false);
   const prevOnlineRef = useRef(isOnline);
   const lastPendingCountRef = useRef<number | null>(null);
+  const reconnectNoticeTimerRef = useRef<number | null>(null);
   const feedbackModeRef = useRef<ScanFeedbackMode>(feedbackMode);
   feedbackModeRef.current = feedbackMode;
 
@@ -340,7 +373,8 @@ export default function App() {
 
   useEffect(() => {
     saveScaleIndex(scaleIndex);
-  }, [scaleIndex]);
+    applyGlobalTextScale(textScale);
+  }, [scaleIndex, textScale]);
 
   useEffect(() => {
     applyAppTheme(themeId);
@@ -618,11 +652,59 @@ export default function App() {
     }
   }, [activePanel, reportInitialTab, reportPreset, barcode]);
 
+  const refreshPendingSyncCount = useCallback(async () => {
+    try {
+      const count = await getPendingOfflineSyncCount();
+      setPendingSyncCount(count);
+    } catch {
+      // Ignore pending count read errors
+    }
+  }, []);
+
+  const showReconnectNotice = useCallback((message: string) => {
+    setReconnectNotice(message);
+    if (reconnectNoticeTimerRef.current !== null) {
+      window.clearTimeout(reconnectNoticeTimerRef.current);
+    }
+    reconnectNoticeTimerRef.current = window.setTimeout(() => {
+      setReconnectNotice(null);
+      reconnectNoticeTimerRef.current = null;
+    }, 5000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (reconnectNoticeTimerRef.current !== null) {
+        window.clearTimeout(reconnectNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleUnauthorized = useCallback(
-    (_reason?: string) => {
-      // Never expire the user's session or reset their active screen; preserve local session and quietly re-verify online
-      authTokenRef.current = null;
-      setAuthToken(null);
+    (reason?: string) => {
+      const normalized = (reason || '').toLowerCase();
+      const isExplicitAccountBlock =
+        normalized.includes('suspended') ||
+        normalized.includes('rejected') ||
+        normalized.includes('deactivated') ||
+        normalized.includes('disabled') ||
+        normalized.includes('trial_expired') ||
+        normalized.includes('trial expired');
+      if (isExplicitAccountBlock) {
+        authTokenRef.current = null;
+        setAuthToken(null);
+        savePersistedAuthToken(null);
+        clearActiveMomoSession();
+        clearCachedActiveSession();
+        setOnlineSessionFlag(false);
+        setIsOfflineSession(false);
+        setCurrentUser(null);
+        setMomoUser(null);
+        setAuthNotice(reason || 'Your account access has been updated by an administrator.');
+        void refreshAuthStatus();
+        return;
+      }
+      // Preserve local session on transient auth failures and re-verify online quietly
       setIsOfflineSession(true);
       void refreshAuthStatus();
     },
@@ -631,8 +713,19 @@ export default function App() {
 
   useEffect(() => {
     setCatalogAuthCallbacks({
-      getToken: () => authTokenRef.current,
+      getToken: () => authTokenRef.current || loadPersistedAuthToken(),
       onUnauthorized: handleUnauthorized,
+      onTokenRefreshed: (token, user) => {
+        authTokenRef.current = token;
+        setAuthToken(token);
+        savePersistedAuthToken(token);
+        setIsOfflineSession(false);
+        setOnlineSessionFlag(true);
+        if (user) {
+          setCurrentUser(user);
+          void saveOnlineAuthSession(user);
+        }
+      },
     });
   }, [handleUnauthorized]);
 
@@ -665,7 +758,7 @@ export default function App() {
     };
   }, []);
 
-  // On page load: check localStorage MoMo session, online session cookie, and cached offline session
+  // On page load: strictly ONLINE-FIRST — verify with server before falling back to local/offline session
   useEffect(() => {
     let active = true;
     const bootstrapEpoch = authEpochRef.current;
@@ -674,79 +767,131 @@ export default function App() {
       const today = getLocalDateString();
       setTodayDateStr(today);
 
-      const localMomo = restoreActiveMomoSession(today);
-      if (localMomo && active && bootstrapEpoch === authEpochRef.current) {
-        hasRecordedSessionUseRef.current = true;
-        authTokenRef.current = null;
-        setAuthToken(null);
-        setIsOfflineSession(false);
-        setMomoUser(localMomo.user);
-        setCurrentUser(momoUserToAuthUser(localMomo.user, today));
-        setAuthNotice(null);
-        setAuthStatusLoaded(true);
-        void recordLocalAppUse('session', !navigator.onLine);
-        void refreshAuthStatus();
-        return;
-      }
+      const savedToken = loadPersistedAuthToken();
+      let serverReachable = false;
 
       if (navigator.onLine) {
         try {
+          const sessionHeaders: Record<string, string> = {};
+          if (savedToken) {
+            sessionHeaders.Authorization = `Bearer ${savedToken}`;
+          }
           const res = await fetchWithTimeout(
             '/api/auth/session',
-            {method: 'GET', credentials: 'include'},
+            {method: 'GET', credentials: 'include', headers: sessionHeaders},
             5000,
           );
+          serverReachable = true;
+
           if (res.ok && active && bootstrapEpoch === authEpochRef.current) {
             const data = (await res.json()) as Partial<AuthSessionResponse>;
-            if (data.token && data.user && data.user.status === 'approved') {
-              hasRecordedSessionUseRef.current = true;
-              authTokenRef.current = data.token;
-              setAuthToken(data.token);
-              setIsOfflineSession(false);
-              setOnlineSessionFlag(true);
-              setMomoUser(null);
-              setCurrentUser(data.user);
-              setAuthNotice(null);
-              setAuthStatusLoaded(true);
-              void saveOnlineAuthSession(data.user);
-              void recordLocalAppUse('session', false);
-              void refreshAuthStatus();
-              return;
-            }
-          }
-          if (res.status === 403 && active && bootstrapEpoch === authEpochRef.current) {
-            const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
-            if (errData.code === 'TRIAL_EXPIRED' && errData.user) {
+            if (data.token && data.user) {
+              if (data.user.status === 'approved') {
+                hasRecordedSessionUseRef.current = true;
+                authTokenRef.current = data.token;
+                setAuthToken(data.token);
+                savePersistedAuthToken(data.token);
+                setIsOfflineSession(false);
+                setOnlineSessionFlag(true);
+                setMomoUser(null);
+                setCurrentUser(data.user);
+                setAuthNotice(null);
+                setAuthStatusLoaded(true);
+                void saveOnlineAuthSession(data.user);
+                void recordLocalAppUse('session', false);
+                void refreshAuthStatus();
+                void refreshPendingSyncCount();
+                return;
+              }
+              // Enforce authoritative non-approved status from online server immediately
               authTokenRef.current = null;
               setAuthToken(null);
+              savePersistedAuthToken(null);
+              clearActiveMomoSession();
+              clearCachedActiveSession();
+              setOnlineSessionFlag(false);
               setIsOfflineSession(false);
-              setMomoUser(authUserToMomoStoredUser(errData.user, today));
-              setCurrentUser(errData.user);
+              setMomoUser(null);
+              setCurrentUser(null);
+              setAuthNotice(
+                data.user.status === 'suspended'
+                  ? 'Your account has been suspended by an administrator.'
+                  : data.user.status === 'rejected'
+                    ? 'Your account access has been rejected by an administrator.'
+                    : 'Your account is pending administrator approval.',
+              );
               setAuthStatusLoaded(true);
               void refreshAuthStatus();
               return;
             }
           }
+
+          if (res.status === 403 && active && bootstrapEpoch === authEpochRef.current) {
+            const errData = (await res.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
+            authTokenRef.current = null;
+            setAuthToken(null);
+            savePersistedAuthToken(null);
+            setOnlineSessionFlag(false);
+            setIsOfflineSession(false);
+            if (errData.code === 'TRIAL_EXPIRED' && errData.user) {
+              setMomoUser(authUserToMomoStoredUser(errData.user, today));
+              setCurrentUser(errData.user);
+            } else {
+              clearActiveMomoSession();
+              clearCachedActiveSession();
+              setMomoUser(null);
+              setCurrentUser(null);
+              setAuthNotice(
+                errData.message || 'Your account access is restricted by the server.',
+              );
+            }
+            setAuthStatusLoaded(true);
+            void refreshAuthStatus();
+            return;
+          }
+
+          if (res.status === 401 && savedToken) {
+            // Clear invalidated online token; never allow a stale token to masquerade as online
+            savePersistedAuthToken(null);
+            setOnlineSessionFlag(false);
+          }
         } catch {
-          // Server unreachable -> fall through to cached session seamlessly
+          // Server unreachable -> fall through to automatic offline mode seamlessly
+          serverReachable = false;
         }
       }
 
-      const cached = restoreCachedOfflineSession({allowExpired: true});
-      if (cached && active && bootstrapEpoch === authEpochRef.current) {
-        hasRecordedSessionUseRef.current = true;
-        authTokenRef.current = null;
-        setAuthToken(null);
-        setIsOfflineSession(true);
-        setMomoUser(null);
-        setCurrentUser(cached.user);
-        setAuthNotice(null);
-        setAuthStatusLoaded(true);
-        void recordLocalAppUse('session', true);
-        if (navigator.onLine) {
-          void refreshAuthStatus();
+      // Automatic Offline Mode fallback (only when server is unreachable or no conflicting server block)
+      if (!serverReachable) {
+        const localMomo = restoreActiveMomoSession(today);
+        if (localMomo && active && bootstrapEpoch === authEpochRef.current) {
+          hasRecordedSessionUseRef.current = true;
+          authTokenRef.current = savedToken;
+          setAuthToken(savedToken);
+          setIsOfflineSession(true);
+          setMomoUser(localMomo.user);
+          setCurrentUser(momoUserToAuthUser(localMomo.user, today));
+          setAuthNotice(null);
+          setAuthStatusLoaded(true);
+          void recordLocalAppUse('session', true);
+          void refreshPendingSyncCount();
+          return;
         }
-        return;
+
+        const cached = restoreCachedOfflineSession({allowExpired: true});
+        if (cached && active && bootstrapEpoch === authEpochRef.current) {
+          hasRecordedSessionUseRef.current = true;
+          authTokenRef.current = null;
+          setAuthToken(null);
+          setIsOfflineSession(true);
+          setMomoUser(null);
+          setCurrentUser(cached.user);
+          setAuthNotice(null);
+          setAuthStatusLoaded(true);
+          void recordLocalAppUse('session', true);
+          void refreshPendingSyncCount();
+          return;
+        }
       }
 
       if (active && bootstrapEpoch === authEpochRef.current) {
@@ -759,13 +904,14 @@ export default function App() {
       }
 
       void refreshAuthStatus();
+      void refreshPendingSyncCount();
     }
 
     void checkSessionOnLoad();
     return () => {
       active = false;
     };
-  }, [refreshAuthStatus]);
+  }, [refreshAuthStatus, refreshPendingSyncCount]);
 
   // Pre-seed the bundled default catalog into IndexedDB for offline barcode search speed
   useEffect(() => {
@@ -854,25 +1000,57 @@ export default function App() {
     const needsOfflineUpgrade = isOnline && isApprovedSession && isOfflineSession;
     if ((wentOnline || needsOfflineUpgrade) && isApprovedSession) {
       const runReconnectSync = async () => {
-        if (isOfflineSession && !authTokenRef.current) {
+        let verifiedOnline = Boolean(authTokenRef.current && !isOfflineSession);
+        const savedToken = authTokenRef.current || loadPersistedAuthToken();
+
+        if (isOfflineSession || !authTokenRef.current || wentOnline) {
           let upgradedOnline = false;
           try {
+            const headers: Record<string, string> = {};
+            if (savedToken) {
+              headers.Authorization = `Bearer ${savedToken}`;
+            }
             const sessionRes = await fetchWithTimeout(
               '/api/auth/session',
-              {method: 'GET', credentials: 'include'},
+              {method: 'GET', credentials: 'include', headers},
               5000,
             );
             if (sessionRes.ok) {
               const data = (await sessionRes.json().catch(() => ({}))) as Partial<AuthSessionResponse>;
-              if (data.token && data.user && data.user.status === 'approved') {
+              if (data.token && data.user) {
+                if (data.user.status !== 'approved') {
+                  handleUnauthorized(
+                    data.user.status === 'suspended'
+                      ? 'Your account has been suspended by an administrator.'
+                      : 'Your account access has been revoked by an administrator.',
+                  );
+                  return;
+                }
                 authTokenRef.current = data.token;
                 setAuthToken(data.token);
+                savePersistedAuthToken(data.token);
                 setCurrentUser(data.user);
                 setIsOfflineSession(false);
                 setOnlineSessionFlag(true);
                 void saveOnlineAuthSession(data.user);
                 upgradedOnline = true;
+                verifiedOnline = true;
               }
+            } else if (sessionRes.status === 403) {
+              const errData = (await sessionRes.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
+              if (errData.code === 'TRIAL_EXPIRED' && errData.user) {
+                authTokenRef.current = null;
+                setAuthToken(null);
+                savePersistedAuthToken(null);
+                setIsOfflineSession(false);
+                setMomoUser(authUserToMomoStoredUser(errData.user, getLocalDateString()));
+                setCurrentUser(errData.user);
+                return;
+              }
+              handleUnauthorized(
+                errData.message || 'Your account has been suspended or revoked.',
+              );
+              return;
             }
           } catch {
             // Fall through to cached credential login attempt
@@ -903,35 +1081,49 @@ export default function App() {
                 if (data.token && data.user && data.user.status === 'approved') {
                   authTokenRef.current = data.token;
                   setAuthToken(data.token);
+                  savePersistedAuthToken(data.token);
                   setCurrentUser(data.user);
                   setIsOfflineSession(false);
                   setOnlineSessionFlag(true);
                   void saveOnlineAuthSession(data.user, lastAuthPasswordRef.current);
+                  verifiedOnline = true;
                 }
+              } else if (loginRes.status === 403) {
+                const errData = (await loginRes.json().catch(() => ({}))) as Partial<AuthMessageResponse>;
+                handleUnauthorized(
+                  errData.message || 'Your account access has been revoked.',
+                );
+                return;
               }
             } catch {
               // Remain safely in offline session if server is still unreachable
             }
           }
         }
-        void syncPendingD1Scans();
-        void fetchDailySyncStatus().then((status) => {
-          if (status) setDailySyncStatus(status);
-        });
+
         if (authTokenRef.current) {
+          await Promise.allSettled([
+            syncPendingD1Scans(),
+            syncBarcodesSnapshot(),
+            syncPendingStockReceipts().then(() => refreshReceiptSummary()),
+            syncAppUsageWithServer(true).then(() =>
+              getDatabaseStats().then(setDbStats).catch(() => {}),
+            ),
+            fetchDailySyncStatus().then((status) => {
+              if (status) setDailySyncStatus(status);
+            }),
+          ]);
           void triggerDailySyncIfDue(false);
-          void syncBarcodesSnapshot();
-          void syncPendingStockReceipts().then(() => {
-            void refreshReceiptSummary();
-          });
-          void syncAppUsageWithServer(true).then(() =>
-            getDatabaseStats().then(setDbStats).catch(() => {}),
-          );
           void fetchExpiryRegisterSummary(true).then((summary) => {
             if (summary?.available && !summary.syncedOffline) {
               void syncExpiryRegisterSnapshot().then(() => refreshReceiptSummary());
             }
           });
+        }
+
+        await refreshPendingSyncCount();
+        if (wentOnline && verifiedOnline) {
+          showReconnectNotice('Back online — session verified and offline changes synced.');
         }
       };
       void runReconnectSync();
@@ -942,8 +1134,11 @@ export default function App() {
     isOfflineSession,
     currentUser,
     refreshAuthStatus,
+    handleUnauthorized,
     triggerDailySyncIfDue,
     refreshReceiptSummary,
+    refreshPendingSyncCount,
+    showReconnectNotice,
   ]);
 
   const handleAuthenticated = useCallback(
@@ -960,6 +1155,7 @@ export default function App() {
         const synced = syncEvaluatedStatusInStorage(options.momoUser, today);
         authTokenRef.current = token;
         setAuthToken(token);
+        savePersistedAuthToken(token);
         setOnlineSessionFlag(Boolean(token));
         setIsOfflineSession(Boolean(options?.isOfflineSession));
         setMomoUser(synced.user);
@@ -983,6 +1179,7 @@ export default function App() {
       clearActiveMomoSession();
       authTokenRef.current = offline ? null : token;
       setAuthToken(offline ? null : token);
+      savePersistedAuthToken(offline ? null : token);
       setOnlineSessionFlag(!offline && Boolean(token));
       setIsOfflineSession(offline);
       setMomoUser(null);
@@ -1010,6 +1207,7 @@ export default function App() {
       if (nextToken) {
         authTokenRef.current = nextToken;
         setAuthToken(nextToken);
+        savePersistedAuthToken(nextToken);
         setOnlineSessionFlag(true);
         setIsOfflineSession(false);
         void saveOnlineAuthSession(updatedUser, updatedPassword);
@@ -1025,6 +1223,7 @@ export default function App() {
   const handleAdminReauthenticated = useCallback((token: string, user: AuthUser) => {
     authTokenRef.current = token;
     setAuthToken(token);
+    savePersistedAuthToken(token);
     setOnlineSessionFlag(true);
     setIsOfflineSession(false);
     setCurrentUser(user);
@@ -1032,13 +1231,14 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
-    const tokenToRevoke = authTokenRef.current;
+    const tokenToRevoke = authTokenRef.current || loadPersistedAuthToken();
     authEpochRef.current += 1;
     activeRequestIdRef.current += 1;
     hasRecordedSessionUseRef.current = false;
     authTokenRef.current = null;
     lastAuthPasswordRef.current = '';
     setOnlineSessionFlag(false);
+    savePersistedAuthToken(null);
     clearActiveMomoSession();
     clearCachedActiveSession();
     setIsOfflineSession(false);
@@ -1055,6 +1255,7 @@ export default function App() {
     setActivePanel('home');
     try {
       window.localStorage.removeItem(WORKSPACE_STATE_KEY);
+      window.localStorage.removeItem('demaadi_admin_dashboard_cache_v1');
     } catch {
       // Ignore storage errors
     }
@@ -1113,8 +1314,9 @@ export default function App() {
         const headers: Record<string, string> = {
           'X-Device-Id': getOrCreateClientDeviceId(),
         };
-        if (authTokenRef.current) {
-          headers.Authorization = `Bearer ${authTokenRef.current}`;
+        const effectiveToken = authTokenRef.current || loadPersistedAuthToken();
+        if (effectiveToken) {
+          headers.Authorization = `Bearer ${effectiveToken}`;
         }
         const res = await fetch(apiUrl('/api/admin/users'), {
           credentials: 'include',
@@ -1259,16 +1461,25 @@ export default function App() {
   }, [isApprovedSession, authToken, triggerDailySyncIfDue]);
 
   const tryUpgradeOnlineSession = useCallback(async (): Promise<boolean> => {
-    if (authTokenRef.current && !isOfflineSession) {
+    const existingToken = authTokenRef.current || loadPersistedAuthToken();
+    if (existingToken && !isOfflineSession) {
+      if (!authTokenRef.current) {
+        authTokenRef.current = existingToken;
+        setAuthToken(existingToken);
+      }
       return true;
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return false;
     }
     try {
+      const headers: Record<string, string> = {};
+      if (existingToken) {
+        headers.Authorization = `Bearer ${existingToken}`;
+      }
       const sessionRes = await fetchWithTimeout(
         '/api/auth/session',
-        {method: 'GET', credentials: 'include'},
+        {method: 'GET', credentials: 'include', headers},
         5000,
       );
       if (sessionRes.ok) {
@@ -1276,6 +1487,7 @@ export default function App() {
         if (data.token && data.user && data.user.status === 'approved') {
           authTokenRef.current = data.token;
           setAuthToken(data.token);
+          savePersistedAuthToken(data.token);
           setCurrentUser(data.user);
           setIsOfflineSession(false);
           setOnlineSessionFlag(true);
@@ -1439,16 +1651,15 @@ export default function App() {
           wasServerSyncRunningRef.current = false;
           setIsSyncing(false);
           setReportSyncActive(false);
+          const actualCount = Math.max(status.checkedCount || 0, status.scannedCount || 0, dbStats?.totalItems || 0);
+          const summaryMsg =
+            status.lastSyncSummary ||
+            `Daily sync complete — ${actualCount.toLocaleString()} database items${(status.newPromoCount || status.updatedProductsCount || 0) > 0 ? ` (+${Math.max(status.newPromoCount, status.updatedProductsCount)} new item(s) introduced)` : ''}.`;
           setManualSyncNotice({
             ok: (status.failedCount ?? 0) === 0,
-            text:
-              status.lastSyncSummary ||
-              `Daily sync complete — ${Math.max(status.checkedCount, status.scannedCount || 0, 12149).toLocaleString()} database items${(status.newPromoCount || status.updatedProductsCount || 0) > 0 ? ` (+${Math.max(status.newPromoCount, status.updatedProductsCount)} new item(s) introduced)` : ''}.`,
+            text: summaryMsg,
           });
-          showSyncCompletionNotice(
-            status.lastSyncSummary ||
-              `Daily sync complete — ${Math.max(status.checkedCount, status.scannedCount || 0, 12149).toLocaleString()} database items${(status.newPromoCount || status.updatedProductsCount || 0) > 0 ? ` (+${Math.max(status.newPromoCount, status.updatedProductsCount)} new item(s) introduced)` : ''}.`,
-          );
+          showSyncCompletionNotice(summaryMsg);
           void Promise.all([
             syncOfflineBundleFromServer(),
             syncDailyHistoryFromServer(),
@@ -1477,6 +1688,7 @@ export default function App() {
     dailySyncStatus?.running,
     isSyncing,
     reportSyncActive,
+    dbStats?.totalItems,
     showSyncCompletionNotice,
   ]);
 
@@ -1627,6 +1839,11 @@ export default function App() {
     setManualSyncNotice(null);
     setIsSyncing(true);
     try {
+      const savedToken = authTokenRef.current || loadPersistedAuthToken();
+      if (savedToken && !authTokenRef.current) {
+        authTokenRef.current = savedToken;
+        setAuthToken(savedToken);
+      }
       if (!authTokenRef.current || isOfflineSession) {
         await tryUpgradeOnlineSession();
       }
@@ -1654,13 +1871,19 @@ export default function App() {
         return;
       }
       setIsSyncing(false);
+      const actualCount = Math.max(
+        result.status.checkedCount || 0,
+        result.status.scannedCount || 0,
+        dbStats?.totalItems || 0,
+      );
       setManualSyncNotice({
         ok: (result.status.failedCount ?? 0) === 0,
         text:
           result.status.lastSyncSummary ||
-          `Manual sync complete — ${Math.max(result.status.checkedCount, result.status.scannedCount || 0, 12149).toLocaleString()} database items${(result.status.newPromoCount || result.status.updatedProductsCount || 0) > 0 ? ` (+${Math.max(result.status.newPromoCount, result.status.updatedProductsCount)} new item(s) introduced)` : ''}.`,
+          `Manual sync complete — ${actualCount.toLocaleString()} database items${(result.status.newPromoCount || result.status.updatedProductsCount || 0) > 0 ? ` (+${Math.max(result.status.newPromoCount, result.status.updatedProductsCount)} new item(s) introduced)` : ''}.`,
       });
       void getDatabaseStats().then(setDbStats).catch(() => {});
+      void refreshPendingSyncCount();
       void triggerDailySyncIfDue(true);
     } catch (err) {
       setIsSyncing(false);
@@ -1678,7 +1901,9 @@ export default function App() {
     isOnline,
     isOfflineSession,
     isSyncing,
+    dbStats?.totalItems,
     tryUpgradeOnlineSession,
+    refreshPendingSyncCount,
     triggerDailySyncIfDue,
   ]);
 
@@ -2159,6 +2384,11 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+            <ConnectionModePill
+              mode={connectionMode}
+              pendingCount={pendingSyncCount}
+              lastSyncAt={dailySyncStatus?.lastSyncAt || dbStats?.lastDailySyncAt || null}
+            />
             {/* Database Icon (Admin) / Background Sync Spinner */}
             {(() => {
               const isAdmin = currentUser.role === 'admin';
@@ -2336,6 +2566,30 @@ export default function App() {
         testId="connection-lost-banner"
       />
 
+      {reconnectNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="reconnect-notice-banner"
+          className="shrink-0 border-b border-emerald-300 bg-emerald-50 px-3 py-1.5 text-emerald-900 sm:px-6"
+        >
+          <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-xs font-semibold">
+            <div className="flex min-w-0 items-center gap-2">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              <span className="truncate">{reconnectNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReconnectNotice(null)}
+              aria-label="Dismiss reconnection notice"
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-emerald-700 hover:bg-emerald-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Automatic Application Update Push Banner */}
       {renderAppUpdateBanner()}
 
@@ -2472,7 +2726,7 @@ export default function App() {
               />
               <span className="truncate font-semibold text-slate-800">
                 {dailySyncStatus.lastSyncAt
-                  ? `${dailySyncStatus.syncedToday ? 'Synced today (GMT)' : 'Daily sync'}: ${Math.max(dailySyncStatus.checkedCount, dailySyncStatus.scannedCount || 0, 12149).toLocaleString()} database items${(dailySyncStatus.newPromoCount || dailySyncStatus.updatedProductsCount || 0) > 0 ? ` (+${Math.max(dailySyncStatus.newPromoCount, dailySyncStatus.updatedProductsCount)} new item(s) introduced)` : ''}`
+                  ? `${dailySyncStatus.syncedToday ? 'Synced today (GMT)' : 'Daily sync'}: ${Math.max(dailySyncStatus.checkedCount || 0, dailySyncStatus.scannedCount || 0, dbStats?.totalItems || 0).toLocaleString()} database items${(dailySyncStatus.newPromoCount || dailySyncStatus.updatedProductsCount || 0) > 0 ? ` (+${Math.max(dailySyncStatus.newPromoCount, dailySyncStatus.updatedProductsCount)} new item(s) introduced)` : ''}`
                   : `Daily 00:00 GMT sync scheduled`}
               </span>
               {dailySyncStatus.lastSyncAt && (
