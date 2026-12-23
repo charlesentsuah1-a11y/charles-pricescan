@@ -612,6 +612,52 @@ async function buildWorkerDailySyncStatusResponse(
   };
 }
 
+async function loadWorkerBundledCatalogItems(
+  env: WorkerEnv,
+  requestOrigin?: string,
+): Promise<Array<{itemCode: string; itemName: string; department: string; sellingPrice: string}>> {
+  const origins: string[] = [];
+  if (requestOrigin && /^https?:\/\//i.test(requestOrigin)) {
+    origins.push(requestOrigin.replace(/\/+$/, ''));
+  }
+  origins.push('https://assets.local');
+
+  for (const origin of origins) {
+    try {
+      const assetUrl = `${origin}/default-catalog.json`;
+      const res = env.ASSETS
+        ? await env.ASSETS.fetch(new Request(assetUrl, {method: 'GET'}))
+        : await fetch(assetUrl, {method: 'GET'});
+      if (!res.ok) continue;
+      const parsed = (await res.json()) as {items?: unknown};
+      if (!Array.isArray(parsed?.items) || parsed.items.length === 0) continue;
+      const items: Array<{
+        itemCode: string;
+        itemName: string;
+        department: string;
+        sellingPrice: string;
+      }> = [];
+      for (const tuple of parsed.items) {
+        if (!Array.isArray(tuple)) continue;
+        const code = String(tuple[0] ?? '').trim().toUpperCase();
+        if (!code) continue;
+        items.push({
+          itemCode: code,
+          itemName: String(tuple[1] ?? '').trim(),
+          department: String(tuple[2] ?? '').trim(),
+          sellingPrice: String(tuple[3] ?? '').trim(),
+        });
+      }
+      if (items.length > 0) {
+        return items;
+      }
+    } catch {
+      // Try next origin
+    }
+  }
+  return [];
+}
+
 async function runWorkerDailySync(
   db: D1Database,
   env: WorkerEnv,
@@ -619,6 +665,7 @@ async function runWorkerDailySync(
     force?: boolean;
     triggerSource?: 'scheduled' | 'manual';
     triggeredBy?: string | null;
+    requestOrigin?: string;
   },
 ): Promise<DailySyncStatusResponse> {
   const today = getMonitorDateString();
@@ -664,7 +711,7 @@ async function runWorkerDailySync(
       progress: workerDailySyncProgress,
     }).catch(() => {});
 
-    const [{results: productRows}, {results: promoRows}] = await Promise.all([
+    const [{results: productRows}, {results: promoRows}, bundledItems] = await Promise.all([
       db
         .prepare(
           `SELECT
@@ -693,11 +740,42 @@ async function runWorkerDailySync(
       db
         .prepare('SELECT * FROM promo_history ORDER BY detected_at DESC LIMIT 5000')
         .all<Record<string, unknown>>(),
+      loadWorkerBundledCatalogItems(env, options?.requestOrigin),
     ]);
 
-    const targetRows = (productRows || []).filter(
-      (r) => typeof r.item_code === 'string' && r.item_code.trim().length > 0,
-    );
+    // Merge D1 products with ALL items from the bundled catalog (12,149+ items) so daily
+    // and manual sync never stop at just the few rows currently stored in D1.
+    const rowByCode = new Map<string, Record<string, unknown>>();
+    for (const r of productRows || []) {
+      const code = typeof r.item_code === 'string' ? r.item_code.trim().toUpperCase() : '';
+      if (code) {
+        rowByCode.set(code, r);
+      }
+    }
+    for (const b of bundledItems) {
+      if (!rowByCode.has(b.itemCode)) {
+        rowByCode.set(b.itemCode, {
+          item_code: b.itemCode,
+          barcode: '',
+          barcodes_json: '[]',
+          item_name: b.itemName,
+          department: b.department,
+          pack_size: '',
+          type: '',
+          store_branch: '',
+          selling_price: b.sellingPrice,
+          promo_price: '0',
+          promo_start_date: '',
+          promo_end_date: '',
+          wh_qty: '0',
+          shop_qty: '0',
+          sales_qty: '0',
+          grn_date: '',
+          pen_po: '0',
+        });
+      }
+    }
+    const targetRows = Array.from(rowByCode.values());
 
     const latestPromoByItem = new Map<string, Record<string, unknown>>();
     for (const pr of promoRows || []) {
@@ -739,6 +817,41 @@ async function runWorkerDailySync(
       failedCount: 0,
     };
 
+    let lastPersistedProgressAt = 0;
+    const recordProgress = (currentItemCode: string, forcePersist = false) => {
+      const pct =
+        targetRows.length > 0
+          ? Math.min(100, Math.round((checkedCount / targetRows.length) * 100))
+          : 100;
+      workerDailySyncProgress = {
+        phase: 'scanning',
+        syncRef,
+        totalCount: targetRows.length,
+        processedCount: checkedCount,
+        percent: pct,
+        currentItemCode,
+        startedAt: syncStartedAt,
+        priceChangeCount,
+        promoChangeCount,
+        newPromoCount,
+        promoUpdatedCount,
+        endedPromoCount,
+        updatedProductsCount,
+        attentionCount,
+        failedCount,
+      };
+      const nowMs = Date.now();
+      if (forcePersist || checkedCount % 100 === 0 || nowMs - lastPersistedProgressAt >= 4000) {
+        lastPersistedProgressAt = nowMs;
+        void writeWorkerDailySyncMeta(db, {
+          ...existingMeta,
+          running: true,
+          runningStartedAt: syncStartedAt,
+          progress: workerDailySyncProgress,
+        }).catch(() => {});
+      }
+    };
+
     let cursor = 0;
     async function syncWorker() {
       while (cursor < targetRows.length) {
@@ -770,6 +883,7 @@ async function runWorkerDailySync(
           ) {
             abortedDueToUpstream = true;
           }
+          recordProgress(itemCode, abortedDueToUpstream);
           continue;
         }
 
@@ -1140,27 +1254,7 @@ async function runWorkerDailySync(
         }
 
         if (checkedCount % 25 === 0) {
-          const pct =
-            targetRows.length > 0
-              ? Math.min(100, Math.round((checkedCount / targetRows.length) * 100))
-              : 100;
-          workerDailySyncProgress = {
-            phase: 'scanning',
-            syncRef,
-            totalCount: targetRows.length,
-            processedCount: checkedCount,
-            percent: pct,
-            currentItemCode: liveCode,
-            startedAt: syncStartedAt,
-            priceChangeCount,
-            promoChangeCount,
-            newPromoCount,
-            promoUpdatedCount,
-            endedPromoCount,
-            updatedProductsCount,
-            attentionCount,
-            failedCount,
-          };
+          recordProgress(liveCode);
         }
       }
     }
@@ -1211,11 +1305,12 @@ async function runWorkerDailySync(
 
     const firstErrorReason = attentionItems[0]?.reason?.trim() || '';
     const errorSuffix = firstErrorReason ? ` — ${firstErrorReason}` : '';
+    const queuedTotal = targetRows.length;
     const summary = syncCompleted
-      ? `Sync ${syncRef} complete — scanned ${checkedCount} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`
+      ? `Sync ${syncRef} complete — scanned ${checkedCount.toLocaleString()} of ${queuedTotal.toLocaleString()} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`
       : abortedDueToUpstream
-        ? `Sync ${syncRef} stopped early — live catalog portal unreachable${errorSuffix} (existing database preserved).`
-        : `Sync ${syncRef} scanned ${checkedCount} item(s); live catalog portal was unreachable${errorSuffix} (existing database preserved).`;
+        ? `Sync ${syncRef} stopped early after ${checkedCount.toLocaleString()} of ${queuedTotal.toLocaleString()} item(s) — live catalog portal unreachable${errorSuffix} (existing database preserved).`
+        : `Sync ${syncRef} scanned ${checkedCount.toLocaleString()} of ${queuedTotal.toLocaleString()} item(s); live catalog portal was unreachable${errorSuffix} (existing database preserved).`;
 
     const finishedAt = new Date().toISOString();
     const nextMeta: StoredWorkerDailySyncMeta = {
@@ -2958,6 +3053,8 @@ async function handleApiRoute(
         ? auth.user.username || auth.user.email || 'manual-user'
         : 'auto-00:00-gmt';
 
+      const requestOrigin = new URL(request.url).origin;
+
       if (runAsync && ctx?.waitUntil) {
         if (!workerDailySyncRunning) {
           const startedAt = new Date().toISOString();
@@ -2981,6 +3078,7 @@ async function handleApiRoute(
             force,
             triggerSource,
             triggeredBy,
+            requestOrigin,
           }).catch((err) => {
             console.error('[Demaadi Worker Sync] Async run failed:', err);
           });
@@ -2999,6 +3097,7 @@ async function handleApiRoute(
         force,
         triggerSource,
         triggeredBy,
+        requestOrigin,
       });
       return jsonResponse(request, status, 200, undefined, env);
     } catch (err) {
