@@ -1,6 +1,7 @@
 import type {ExpiryRegisterRecord, ExpiryRegisterSummary} from '../types/catalog.ts';
 import {normalizeItemCodeNumber} from './itemCode.ts';
 import {formatConsistentDate, getExpiryRemark} from './reportStandards.ts';
+import {type SaveReportResult, saveReportBlob} from './reportSaveLocation.ts';
 
 export type ReportExportFormat = 'pdf' | 'xlsx' | 'xls' | 'ods' | 'csv';
 
@@ -917,29 +918,25 @@ export function buildTabularPdfBlob<T>(options: TabularExportOptions<T>): Blob {
 export async function exportTabularReport<T>(
   format: ReportExportFormat,
   options: TabularExportOptions<T>,
-): Promise<void> {
+): Promise<SaveReportResult> {
   if (format === 'csv') {
     const blob = buildTabularCsvBlob(options);
-    triggerBlobDownload(blob, `${options.filenameBase}.csv`);
-    return;
+    return saveReportBlob(blob, `${options.filenameBase}.csv`);
   }
   if (format === 'xlsx') {
     const blob = await buildTabularXlsxBlob(options);
-    triggerBlobDownload(blob, `${options.filenameBase}.xlsx`);
-    return;
+    return saveReportBlob(blob, `${options.filenameBase}.xlsx`);
   }
   if (format === 'xls') {
     const blob = buildTabularXlsBlob(options);
-    triggerBlobDownload(blob, `${options.filenameBase}.xls`);
-    return;
+    return saveReportBlob(blob, `${options.filenameBase}.xls`);
   }
   if (format === 'ods') {
     const blob = await buildTabularOdsBlob(options);
-    triggerBlobDownload(blob, `${options.filenameBase}.ods`);
-    return;
+    return saveReportBlob(blob, `${options.filenameBase}.ods`);
   }
   const blob = buildTabularPdfBlob(options);
-  triggerBlobDownload(blob, `${options.filenameBase}.pdf`);
+  return saveReportBlob(blob, `${options.filenameBase}.pdf`);
 }
 
 function formatExpiryStatusShort(expiryDate: string, todayStr: string): string {
@@ -956,7 +953,7 @@ export async function exportExpiryRegisterOffline(
     filtersSummary: string;
     sortLabel: string;
   },
-): Promise<void> {
+): Promise<SaveReportResult> {
   const columns: ReportColumn<ExpiryRegisterRecord>[] = [
     {
       header: 'S/No',
@@ -1026,7 +1023,7 @@ export async function exportExpiryRegisterOffline(
     },
   ];
 
-  await exportTabularReport(format, {
+  return exportTabularReport(format, {
     title: 'Expiry Report',
     reportDate: payload.reportDate || payload.todayStr,
     todayStr: payload.todayStr,

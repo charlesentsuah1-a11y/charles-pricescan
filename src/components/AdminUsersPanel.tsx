@@ -548,15 +548,16 @@ export function AdminUsersPanel({
         setFeedback({type: 'err', text: `Server returned HTTP ${res.status} loading users.`});
         return;
       }
-      if (!res.ok || !Array.isArray(data.users)) {
-        setFeedback({type: 'err', text: data.message || 'Could not load user accounts.'});
+      if (!res.ok || !Array.isArray(data?.users)) {
+        setFeedback({type: 'err', text: data?.message || 'Could not load user accounts.'});
         return;
       }
 
-      const nextBranches = Array.isArray(data.branches) ? data.branches : [];
+      const safeUsers = data?.users ?? [];
+      const nextBranches = Array.isArray(data?.branches) ? data.branches : [];
       const nextConnected =
-        data.connectedDevicesCount ?? data.appUsage?.connectedDevicesCount ?? 0;
-      const nextUsage: AppUsageStats | null = data.appUsage
+        data?.connectedDevicesCount ?? data?.appUsage?.connectedDevicesCount ?? 0;
+      const nextUsage: AppUsageStats | null = data?.appUsage
         ? {...data.appUsage, connectedDevicesCount: nextConnected}
         : nextConnected > 0
           ? {
@@ -567,19 +568,19 @@ export function AdminUsersPanel({
               updatedAt: new Date().toISOString(),
             }
           : null;
-      setUsers(data.users);
+      setUsers(safeUsers);
       setKnownBranches(nextBranches);
       setAppUsage(nextUsage);
       setConnectedDevicesCount(nextConnected);
       setFeedback((prev) => (prev?.type === 'err' ? null : prev));
-      onPendingCountChange?.(getAdminActionNeededCount(data.users));
+      onPendingCountChange?.(getAdminActionNeededCount(safeUsers));
 
       const reports = await getScopedShopReportsData(currentUser, isOnline);
       if (reports) {
         setShopReports(reports);
       }
       writeAdminDashboardCache({
-        users: data.users,
+        users: safeUsers,
         branches: nextBranches,
         appUsage: nextUsage,
         connectedDevicesCount: nextConnected,
@@ -865,7 +866,8 @@ export function AdminUsersPanel({
         users?: AuthUser[];
         message?: string;
       }>(res);
-      if (!res.ok || !data?.users) {
+      const restoredUsers = Array.isArray(data?.users) ? data.users : [];
+      if (!res.ok || !Array.isArray(data?.users)) {
         setFeedback({
           type: 'err',
           text: data?.message || 'Could not restore approved accounts right now.',
@@ -873,8 +875,8 @@ export function AdminUsersPanel({
         return;
       }
 
-      setUsers(data.users);
-      onPendingCountChange?.(getAdminActionNeededCount(data.users));
+      setUsers(restoredUsers);
+      onPendingCountChange?.(getAdminActionNeededCount(restoredUsers));
       setFeedback({
         type: 'ok',
         text: data.message || 'Restored approved credentials and continued trial access.',

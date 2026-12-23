@@ -12,10 +12,12 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  FolderOpen,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Share2,
   Square,
   Tag,
   TrendingUp,
@@ -78,6 +80,16 @@ import type {
 } from '../types/catalog.ts';
 import {formatPromoStatusDisplay} from '../utils/pricePromoMonitor.ts';
 import {exportTabularReport, type ReportColumn, type ReportExportFormat} from '../utils/reportExporters.ts';
+import {
+  type ReportSaveMode,
+  type SaveReportResult,
+  clearSavedReportFolder,
+  getReportSaveCapabilities,
+  loadReportSaveMode,
+  loadSavedReportFolderName,
+  pickReportFolder,
+  saveReportSaveMode,
+} from '../utils/reportSaveLocation.ts';
 import {MultiSelectFilter} from './MultiSelectFilter.tsx';
 
 interface StockReportsPanelProps {
@@ -301,6 +313,10 @@ export function StockReportsPanel({
   const [regUploading, setRegUploading] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<ReportExportFormat | null>(null);
   const [regNotice, setRegNotice] = useState<{ok: boolean; text: string} | null>(null);
+  const [saveMode, setSaveMode] = useState<ReportSaveMode>(() => loadReportSaveMode());
+  const [savedFolderName, setSavedFolderName] = useState<string>(() => loadSavedReportFolderName());
+  const [exportSaveNotice, setExportSaveNotice] = useState<{ok: boolean; text: string} | null>(null);
+  const saveLocationCaps = useMemo(() => getReportSaveCapabilities(), []);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Daily DB vs Demaadi Live Catalog Price & Promo comparison + History monitoring state
@@ -651,14 +667,14 @@ export function StockReportsPanel({
     for (const def of DEFAULT_STORE_BRANCHES) {
       storeMap.set(def.toLowerCase(), def);
     }
-    for (const raw of regData?.facets.stores ?? []) {
+    for (const raw of regData?.facets?.stores ?? []) {
       const resolved = resolveKnownOrCustomBranch(raw);
       if (resolved && !storeMap.has(resolved.toLowerCase())) {
         storeMap.set(resolved.toLowerCase(), resolved);
       }
     }
     return Array.from(storeMap.values()).sort((a, b) => a.localeCompare(b));
-  }, [regData?.facets.stores]);
+  }, [regData?.facets?.stores]);
 
   const scopedReceipts = useMemo(() => {
     const storeFilterSet = new Set(selectedStores.map((s) => s.toLowerCase()));
@@ -1421,9 +1437,79 @@ export function StockReportsPanel({
     compareAbortRef.current?.abort();
   };
 
+  const applySaveResultNotice = (res: SaveReportResult | null | undefined) => {
+    if (!res) {
+      setExportSaveNotice({ok: false, text: 'No report records available to export.'});
+      return;
+    }
+    if (res.cancelled) {
+      setExportSaveNotice({ok: true, text: res.message || 'Report save cancelled.'});
+      return;
+    }
+    setExportSaveNotice({
+      ok: res.saved,
+      text: res.message || `Saved report to ${res.locationLabel}.`,
+    });
+  };
+
+  const handleSaveModeChange = async (next: ReportSaveMode) => {
+    setExportSaveNotice(null);
+    if (next === 'folder') {
+      if (!savedFolderName) {
+        const picked = await pickReportFolder();
+        if (picked.ok && picked.name) {
+          setSavedFolderName(picked.name);
+          setSaveMode('folder');
+          setExportSaveNotice({
+            ok: true,
+            text: picked.message || `Reports will now save to "${picked.name}".`,
+          });
+          return;
+        }
+        if (picked.cancelled) return;
+        setExportSaveNotice({
+          ok: false,
+          text: picked.message || 'Unable to choose a folder on this device.',
+        });
+        return;
+      }
+    }
+    setSaveMode(next);
+    saveReportSaveMode(next);
+  };
+
+  const handlePickReportFolder = async () => {
+    setExportSaveNotice(null);
+    const picked = await pickReportFolder();
+    if (picked.cancelled) return;
+    if (picked.ok && picked.name) {
+      setSavedFolderName(picked.name);
+      setSaveMode('folder');
+      setExportSaveNotice({
+        ok: true,
+        text: picked.message || `Reports will now save to "${picked.name}".`,
+      });
+    } else {
+      setExportSaveNotice({
+        ok: false,
+        text: picked.message || 'Unable to choose a folder on this device.',
+      });
+    }
+  };
+
+  const handleClearReportFolder = async () => {
+    await clearSavedReportFolder();
+    setSavedFolderName('');
+    const fallbackMode: ReportSaveMode = saveLocationCaps.saveFilePicker ? 'prompt' : 'default';
+    setSaveMode(fallbackMode);
+    saveReportSaveMode(fallbackMode);
+    setExportSaveNotice({ok: true, text: 'Cleared saved report folder.'});
+  };
+
   const exportReport = async (format: ReportExportFormat) => {
     setExportingFormat(format);
     setRegNotice(null);
+    setExportSaveNotice(null);
     try {
       if (activeCategory === 'price' && priceViewMode === 'history') {
         const rows = filteredPriceHistoryRows;
@@ -1532,7 +1618,7 @@ export function StockReportsPanel({
           (r) => computePriceDifference(r.previousPrice, r.newPrice) < 0,
         ).length;
 
-        await exportTabularReport(format, {
+        const saveRes = await exportTabularReport(format, {
           title: 'Price Change Report',
           reportDate: historyDateFilter || today,
           todayStr: today,
@@ -1549,6 +1635,7 @@ export function StockReportsPanel({
             5: totalDiff,
           },
         });
+        applySaveResultNotice(saveRes);
         return;
       }
 
@@ -1682,7 +1769,7 @@ export function StockReportsPanel({
         const upcomingC = rows.filter((r) => r.promoStatus === 'Upcoming').length;
         const endedC = rows.filter((r) => r.promoStatus === 'Ended').length;
 
-        await exportTabularReport(format, {
+        const saveRes = await exportTabularReport(format, {
           title: 'Promo Price Report',
           reportDate: historyDateFilter || today,
           todayStr: today,
@@ -1699,6 +1786,7 @@ export function StockReportsPanel({
             9: `${activeC} Active / ${endedC} Ended`,
           },
         });
+        applySaveResultNotice(saveRes);
         return;
       }
 
@@ -1828,7 +1916,7 @@ export function StockReportsPanel({
           ) / 100;
         const totalPromoDiff = Math.round(rows.reduce((acc, r) => acc + r.promoDiff, 0) * 100) / 100;
 
-        await exportTabularReport(format, {
+        const saveRes = await exportTabularReport(format, {
           title: meta.title,
           reportDate: compareDate,
           todayStr: today,
@@ -1846,6 +1934,7 @@ export function StockReportsPanel({
             9: priceReportKind === 'promo_change' ? formatDiff(totalPromoDiff) : `${rows.length} items`,
           },
         });
+        applySaveResultNotice(saveRes);
         return;
       }
 
@@ -1854,7 +1943,7 @@ export function StockReportsPanel({
           expiryWithinDays.trim() !== '' && Number.isFinite(Number(expiryWithinDays))
             ? Math.max(0, Math.floor(Number(expiryWithinDays)))
             : null;
-        await downloadExpiryRegisterFile(
+        const saveRes = await downloadExpiryRegisterFile(
           {
             stores: regStores.length > 0 ? regStores : undefined,
             zones: regZones.length > 0 ? regZones : undefined,
@@ -1872,6 +1961,7 @@ export function StockReportsPanel({
           format,
           isOnline,
         );
+        applySaveResultNotice(saveRes);
         return;
       }
 
@@ -2094,7 +2184,7 @@ export function StockReportsPanel({
       );
       const totalQty = rows.reduce((acc, r) => acc + r.quantity, 0);
 
-      await exportTabularReport(format, {
+      const saveRes = await exportTabularReport(format, {
         title: isStoreExpiry ? 'Store Expiry Report' : 'Stock Receipt Report',
         reportDate: today,
         todayStr: today,
@@ -2121,6 +2211,7 @@ export function StockReportsPanel({
               5: Math.round(totalCartons * 100) / 100,
             },
       });
+      applySaveResultNotice(saveRes);
     } catch (err) {
       setRegNotice({
         ok: false,
@@ -2218,7 +2309,7 @@ export function StockReportsPanel({
             ? filteredPromoHistoryRows.length === 0
             : activePriceReportRows.length === 0)
         : activeCategory === 'expiry' && expirySource === 'register'
-          ? (regData?.summary.matchingRecords ?? 0) === 0
+          ? (regData?.summary?.matchingRecords ?? 0) === 0
           : activeRows.length === 0);
 
   const hasActiveCompareFilters =
@@ -2817,7 +2908,7 @@ export function StockReportsPanel({
                   : `${assignedStore} Only`,
             count:
               expirySource === 'register'
-                ? (regData?.summary.matchingRecords ?? 0)
+                ? (regData?.summary?.matchingRecords ?? 0)
                 : expiryFiltered.length,
           }
         : activeCategory === 'promo'
@@ -2927,7 +3018,7 @@ export function StockReportsPanel({
             id="report-store-scope"
             label="Stores"
             allLabel="All Stores"
-            options={receiptFacetOptions.stores}
+            options={receiptFacetOptions?.stores ?? []}
             selected={selectedStores}
             onChange={setSelectedStores}
             className={FILTER_FIELD_CLASS}
@@ -3190,7 +3281,7 @@ export function StockReportsPanel({
             id="reg-zone-filter"
             label="Zones"
             allLabel="All Zones"
-            options={regData?.facets.zones ?? []}
+            options={regData?.facets?.zones ?? []}
             selected={regZones}
             onChange={(next) => {
               setRegZones(next);
@@ -3203,7 +3294,7 @@ export function StockReportsPanel({
             id="reg-dept-filter"
             label="Departments"
             allLabel="All Departments"
-            options={regData?.facets.departments ?? []}
+            options={regData?.facets?.departments ?? []}
             selected={regDepts}
             onChange={(next) => {
               setRegDepts(next);
@@ -3216,7 +3307,7 @@ export function StockReportsPanel({
             id="reg-group-filter"
             label="Department Areas"
             allLabel="All Areas"
-            options={regData?.facets.groups ?? []}
+            options={regData?.facets?.groups ?? []}
             selected={regGroups}
             onChange={(next) => {
               setRegGroups(next);
@@ -3229,7 +3320,7 @@ export function StockReportsPanel({
             id="reg-subgroup-filter"
             label="Sub Groups"
             allLabel="All Sub Groups"
-            options={regData?.facets.subGroups ?? []}
+            options={regData?.facets?.subGroups ?? []}
             selected={regSubGroups}
             onChange={(next) => {
               setRegSubGroups(next);
@@ -3356,7 +3447,7 @@ export function StockReportsPanel({
               id="expiry-store-scope"
               label="Stores"
               allLabel="All Stores"
-              options={receiptFacetOptions.stores}
+              options={receiptFacetOptions?.stores ?? []}
               selected={selectedStores}
               onChange={setSelectedStores}
               className={FILTER_FIELD_CLASS}
@@ -4245,13 +4336,13 @@ export function StockReportsPanel({
             <div className="min-w-[130px] flex-1 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
               <p className="text-xs font-semibold text-slate-500">Matching Lots</p>
               <p className="font-mono text-lg font-extrabold text-[#0B1220] tabular-nums">
-                {(regData?.summary.matchingRecords ?? 0).toLocaleString()}
+                {(regData?.summary?.matchingRecords ?? 0).toLocaleString()}
               </p>
             </div>
             <div className="min-w-[130px] flex-1 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
               <p className="text-xs font-semibold text-slate-500">Balance Qty</p>
               <p className="font-mono text-lg font-extrabold text-[#0B1220] tabular-nums">
-                {(regData?.summary.totalQty ?? 0).toLocaleString(undefined, {
+                {(regData?.summary?.totalQty ?? 0).toLocaleString(undefined, {
                   maximumFractionDigits: 2,
                 })}
               </p>
@@ -4260,7 +4351,7 @@ export function StockReportsPanel({
               <p className="text-xs font-semibold text-slate-500">Value of Goods</p>
               <p className="font-mono text-lg font-extrabold text-[#0B1220] tabular-nums">
                 GH₵{' '}
-                {(regData?.summary.totalValue ?? 0).toLocaleString(undefined, {
+                {(regData?.summary?.totalValue ?? 0).toLocaleString(undefined, {
                   minimumFractionDigits: 2,
                   maximumFractionDigits: 2,
                 })}
@@ -4272,11 +4363,11 @@ export function StockReportsPanel({
               className="min-w-[150px] flex-1 rounded-xl border border-red-200 bg-[#FFF5F5] px-3 py-2.5 text-left transition-opacity hover:opacity-85"
             >
               <p className="text-xs font-bold text-[#C8161D]">
-                Expired ({(regData?.summary.expiredCount ?? 0).toLocaleString()})
+                Expired ({(regData?.summary?.expiredCount ?? 0).toLocaleString()})
               </p>
               <p className="font-mono text-lg font-extrabold text-[#C8161D] tabular-nums">
                 GH₵{' '}
-                {(regData?.summary.expiredValue ?? 0).toLocaleString(undefined, {
+                {(regData?.summary?.expiredValue ?? 0).toLocaleString(undefined, {
                   minimumFractionDigits: 2,
                   maximumFractionDigits: 2,
                 })}
@@ -4288,11 +4379,11 @@ export function StockReportsPanel({
               className="min-w-[160px] flex-1 rounded-xl border border-amber-200 bg-[#FFF9E6] px-3 py-2.5 text-left transition-opacity hover:opacity-85"
             >
               <p className="text-xs font-bold text-[#B45309]">
-                Close ≤30 days ({(regData?.summary.expiring30DaysCount ?? 0).toLocaleString()})
+                Close ≤30 days ({(regData?.summary?.expiring30DaysCount ?? 0).toLocaleString()})
               </p>
               <p className="font-mono text-lg font-extrabold text-[#D97706] tabular-nums">
                 GH₵{' '}
-                {(regData?.summary.expiring30DaysValue ?? 0).toLocaleString(undefined, {
+                {(regData?.summary?.expiring30DaysValue ?? 0).toLocaleString(undefined, {
                   minimumFractionDigits: 2,
                   maximumFractionDigits: 2,
                 })}
@@ -4765,7 +4856,7 @@ export function StockReportsPanel({
               <p className="py-10 text-center text-xs font-medium text-slate-500">
                 Loading Item Expiry Register...
               </p>
-            ) : !regData || regData.records.length === 0 ? (
+            ) : !regData || (regData?.records ?? []).length === 0 ? (
               <div className="px-4 py-10 text-center">
                 <AlertTriangle className="mx-auto h-7 w-7 text-slate-300" />
                 <p className="mt-2 text-sm font-bold text-slate-700">
@@ -4796,8 +4887,8 @@ export function StockReportsPanel({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {regData.records.map((rec, idx) => {
-                        const serialNo = (regData.page - 1) * regData.pageSize + idx + 1;
+                      {(regData?.records ?? []).map((rec, idx) => {
+                        const serialNo = ((regData?.page ?? 1) - 1) * (regData?.pageSize ?? 50) + idx + 1;
                         const remark = getExpiryRemark(rec.expiryDate, today);
                         const formattedExp = formatConsistentDate(rec.expiryDate) || rec.expiryDate;
                         return (
@@ -4849,8 +4940,8 @@ export function StockReportsPanel({
                 </div>
 
                 <ul className="divide-y divide-slate-100 md:hidden">
-                  {regData.records.map((rec, idx) => {
-                    const serialNo = (regData.page - 1) * regData.pageSize + idx + 1;
+                  {(regData?.records ?? []).map((rec, idx) => {
+                    const serialNo = ((regData?.page ?? 1) - 1) * (regData?.pageSize ?? 50) + idx + 1;
                     const remark = getExpiryRemark(rec.expiryDate, today);
                     const formattedExp = formatConsistentDate(rec.expiryDate) || rec.expiryDate;
                     return (
@@ -5270,7 +5361,7 @@ export function StockReportsPanel({
       title: 'Expiry Report',
       description: 'Expired and soon-to-expire stock (Company Register or Store Batches)',
       countLabel: `${(expirySource === 'register'
-        ? (regData?.summary.matchingRecords ?? 0)
+        ? (regData?.summary?.matchingRecords ?? 0)
         : expiryFiltered.length
       ).toLocaleString()} records`,
       onSelect: () => setActiveTab(expirySource === 'register' ? 'register' : 'expiry'),
@@ -5488,6 +5579,88 @@ export function StockReportsPanel({
             </button>
           </div>
         </div>
+
+        {/* Save Location Selector */}
+        <div className="mt-3 flex flex-col gap-2 border-t border-slate-100 pt-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            <label
+              htmlFor="report-save-location"
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700"
+            >
+              {saveMode === 'share' ? (
+                <Share2 className="h-3.5 w-3.5 text-[#0B63B8]" />
+              ) : (
+                <FolderOpen className="h-3.5 w-3.5 text-[#0F8A4B]" />
+              )}
+              <span>Save location:</span>
+            </label>
+            <select
+              id="report-save-location"
+              value={saveMode}
+              onChange={(e) => void handleSaveModeChange(e.target.value as ReportSaveMode)}
+              className="min-h-8 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-800 focus:border-[#0B63B8] focus:bg-white focus:outline-none"
+            >
+              {saveLocationCaps.saveFilePicker && (
+                <option value="prompt">Ask where to save (Save As…)</option>
+              )}
+              {saveLocationCaps.directoryPicker && (
+                <option value="folder">
+                  {savedFolderName ? `Saved folder: ${savedFolderName}` : 'Saved folder (choose once)'}
+                </option>
+              )}
+              {saveLocationCaps.fileShare && (
+                <option value="share">Share / Save to device app</option>
+              )}
+              <option value="default">Browser Downloads folder</option>
+            </select>
+
+            {saveLocationCaps.directoryPicker && (
+              <button
+                type="button"
+                onClick={() => void handlePickReportFolder()}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-[#0F8A4B]" />
+                <span>{savedFolderName ? 'Change Folder' : 'Choose Folder'}</span>
+              </button>
+            )}
+
+            {savedFolderName && saveMode === 'folder' && (
+              <button
+                type="button"
+                onClick={() => void handleClearReportFolder()}
+                className="inline-flex min-h-8 items-center rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-100 whitespace-nowrap shrink-0"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <p className="text-[11px] text-slate-500">
+            {saveMode === 'folder' && savedFolderName
+              ? `Exports save directly into "${savedFolderName}".`
+              : saveMode === 'prompt'
+                ? 'Choose a folder and filename each time you export.'
+                : saveMode === 'share'
+                  ? 'Opens your device share menu so you can save to Files, Drive, or any app.'
+                  : saveLocationCaps.saveFilePicker
+                    ? 'Saves straight to your browser Downloads folder.'
+                    : 'Saves to your browser Downloads folder. To always pick a folder, enable "Ask where to save" in your browser download settings.'}
+          </p>
+        </div>
+
+        {exportSaveNotice && (
+          <p
+            role="status"
+            className={`mt-2.5 rounded-xl border px-3 py-2 text-xs font-semibold ${
+              exportSaveNotice.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-red-200 bg-red-50 text-[#C8161D]'
+            }`}
+          >
+            {exportSaveNotice.text}
+          </p>
+        )}
       </section>
 
       {/* 6. Report Summary */}
@@ -5574,12 +5747,12 @@ export function StockReportsPanel({
             <p className="text-[11px] font-semibold text-slate-500">Expiry Alerts (≤30d)</p>
             <p className="font-mono text-sm font-extrabold text-[#C8161D] tabular-nums">
               {(expirySource === 'register'
-                ? (regData?.summary.expiredCount ?? 0) + (regData?.summary.expiring30DaysCount ?? 0)
+                ? (regData?.summary?.expiredCount ?? 0) + (regData?.summary?.expiring30DaysCount ?? 0)
                 : expiryAlertTotals.total
               ).toLocaleString()}
               <span className="ml-1.5 text-[11px] font-semibold text-slate-500">
                 {(expirySource === 'register'
-                  ? (regData?.summary.expiredCount ?? 0)
+                  ? (regData?.summary?.expiredCount ?? 0)
                   : expiryAlertTotals.expired
                 ).toLocaleString()}{' '}
                 exp

@@ -474,13 +474,25 @@ async function buildWorkerDailySyncStatusResponse(
         : meta.running
           ? meta.progress ?? null
           : null;
+  const scanned = Number(meta.scannedCount ?? meta.checkedCount ?? 0);
+  const priceChanges = Number(meta.priceChangeCount ?? 0);
+  const promoChanges = Number(meta.promoChangeCount ?? 0);
+  const newPromos = Number(meta.newPromoCount ?? 0);
+  const promoUpdated = Number(meta.promoUpdatedCount ?? 0);
+  const ended = Number(meta.endedPromoCount ?? 0);
+  const dbUpdated = Number(meta.updatedProductsCount ?? 0);
+  const attention = Number(meta.attentionCount ?? 0);
+  const failed = Number(meta.failedCount ?? 0);
+  const ref = meta.syncRef ?? null;
+
   return {
     ok: true,
     schedulerActive: true,
     scheduleTime: '00:00',
     timezone: APP_TIMEZONE,
     running,
-    syncRef: meta.syncRef,
+    syncRef: ref,
+    ref,
     lastSyncDate: meta.lastSyncDate,
     lastSyncAt: meta.lastSyncAt,
     lastSyncSummary: meta.lastSyncSummary,
@@ -489,17 +501,35 @@ async function buildWorkerDailySyncStatusResponse(
     lastTriggerSource: meta.lastTriggerSource,
     lastTriggerBy: meta.lastTriggerBy,
     nextScheduledSyncAt: getNextMidnightGmtIso(),
-    checkedCount: meta.checkedCount,
-    scannedCount: meta.scannedCount,
-    priceChangeCount: meta.priceChangeCount,
-    promoChangeCount: meta.promoChangeCount,
-    newPromoCount: meta.newPromoCount,
-    promoUpdatedCount: meta.promoUpdatedCount,
-    endedPromoCount: meta.endedPromoCount,
-    updatedProductsCount: meta.updatedProductsCount,
-    attentionCount: meta.attentionCount,
-    failedCount: meta.failedCount,
-    attentionItems: meta.attentionItems,
+    checkedCount: Number(meta.checkedCount ?? scanned),
+    scannedCount: scanned,
+    priceChangeCount: priceChanges,
+    promoChangeCount: promoChanges,
+    newPromoCount: newPromos,
+    promoUpdatedCount: promoUpdated,
+    endedPromoCount: ended,
+    updatedProductsCount: dbUpdated,
+    attentionCount: attention,
+    failedCount: failed,
+    scanned,
+    priceChanges,
+    promoChanges,
+    dbUpdated,
+    attention,
+    failed,
+    sync: {
+      scanned,
+      priceChanges,
+      promoChanges,
+      newPromos,
+      promoUpdated,
+      ended,
+      dbUpdated,
+      attention,
+      failed,
+      ref,
+    },
+    attentionItems: Array.isArray(meta.attentionItems) ? meta.attentionItems : [],
     progress,
   };
 }
@@ -1142,9 +1172,13 @@ async function runWorkerDailySync(
 async function handleApiRoute(
   request: Request,
   env: WorkerEnv,
-  pathname: string,
+  rawPathname: string,
   ctx?: WorkerExecutionContext,
 ): Promise<Response> {
+  const pathname =
+    rawPathname.length > 1 && rawPathname.endsWith('/')
+      ? rawPathname.slice(0, -1)
+      : rawPathname;
   if (request.method === 'OPTIONS') {
     return optionsResponse(request, env);
   }
@@ -3468,19 +3502,32 @@ async function handleApiRoute(
     return jsonResponse(request, {
       ok: true,
       loaded: false,
+      version: 'empty',
+      reportDate: '',
+      sourceFile: '',
+      uploadedAt: '',
       count: 0,
       filteredCount: 0,
       page: 1,
       pageSize: 100,
       totalPages: 1,
       records: [],
+      facets: {zones: [], stores: [], departments: [], groups: [], subGroups: []},
       filterOptions: {zones: [], stores: [], departments: [], groups: [], subGroups: []},
       summary: {
         totalRecords: 0,
+        matchingRecords: 0,
+        totalQty: 0,
+        totalValue: 0,
         totalClosingQty: 0,
         totalStockValue: 0,
         totalCostValue: 0,
         expiredCount: 0,
+        expiredValue: 0,
+        expiring7DaysCount: 0,
+        expiring14DaysCount: 0,
+        expiring30DaysCount: 0,
+        expiring30DaysValue: 0,
         criticalCount: 0,
         warningCount: 0,
         watchCount: 0,

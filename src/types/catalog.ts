@@ -232,6 +232,25 @@ export interface DailySyncStatusResponse {
   failedCount?: number;
   attentionItems?: SyncAttentionItem[];
   progress?: DailySyncProgress | null;
+  scanned?: number;
+  priceChanges?: number;
+  promoChanges?: number;
+  dbUpdated?: number;
+  attention?: number;
+  failed?: number;
+  ref?: string | null;
+  sync?: {
+    scanned: number;
+    priceChanges: number;
+    promoChanges: number;
+    newPromos: number;
+    promoUpdated: number;
+    ended: number;
+    dbUpdated: number;
+    attention: number;
+    failed: number;
+    ref: string | null;
+  };
 }
 
 export interface BarcodeSyncResponse {

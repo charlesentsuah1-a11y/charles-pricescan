@@ -1002,7 +1002,7 @@ export default function App() {
       }
       setReceiptSummary({total: receipts.length, expiringSoon, expiring7Days, expiring14Days});
       if (registerSummary?.available) {
-        setExpiryRegisterCount(registerSummary.summary.totalRecords);
+        setExpiryRegisterCount(registerSummary?.summary?.totalRecords ?? 0);
       }
     } catch {
       // Ignore transient receipt summary error
@@ -1341,16 +1341,17 @@ export default function App() {
           headers,
         });
         if (!res.ok) return;
-        const data = (await res.json()) as {users?: AuthUser[]};
-        if (active && Array.isArray(data.users)) {
-          const pendingUsers = data.users.filter((u) => u.status === 'pending');
-          const recoveryUsers = data.users.filter((u) => Boolean(u.adminResetRequested));
-          const paymentUsers = data.users.filter((u) => Boolean(u.subscriptionPaymentRequested));
-          const nextPending = data.users.filter(
+        const data = (await res.json().catch(() => null)) as {users?: AuthUser[]} | null;
+        const safeUsers = Array.isArray(data?.users) ? data.users : [];
+        if (active && Array.isArray(data?.users)) {
+          const pendingUsers = safeUsers.filter((u) => u?.status === 'pending');
+          const recoveryUsers = safeUsers.filter((u) => Boolean(u?.adminResetRequested));
+          const paymentUsers = safeUsers.filter((u) => Boolean(u?.subscriptionPaymentRequested));
+          const nextPending = safeUsers.filter(
             (u) =>
-              u.status === 'pending' ||
-              Boolean(u.adminResetRequested) ||
-              Boolean(u.subscriptionPaymentRequested),
+              u?.status === 'pending' ||
+              Boolean(u?.adminResetRequested) ||
+              Boolean(u?.subscriptionPaymentRequested),
           ).length;
           const prevPending = lastPendingCountRef.current;
           setPendingAdminCount(nextPending);

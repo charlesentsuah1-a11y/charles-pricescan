@@ -674,13 +674,24 @@ async function buildDailySyncStatusResponse(): Promise<DailySyncStatusResponse> 
   const meta = await readDailySyncMeta();
   const next = getNextMidnightAccraIso();
   const currentGmtDate = getMonitorDateString();
+  const scanned = Number(meta.scannedCount ?? meta.checkedCount ?? 0);
+  const priceChanges = Number(meta.priceChangeCount ?? 0);
+  const promoChanges = Number(meta.promoChangeCount ?? 0);
+  const newPromos = Number(meta.newPromoCount ?? 0);
+  const promoUpdated = Number(meta.promoUpdatedCount ?? 0);
+  const ended = Number(meta.endedPromoCount ?? 0);
+  const dbUpdated = Number(meta.updatedProductsCount ?? 0);
+  const attention = Number(meta.attentionCount ?? 0);
+  const failed = Number(meta.failedCount ?? 0);
+  const ref = meta.syncRef ?? null;
   return {
     ok: true,
     schedulerActive: true,
     scheduleTime: '00:00',
     timezone: APP_TIMEZONE,
     running: dailyServerSyncRunning,
-    syncRef: meta.syncRef,
+    syncRef: ref,
+    ref,
     lastSyncDate: meta.lastSyncDate,
     lastSyncAt: meta.lastSyncAt,
     lastSyncSummary: meta.lastSyncSummary,
@@ -689,17 +700,35 @@ async function buildDailySyncStatusResponse(): Promise<DailySyncStatusResponse> 
     lastTriggerSource: meta.lastTriggerSource,
     lastTriggerBy: meta.lastTriggerBy,
     nextScheduledSyncAt: next.iso,
-    checkedCount: meta.checkedCount,
-    scannedCount: meta.scannedCount,
-    priceChangeCount: meta.priceChangeCount,
-    promoChangeCount: meta.promoChangeCount,
-    newPromoCount: meta.newPromoCount,
-    promoUpdatedCount: meta.promoUpdatedCount,
-    endedPromoCount: meta.endedPromoCount,
-    updatedProductsCount: meta.updatedProductsCount,
-    attentionCount: meta.attentionCount,
-    failedCount: meta.failedCount,
-    attentionItems: meta.attentionItems,
+    checkedCount: Number(meta.checkedCount ?? scanned),
+    scannedCount: scanned,
+    priceChangeCount: priceChanges,
+    promoChangeCount: promoChanges,
+    newPromoCount: newPromos,
+    promoUpdatedCount: promoUpdated,
+    endedPromoCount: ended,
+    updatedProductsCount: dbUpdated,
+    attentionCount: attention,
+    failedCount: failed,
+    scanned,
+    priceChanges,
+    promoChanges,
+    dbUpdated,
+    attention,
+    failed,
+    sync: {
+      scanned,
+      priceChanges,
+      promoChanges,
+      newPromos,
+      promoUpdated,
+      ended,
+      dbUpdated,
+      attention,
+      failed,
+      ref,
+    },
+    attentionItems: Array.isArray(meta.attentionItems) ? meta.attentionItems : [],
     progress: liveDailySyncProgress,
   };
 }

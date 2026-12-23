@@ -370,13 +370,16 @@ export function ScanHistoryList({
               <div>
                 <p className="text-xs font-medium text-slate-500">Live Synced</p>
                 <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
-                  {dbStats ? (dbStats.liveUpdatedCount ?? 0).toLocaleString() : '—'}
+                  {Math.max(
+                    dbStats?.liveUpdatedCount ?? 0,
+                    dailySyncStatus?.updatedProductsCount ?? dailySyncStatus?.dbUpdated ?? dailySyncStatus?.sync?.dbUpdated ?? 0,
+                  ).toLocaleString()}
                 </p>
               </div>
               <div>
                 <p className="text-xs font-medium text-slate-500">New Added</p>
                 <p className="mt-0.5 font-mono text-lg font-bold text-slate-900">
-                  {dbStats ? (dbStats.customAddedCount ?? 0).toLocaleString() : '—'}
+                  {dbStats ? (dbStats.customAddedCount ?? 0).toLocaleString() : '0'}
                 </p>
               </div>
             </div>
@@ -386,7 +389,7 @@ export function ScanHistoryList({
             <p>
               App usage:{' '}
               <span className="font-mono font-semibold text-slate-800">
-                {dbStats ? (dbStats.appUses ?? 0).toLocaleString() : '0'} total uses
+                {(dbStats?.appUses ?? 0).toLocaleString()} total uses
               </span>
               {dbStats
                 ? ` · ${(dbStats.totalLookups ?? 0).toLocaleString()} lookups · ${(dbStats.totalSignIns ?? 0).toLocaleString()} sign-ins`
@@ -395,9 +398,11 @@ export function ScanHistoryList({
             <p className="truncate">
               Last daily sync:{' '}
               <span className="font-medium text-slate-700">
-                {formatGmtDateTime(dbStats?.lastDailySyncAt || null)}
+                {formatGmtDateTime(dailySyncStatus?.lastSyncAt || dbStats?.lastDailySyncAt || null)}
               </span>
-              {dbStats?.lastSyncSummary ? ` · ${dbStats.lastSyncSummary}` : ''}
+              {dailySyncStatus?.lastSyncSummary || dbStats?.lastSyncSummary
+                ? ` · ${dailySyncStatus?.lastSyncSummary || dbStats?.lastSyncSummary}`
+                : ''}
             </p>
           </div>
           <div className="border-t border-slate-100 pt-3">
@@ -431,15 +436,63 @@ export function ScanHistoryList({
                   : dailySyncStatus?.schedulerActive
                     ? 'Due after 00:00 GMT'
                     : 'Once daily after 00:00 GMT';
-              const displayChecked = live?.processedCount ?? dailySyncStatus?.checkedCount ?? 0;
-              const displayPrice = live?.priceChangeCount ?? dailySyncStatus?.priceChangeCount ?? 0;
-              const displayPromo = live?.promoChangeCount ?? dailySyncStatus?.promoChangeCount ?? 0;
-              const displayNewPromo = live?.newPromoCount ?? dailySyncStatus?.newPromoCount ?? 0;
-              const displayPromoUpd = live?.promoUpdatedCount ?? dailySyncStatus?.promoUpdatedCount ?? 0;
-              const displayEnded = live?.endedPromoCount ?? dailySyncStatus?.endedPromoCount ?? 0;
-              const displayUpdated = live?.updatedProductsCount ?? dailySyncStatus?.updatedProductsCount ?? 0;
-              const displayAttention = live?.attentionCount ?? dailySyncStatus?.attentionCount ?? 0;
-              const displayFailed = live?.failedCount ?? dailySyncStatus?.failedCount ?? 0;
+              const displayChecked =
+                live?.processedCount ??
+                dailySyncStatus?.sync?.scanned ??
+                dailySyncStatus?.scanned ??
+                dailySyncStatus?.scannedCount ??
+                dailySyncStatus?.checkedCount ??
+                0;
+              const displayPrice =
+                live?.priceChangeCount ??
+                dailySyncStatus?.sync?.priceChanges ??
+                dailySyncStatus?.priceChanges ??
+                dailySyncStatus?.priceChangeCount ??
+                0;
+              const displayPromo =
+                live?.promoChangeCount ??
+                dailySyncStatus?.sync?.promoChanges ??
+                dailySyncStatus?.promoChanges ??
+                dailySyncStatus?.promoChangeCount ??
+                0;
+              const displayNewPromo =
+                live?.newPromoCount ??
+                dailySyncStatus?.sync?.newPromos ??
+                dailySyncStatus?.newPromoCount ??
+                0;
+              const displayPromoUpd =
+                live?.promoUpdatedCount ??
+                dailySyncStatus?.sync?.promoUpdated ??
+                dailySyncStatus?.promoUpdatedCount ??
+                0;
+              const displayEnded =
+                live?.endedPromoCount ??
+                dailySyncStatus?.sync?.ended ??
+                dailySyncStatus?.endedPromoCount ??
+                0;
+              const displayUpdated =
+                live?.updatedProductsCount ??
+                dailySyncStatus?.sync?.dbUpdated ??
+                dailySyncStatus?.dbUpdated ??
+                dailySyncStatus?.updatedProductsCount ??
+                0;
+              const displayAttention =
+                live?.attentionCount ??
+                dailySyncStatus?.sync?.attention ??
+                dailySyncStatus?.attention ??
+                dailySyncStatus?.attentionCount ??
+                0;
+              const displayFailed =
+                live?.failedCount ??
+                dailySyncStatus?.sync?.failed ??
+                dailySyncStatus?.failed ??
+                dailySyncStatus?.failedCount ??
+                0;
+              const displayRef =
+                dailySyncStatus?.sync?.ref ||
+                dailySyncStatus?.syncRef ||
+                dailySyncStatus?.ref ||
+                'No sync yet';
 
               return (
                 <>
@@ -548,67 +601,42 @@ export function ScanHistoryList({
                     </div>
                   </div>
 
-                  <div className="mt-3 grid grid-cols-3 gap-2.5 sm:grid-cols-9">
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">Scanned</p>
-                      <p className="font-mono text-sm font-bold text-slate-900 tabular-nums">
-                        {dailySyncStatus || isActive ? displayChecked.toLocaleString() : '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">Price Chg</p>
-                      <p className="font-mono text-sm font-bold text-[#C8161D] tabular-nums">
-                        {dailySyncStatus || isActive ? displayPrice.toLocaleString() : '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">Promo Price</p>
-                      <p className="font-mono text-sm font-bold text-[#B45309] tabular-nums">
-                        {dailySyncStatus || isActive ? displayPromo.toLocaleString() : '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">New Promos</p>
-                      <p className="font-mono text-sm font-bold text-[#0F8A4B] tabular-nums">
-                        {dailySyncStatus || isActive ? displayNewPromo.toLocaleString() : '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">Promo Upd</p>
-                      <p className="font-mono text-sm font-bold text-[#0B63B8] tabular-nums">
-                        {dailySyncStatus || isActive ? displayPromoUpd.toLocaleString() : '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">Ended</p>
-                      <p className="font-mono text-sm font-bold text-slate-700 tabular-nums">
-                        {dailySyncStatus || isActive ? displayEnded.toLocaleString() : '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">DB Updated</p>
-                      <p className="font-mono text-sm font-bold text-[#1A73E8] tabular-nums">
-                        {dailySyncStatus || isActive ? displayUpdated.toLocaleString() : '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">Attention</p>
-                      <p className={`font-mono text-sm font-bold tabular-nums ${displayAttention > 0 ? 'text-amber-600' : 'text-slate-700'}`}>
-                        {dailySyncStatus || isActive ? displayAttention.toLocaleString() : '—'}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] font-medium text-slate-500">Failed</p>
-                      <p className={`font-mono text-sm font-bold tabular-nums ${displayFailed > 0 ? 'text-[#C8161D]' : 'text-slate-700'}`}>
-                        {dailySyncStatus || isActive ? displayFailed.toLocaleString() : '—'}
-                      </p>
-                    </div>
+                  <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-9 sm:gap-2.5">
+                    {[
+                      {label: 'Scanned', value: displayChecked, colorClass: 'text-slate-900'},
+                      {label: 'Price Chg', value: displayPrice, colorClass: 'text-[#C8161D]'},
+                      {label: 'Promo Price', value: displayPromo, colorClass: 'text-[#B45309]'},
+                      {label: 'New Promos', value: displayNewPromo, colorClass: 'text-[#0F8A4B]'},
+                      {label: 'Promo Upd', value: displayPromoUpd, colorClass: 'text-[#0B63B8]'},
+                      {label: 'Ended', value: displayEnded, colorClass: 'text-slate-700'},
+                      {label: 'DB Updated', value: displayUpdated, colorClass: 'text-[#1A73E8]'},
+                      {
+                        label: 'Attention',
+                        value: displayAttention,
+                        colorClass: displayAttention > 0 ? 'text-amber-600' : 'text-slate-700',
+                      },
+                      {
+                        label: 'Failed',
+                        value: displayFailed,
+                        colorClass: displayFailed > 0 ? 'text-[#C8161D]' : 'text-slate-700',
+                      },
+                    ].map((metric) => (
+                      <div
+                        key={metric.label}
+                        className="flex min-w-0 flex-col justify-between rounded-lg bg-slate-50/70 px-2 py-1.5 sm:bg-transparent sm:px-0 sm:py-0"
+                      >
+                        <p className="truncate text-[10px] leading-tight font-medium text-slate-500 whitespace-nowrap">
+                          {metric.label}
+                        </p>
+                        <p className={`mt-0.5 font-mono text-sm leading-tight font-bold tabular-nums ${metric.colorClass}`}>
+                          {(metric.value ?? 0).toLocaleString()}
+                        </p>
+                      </div>
+                    ))}
                   </div>
-                  {dailySyncStatus?.syncRef && (
-                    <p className="mt-1.5 font-mono text-[10px] text-slate-400">
-                      Ref: {dailySyncStatus.syncRef}
-                    </p>
-                  )}
+                  <p className="mt-2 font-mono text-[10px] text-slate-500 break-all">
+                    Ref: {displayRef}
+                  </p>
                   {dailySyncStatus?.lastSyncSummary && !isActive && (
                     <p className="mt-1 text-[11px] text-slate-500">
                       {formatGmtDateTime(dailySyncStatus.lastSyncAt)} · {dailySyncStatus.lastSyncSummary}

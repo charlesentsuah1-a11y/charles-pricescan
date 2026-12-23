@@ -61,8 +61,8 @@ import {
 import {
   exportExpiryRegisterOffline,
   type ReportExportFormat,
-  triggerBlobDownload,
 } from '../utils/reportExporters.ts';
+import {type SaveReportResult, saveReportBlob} from '../utils/reportSaveLocation.ts';
 import {
   consolidateExpiryRegisterRecords,
   sortExpiryRegisterRecords,
@@ -3437,11 +3437,11 @@ export async function fetchExpiryRegisterSummary(
       reportDate: offlineDs.reportDate,
       sourceFile: offlineDs.sourceFile,
       uploadedAt: offlineDs.uploadedAt,
-      zonesCount: queried.facets.zones.length,
-      departmentsCount: queried.facets.departments.length,
-      groupsCount: queried.facets.groups.length,
-      subGroupsCount: queried.facets.subGroups.length,
-      summary: queried.summary,
+      zonesCount: queried?.facets?.zones?.length ?? 0,
+      departmentsCount: queried?.facets?.departments?.length ?? 0,
+      groupsCount: queried?.facets?.groups?.length ?? 0,
+      subGroupsCount: queried?.facets?.subGroups?.length ?? 0,
+      summary: queried?.summary,
       syncedOffline: true,
     };
   }
@@ -3459,7 +3459,45 @@ export async function fetchExpiryRegisterQuery(
         skipUnauthorizedRedirect: true,
       });
       if (res.ok) {
-        return (await res.json()) as ExpiryRegisterQueryResponse;
+        const raw = (await res.json().catch(() => null)) as
+          | (Partial<ExpiryRegisterQueryResponse> & {
+              filterOptions?: Partial<ExpiryRegisterQueryResponse['facets']>;
+            })
+          | null;
+        if (raw && typeof raw === 'object') {
+          const rawFacets = raw.facets ?? raw.filterOptions;
+          const rawSummary = raw.summary;
+          return {
+            ok: raw.ok !== false,
+            version: raw.version || 'empty',
+            reportDate: raw.reportDate || '',
+            sourceFile: raw.sourceFile || '',
+            uploadedAt: raw.uploadedAt || '',
+            page: Number(raw.page ?? 1) || 1,
+            pageSize: Number(raw.pageSize ?? params.pageSize ?? 50) || 50,
+            totalPages: Number(raw.totalPages ?? 1) || 1,
+            records: Array.isArray(raw.records) ? raw.records : [],
+            summary: {
+              totalRecords: Number(rawSummary?.totalRecords ?? 0),
+              matchingRecords: Number(rawSummary?.matchingRecords ?? rawSummary?.totalRecords ?? 0),
+              totalQty: Number(rawSummary?.totalQty ?? 0),
+              totalValue: Number(rawSummary?.totalValue ?? 0),
+              expiredCount: Number(rawSummary?.expiredCount ?? 0),
+              expiredValue: Number(rawSummary?.expiredValue ?? 0),
+              expiring7DaysCount: Number(rawSummary?.expiring7DaysCount ?? 0),
+              expiring14DaysCount: Number(rawSummary?.expiring14DaysCount ?? 0),
+              expiring30DaysCount: Number(rawSummary?.expiring30DaysCount ?? 0),
+              expiring30DaysValue: Number(rawSummary?.expiring30DaysValue ?? 0),
+            },
+            facets: {
+              stores: Array.isArray(rawFacets?.stores) ? rawFacets.stores : [],
+              zones: Array.isArray(rawFacets?.zones) ? rawFacets.zones : [],
+              departments: Array.isArray(rawFacets?.departments) ? rawFacets.departments : [],
+              groups: Array.isArray(rawFacets?.groups) ? rawFacets.groups : [],
+              subGroups: Array.isArray(rawFacets?.subGroups) ? rawFacets.subGroups : [],
+            },
+          };
+        }
       }
     } catch {
       // Fall through to offline query
@@ -3537,7 +3575,7 @@ export async function downloadExpiryRegisterFile(
   params: ExpiryRegisterFilterParams,
   format: ReportExportFormat,
   isOnline: boolean,
-): Promise<void> {
+): Promise<SaveReportResult | null> {
   const ext =
     format === 'xlsx'
       ? 'xlsx'
@@ -3562,8 +3600,7 @@ export async function downloadExpiryRegisterFile(
         const fnMatch = disp.match(/filename="([^"]+)"/);
         if (fnMatch?.[1]) filename = fnMatch[1];
         const blob = await res.blob();
-        triggerBlobDownload(blob, filename);
-        return;
+        return saveReportBlob(blob, filename);
       }
     } catch {
       // Fallback to offline export below
@@ -3571,7 +3608,7 @@ export async function downloadExpiryRegisterFile(
   }
 
   const offlineDs = await getOfflineExpiryDataset();
-  if (!offlineDs) return;
+  if (!offlineDs) return null;
 
   const codeIndex = await getOfflineCatalogCodeIndex();
   const allMatched = queryLocalExpiryDataset(
@@ -3584,7 +3621,7 @@ export async function downloadExpiryRegisterFile(
     codeIndex,
   );
   const sortKey = params.sortBy || 'expiryAsc';
-  await exportExpiryRegisterOffline(format, {
+  return exportExpiryRegisterOffline(format, {
     records: allMatched.records,
     summary: allMatched.summary,
     reportDate: offlineDs.reportDate,
@@ -3597,7 +3634,7 @@ export async function downloadExpiryRegisterFile(
 export async function downloadExpiryRegisterCsv(
   params: ExpiryRegisterFilterParams,
   isOnline: boolean,
-): Promise<void> {
+): Promise<SaveReportResult | null> {
   return downloadExpiryRegisterFile(params, 'csv', isOnline);
 }
 
@@ -4267,13 +4304,24 @@ export async function fetchDailySyncStatus(): Promise<DailySyncStatusResponse | 
     if (!res.ok) return null;
     const data = (await res.json()) as Partial<DailySyncStatusResponse>;
     if (!data?.scheduleTime) return null;
+    const scanned = Number(data.scannedCount ?? data.checkedCount ?? data.scanned ?? data.sync?.scanned ?? 0);
+    const priceChanges = Number(data.priceChangeCount ?? data.priceChanges ?? data.sync?.priceChanges ?? 0);
+    const promoChanges = Number(data.promoChangeCount ?? data.promoChanges ?? data.sync?.promoChanges ?? 0);
+    const newPromos = Number(data.newPromoCount ?? data.sync?.newPromos ?? 0);
+    const promoUpdated = Number(data.promoUpdatedCount ?? data.sync?.promoUpdated ?? 0);
+    const ended = Number(data.endedPromoCount ?? data.sync?.ended ?? 0);
+    const dbUpdated = Number(data.updatedProductsCount ?? data.dbUpdated ?? data.sync?.dbUpdated ?? 0);
+    const attention = Number(data.attentionCount ?? data.attention ?? data.sync?.attention ?? 0);
+    const failed = Number(data.failedCount ?? data.failed ?? data.sync?.failed ?? 0);
+    const ref = data.syncRef ?? data.ref ?? data.sync?.ref ?? null;
     return {
       ok: Boolean(data.ok),
       schedulerActive: Boolean(data.schedulerActive),
       scheduleTime: data.scheduleTime,
       timezone: data.timezone || 'Africa/Accra',
       running: Boolean(data.running),
-      syncRef: data.syncRef ?? null,
+      syncRef: ref,
+      ref,
       lastSyncDate: data.lastSyncDate ?? null,
       lastSyncAt: data.lastSyncAt ?? null,
       lastSyncSummary: data.lastSyncSummary ?? null,
@@ -4285,16 +4333,34 @@ export async function fetchDailySyncStatus(): Promise<DailySyncStatusResponse | 
           : null,
       lastTriggerBy: data.lastTriggerBy ?? null,
       nextScheduledSyncAt: data.nextScheduledSyncAt || '',
-      checkedCount: Number(data.checkedCount ?? 0),
-      scannedCount: Number(data.scannedCount ?? data.checkedCount ?? 0),
-      priceChangeCount: Number(data.priceChangeCount ?? 0),
-      promoChangeCount: Number(data.promoChangeCount ?? 0),
-      newPromoCount: Number(data.newPromoCount ?? 0),
-      promoUpdatedCount: Number(data.promoUpdatedCount ?? 0),
-      endedPromoCount: Number(data.endedPromoCount ?? 0),
-      updatedProductsCount: Number(data.updatedProductsCount ?? 0),
-      attentionCount: Number(data.attentionCount ?? 0),
-      failedCount: Number(data.failedCount ?? 0),
+      checkedCount: Number(data.checkedCount ?? scanned),
+      scannedCount: scanned,
+      priceChangeCount: priceChanges,
+      promoChangeCount: promoChanges,
+      newPromoCount: newPromos,
+      promoUpdatedCount: promoUpdated,
+      endedPromoCount: ended,
+      updatedProductsCount: dbUpdated,
+      attentionCount: attention,
+      failedCount: failed,
+      scanned,
+      priceChanges,
+      promoChanges,
+      dbUpdated,
+      attention,
+      failed,
+      sync: {
+        scanned,
+        priceChanges,
+        promoChanges,
+        newPromos,
+        promoUpdated,
+        ended,
+        dbUpdated,
+        attention,
+        failed,
+        ref,
+      },
       attentionItems: Array.isArray(data.attentionItems) ? data.attentionItems : [],
       progress: data.progress ?? null,
     };
@@ -4374,7 +4440,60 @@ export async function triggerServerDailySyncWithResult(options?: {
         error: errorMsg,
       };
     }
-    const data = rawBody as DailySyncStatusResponse;
+    const scanned = Number(rawBody?.scannedCount ?? rawBody?.checkedCount ?? rawBody?.scanned ?? rawBody?.sync?.scanned ?? 0);
+    const priceChanges = Number(rawBody?.priceChangeCount ?? rawBody?.priceChanges ?? rawBody?.sync?.priceChanges ?? 0);
+    const promoChanges = Number(rawBody?.promoChangeCount ?? rawBody?.promoChanges ?? rawBody?.sync?.promoChanges ?? 0);
+    const newPromos = Number(rawBody?.newPromoCount ?? rawBody?.sync?.newPromos ?? 0);
+    const promoUpdated = Number(rawBody?.promoUpdatedCount ?? rawBody?.sync?.promoUpdated ?? 0);
+    const ended = Number(rawBody?.endedPromoCount ?? rawBody?.sync?.ended ?? 0);
+    const dbUpdated = Number(rawBody?.updatedProductsCount ?? rawBody?.dbUpdated ?? rawBody?.sync?.dbUpdated ?? 0);
+    const attention = Number(rawBody?.attentionCount ?? rawBody?.attention ?? rawBody?.sync?.attention ?? 0);
+    const failed = Number(rawBody?.failedCount ?? rawBody?.failed ?? rawBody?.sync?.failed ?? 0);
+    const ref = rawBody?.syncRef ?? rawBody?.ref ?? rawBody?.sync?.ref ?? null;
+    const data: DailySyncStatusResponse = {
+      ...(rawBody as DailySyncStatusResponse),
+      ok: rawBody?.ok !== false,
+      schedulerActive: Boolean(rawBody?.schedulerActive ?? true),
+      scheduleTime: rawBody?.scheduleTime || '00:00',
+      timezone: rawBody?.timezone || 'Africa/Accra',
+      running: Boolean(rawBody?.running),
+      syncRef: ref,
+      ref,
+      lastSyncDate: rawBody?.lastSyncDate ?? null,
+      lastSyncAt: rawBody?.lastSyncAt ?? null,
+      lastSyncSummary: rawBody?.lastSyncSummary ?? null,
+      nextScheduledSyncAt: rawBody?.nextScheduledSyncAt || '',
+      checkedCount: Number(rawBody?.checkedCount ?? scanned),
+      scannedCount: scanned,
+      priceChangeCount: priceChanges,
+      promoChangeCount: promoChanges,
+      newPromoCount: newPromos,
+      promoUpdatedCount: promoUpdated,
+      endedPromoCount: ended,
+      updatedProductsCount: dbUpdated,
+      attentionCount: attention,
+      failedCount: failed,
+      scanned,
+      priceChanges,
+      promoChanges,
+      dbUpdated,
+      attention,
+      failed,
+      sync: {
+        scanned,
+        priceChanges,
+        promoChanges,
+        newPromos,
+        promoUpdated,
+        ended,
+        dbUpdated,
+        attention,
+        failed,
+        ref,
+      },
+      attentionItems: Array.isArray(rawBody?.attentionItems) ? rawBody.attentionItems : [],
+      progress: rawBody?.progress ?? null,
+    };
     if (!data.running) {
       await syncDailyHistoryFromServer();
     }

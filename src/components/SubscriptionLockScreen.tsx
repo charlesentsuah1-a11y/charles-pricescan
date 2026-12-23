@@ -17,7 +17,6 @@ import {
   type MomoStoredUser,
   PAYSTACK_LIVE_LINK,
   activateMomoSubscription,
-  detectGhanaNetwork,
   formatReadableDate,
   normalizeGhanaPhone,
 } from '../utils/momoSubscription.ts';
@@ -53,16 +52,17 @@ export function SubscriptionLockScreen({
   onSubscriptionActivated,
   onSignOut,
 }: SubscriptionLockScreenProps) {
-  const initialCandidate = user.momoPaymentNumber || user.phoneNumber || '';
-  const initialPaidNumber = /^0[1-9]\d{8}$/.test(normalizeGhanaPhone(initialCandidate))
-    ? normalizeGhanaPhone(initialCandidate)
-    : '';
-  const [momoPaidNumber, setMomoPaidNumber] = useState(initialPaidNumber);
-  const [momoNetwork, setMomoNetwork] = useState<GhanaMomoNetwork | ''>(
-    () => user.momoNetwork || detectGhanaNetwork(initialPaidNumber),
-  );
-  const [networkEditedByUser, setNetworkEditedByUser] = useState(Boolean(user.momoNetwork));
-  const [paystackReference, setPaystackReference] = useState('');
+  const paymentStartedKey = `demaadi_payment_started_${String(user?.phoneNumber || accountIdentifier || 'default').replace(/\W+/g, '_')}`;
+  const [paymentStarted, setPaymentStarted] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage?.getItem(paymentStartedKey) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [momoNumber, setMomoNumber] = useState('');
+  const [network, setNetwork] = useState<GhanaMomoNetwork>('MTN');
+  const [paystackRef, setPaystackRef] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successInfo, setSuccessInfo] = useState<{
@@ -71,6 +71,36 @@ export function SubscriptionLockScreen({
   } | null>(null);
   const [scaleIndex, setScaleIndex] = useState<number>(() => loadSavedScaleIndex());
   const textScale = TEXT_SCALE_STEPS[scaleIndex] ?? 1;
+
+  const markPaymentStarted = () => {
+    setPaymentStarted(true);
+    setErrorMsg(null);
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage?.setItem(paymentStartedKey, 'true');
+      }
+    } catch {
+      // Ignore storage quota/access errors
+    }
+  };
+
+  const clearPaymentStarted = () => {
+    setPaymentStarted(false);
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage?.removeItem(paymentStartedKey);
+      }
+    } catch {
+      // Ignore storage quota/access errors
+    }
+  };
+
+  const normalizedMomoNumber = normalizeGhanaPhone(momoNumber);
+  const isMomoValid = /^0(?:2|3|5)\d{8}$/.test(normalizedMomoNumber);
+  const isNetworkValid = network === 'MTN' || network === 'Telecel' || network === 'AT';
+  const trimmedRef = paystackRef.trim();
+  const isRefValid = trimmedRef.length > 0;
+  const isFormValid = isMomoValid && isNetworkValid && isRefValid;
 
   const updateScaleIndex = (next: number) => {
     const safe = Math.max(0, Math.min(TEXT_SCALE_STEPS.length - 1, next));
@@ -90,48 +120,94 @@ export function SubscriptionLockScreen({
     e.preventDefault();
     setErrorMsg(null);
 
-    const result = activateMomoSubscription({
-      accountPhoneNumber: user.phoneNumber,
-      momoPaidNumber,
-      momoNetwork,
-      paystackReference,
-      seedUser: user,
-    });
-
-    if (!result.ok) {
-      setErrorMsg(result.message);
+    if (!isMomoValid) {
+      setErrorMsg('Enter a valid 10-digit Ghana MoMo number starting with 02, 03, or 05.');
+      return;
+    }
+    if (!isNetworkValid) {
+      setErrorMsg('Select your network: MTN, Telecel, or AT.');
+      return;
+    }
+    if (!isRefValid) {
+      setErrorMsg('Please enter your Paystack Reference from SMS or receipt.');
       return;
     }
 
     setIsSubmitting(true);
     try {
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        const headers: Record<string, string> = {'Content-Type': 'application/json'};
-        if (authToken) {
-          headers.Authorization = `Bearer ${authToken}`;
-        }
-        await fetch(apiUrl('/api/auth/subscription-activate'), {
-          method: 'POST',
-          credentials: 'include',
-          headers,
-          body: JSON.stringify({
-            identifier: accountIdentifier || user.phoneNumber,
-            password: authPassword,
-            momoPaidNumber: result.user.momoPaymentNumber,
-            momoNetwork: result.user.momoNetwork,
-            paystackReference: result.user.paystackReference,
-          }),
-        }).catch(() => null);
+      const headers: Record<string, string> = {'Content-Type': 'application/json'};
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
       }
+      const res = await fetch(apiUrl('/api/auth/subscription-activate'), {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({
+          identifier: accountIdentifier || user?.phoneNumber || '',
+          password: authPassword,
+          momoPaidNumber: normalizedMomoNumber,
+          momoNetwork: network,
+          paystackReference: trimmedRef,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        message?: string;
+        user?: Partial<MomoStoredUser>;
+      } | null;
+
+      if (!res.ok || !data?.ok) {
+        const rawMsg = data?.message || '';
+        const isRefFailure =
+          res.status === 400 ||
+          res.status === 402 ||
+          res.status === 404 ||
+          /reference|verify|paid|found|paystack/i.test(rawMsg);
+        setErrorMsg(
+          isRefFailure
+            ? 'Reference not found, check SMS/receipt'
+            : rawMsg || 'Reference not found, check SMS/receipt',
+        );
+        return;
+      }
+
+      const localResult = activateMomoSubscription({
+        accountPhoneNumber: user?.phoneNumber || accountIdentifier || normalizedMomoNumber,
+        momoPaidNumber: normalizedMomoNumber,
+        momoNetwork: network,
+        paystackReference: trimmedRef,
+        seedUser: {
+          ...user,
+          ...(data.user || {}),
+        },
+      });
+
+      const updatedUser: MomoStoredUser = localResult.ok
+        ? localResult.user
+        : {
+            ...user,
+            ...(data.user || {}),
+            status: 'active',
+            momoPaymentNumber: normalizedMomoNumber,
+            momoNetwork: network,
+            paystackReference: trimmedRef,
+          };
+      const successMsg =
+        data.message ||
+        (localResult.ok ? localResult.message : 'Payment received. Your subscription is active.');
+
+      clearPaymentStarted();
+      setSuccessInfo({
+        message: successMsg,
+        updatedUser,
+      });
+      setPaystackRef('');
+    } catch {
+      setErrorMsg('Reference not found, check SMS/receipt');
     } finally {
       setIsSubmitting(false);
     }
-
-    setSuccessInfo({
-      message: result.message,
-      updatedUser: result.user,
-    });
-    setPaystackReference('');
   };
 
   return (
@@ -306,6 +382,7 @@ export function SubscriptionLockScreen({
                   href={PAYSTACK_LIVE_LINK}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={markPaymentStarted}
                   className="inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-2xl bg-[#0F8A4B] px-4 py-3.5 text-sm font-extrabold text-white shadow-sm transition-colors hover:bg-[#0B6938] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F8A4B] sm:text-base"
                 >
                   <span>Pay 10 GHS with MoMo - MTN, Telecel, AT</span>
@@ -316,96 +393,107 @@ export function SubscriptionLockScreen({
                 </p>
               </div>
 
-              {/* Step 2: Payment Confirmation Form */}
-              <form onSubmit={(e) => void handleUnlockSubmit(e)} className="space-y-3.5 border-t border-slate-200 pt-4">
-                {errorMsg && (
-                  <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm font-semibold text-[#C8161D]">
-                    {errorMsg}
-                  </div>
-                )}
-
-                <div>
-                  <label
-                    htmlFor="momo-paid-number"
-                    className="mb-1 block text-sm font-bold text-slate-800"
+              {/* Step 2 / Step 3: Show verification form ONLY after paymentStarted or link tap */}
+              {!paymentStarted ? (
+                <div className="text-center">
+                  <button
+                    type="button"
+                    onClick={markPaymentStarted}
+                    className="text-sm font-bold text-[#0F8A4B] underline underline-offset-4 transition-colors hover:text-[#0B6938]"
                   >
-                    MoMo Number used to pay
-                  </label>
-                  <input
-                    id="momo-paid-number"
-                    type="tel"
-                    inputMode="tel"
-                    required
-                    value={momoPaidNumber}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setMomoPaidNumber(val);
-                      if (!networkEditedByUser) {
-                        const detected = detectGhanaNetwork(val);
-                        if (detected) {
-                          setMomoNetwork(detected);
-                        }
-                      }
-                    }}
-                    placeholder="0541234567 or 0201234567"
-                    className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base font-medium text-slate-900 focus:border-[#0F8A4B] focus:bg-white focus:outline-none"
-                  />
-                  <p className="mt-1 text-xs text-slate-500">
-                    Enter any Ghana MoMo number (MTN, Telecel, or AT).
-                  </p>
+                    I have already paid - Enter Paystack token
+                  </button>
                 </div>
-
-                <div>
-                  <label
-                    htmlFor="momo-network"
-                    className="mb-1 block text-sm font-bold text-slate-800"
-                  >
-                    Network used - MTN, Telecel, or AT
-                  </label>
-                  <select
-                    id="momo-network"
-                    required
-                    value={momoNetwork}
-                    onChange={(e) => {
-                      setNetworkEditedByUser(true);
-                      setMomoNetwork(e.target.value as GhanaMomoNetwork | '');
-                    }}
-                    className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base font-semibold text-slate-900 focus:border-[#0F8A4B] focus:bg-white focus:outline-none"
-                  >
-                    <option value="">Select network (MTN, Telecel, or AT)</option>
-                    <option value="MTN">MTN (MTN MoMo)</option>
-                    <option value="Telecel">Telecel (Telecel Cash)</option>
-                    <option value="AT">AT (AT Money)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="paystack-reference"
-                    className="mb-1 block text-sm font-bold text-slate-800"
-                  >
-                    Paystack Reference from SMS / receipt
-                  </label>
-                  <input
-                    id="paystack-reference"
-                    type="text"
-                    required
-                    value={paystackReference}
-                    onChange={(e) => setPaystackReference(e.target.value)}
-                    placeholder="e.g. T849201948 or PSK_REF"
-                    className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 font-mono text-base font-semibold text-slate-900 focus:border-[#0F8A4B] focus:bg-white focus:outline-none"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-[#C8161D] px-5 py-3 text-base font-extrabold text-white shadow-xs transition-colors hover:bg-[#a91218] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D] disabled:opacity-60"
+              ) : (
+                <form
+                  onSubmit={(e) => void handleUnlockSubmit(e)}
+                  className="space-y-3.5 border-t border-slate-200 pt-4"
                 >
-                  <ShieldCheck className="h-5 w-5" />
-                  <span>{isSubmitting ? 'Unlocking...' : 'I Have Paid, Unlock My Account'}</span>
-                </button>
-              </form>
+                  {errorMsg && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm font-semibold text-[#C8161D]"
+                    >
+                      {errorMsg}
+                    </div>
+                  )}
+
+                  <div>
+                    <label
+                      htmlFor="momo-paid-number"
+                      className="mb-1 block text-sm font-bold text-slate-800"
+                    >
+                      MoMo Number used to pay
+                    </label>
+                    <input
+                      id="momo-paid-number"
+                      type="tel"
+                      inputMode="tel"
+                      required
+                      value={momoNumber}
+                      onChange={(e) => setMomoNumber(e.target.value)}
+                      placeholder="0541234567 or 0201234567"
+                      className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base font-medium text-slate-900 focus:border-[#0F8A4B] focus:bg-white focus:outline-none"
+                    />
+                    <p
+                      className={`mt-1 text-xs ${
+                        momoNumber.length > 0 && !isMomoValid
+                          ? 'font-semibold text-[#C8161D]'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      Enter a 10-digit Ghana MoMo number starting with 02, 03, or 05.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="momo-network"
+                      className="mb-1 block text-sm font-bold text-slate-800"
+                    >
+                      Network used - MTN, Telecel, or AT
+                    </label>
+                    <select
+                      id="momo-network"
+                      required
+                      value={network}
+                      onChange={(e) => setNetwork(e.target.value as GhanaMomoNetwork)}
+                      className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-base font-semibold text-slate-900 focus:border-[#0F8A4B] focus:bg-white focus:outline-none"
+                    >
+                      <option value="MTN">MTN</option>
+                      <option value="Telecel">Telecel</option>
+                      <option value="AT">AT</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="paystack-reference"
+                      className="mb-1 block text-sm font-bold text-slate-800"
+                    >
+                      Paystack Reference
+                    </label>
+                    <input
+                      id="paystack-reference"
+                      type="text"
+                      required
+                      value={paystackRef}
+                      onChange={(e) => setPaystackRef(e.target.value)}
+                      placeholder="e.g. T849201948 or PSK_REF"
+                      className="min-h-11 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 font-mono text-base font-semibold text-slate-900 focus:border-[#0F8A4B] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || !isFormValid}
+                    className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-[#C8161D] px-5 py-3 text-base font-extrabold text-white shadow-xs transition-colors hover:bg-[#a91218] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C8161D] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <ShieldCheck className="h-5 w-5" />
+                    <span>{isSubmitting ? 'Unlocking...' : 'I Have Paid, Unlock My Account'}</span>
+                  </button>
+                </form>
+              )}
 
               {!isLocked && isVoluntaryRenew && onBackToDashboard && (
                 <button
