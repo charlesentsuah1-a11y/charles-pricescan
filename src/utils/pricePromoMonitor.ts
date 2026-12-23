@@ -241,3 +241,82 @@ export function evaluatePromoHistoryRetention<
   };
 }
 
+export interface PromoDateAlertRecord {
+  itemCode: string;
+  itemName: string;
+  promoStartDate: string;
+  promoEndDate: string;
+  promoStatus: PromoLifecycleStatus;
+  endedDate?: string;
+  detectedAt?: string;
+  dateRecorded?: string;
+}
+
+export interface PromoDateAlertsResult<T extends PromoDateAlertRecord> {
+  todayStr: string;
+  startingToday: T[];
+  endingToday: T[];
+  startingCount: number;
+  endingCount: number;
+  totalCount: number;
+}
+
+/**
+ * Finds promos whose start date is today (starting today) and promos whose
+ * end date is today or were marked ended today (ending today).
+ * Deduplicates by item code (or name) keeping the latest detected record.
+ */
+export function computePromoDateAlerts<T extends PromoDateAlertRecord>(
+  records: T[],
+  todayStr: string = getMonitorDateString(),
+): PromoDateAlertsResult<T> {
+  const normalizedToday = normalizeMonitorDate(todayStr) || getMonitorDateString();
+  const latestByItem = new Map<string, T>();
+
+  for (const rec of records ?? []) {
+    if (!rec) continue;
+    const rawCode = String(rec.itemCode || '').trim().toUpperCase();
+    const rawName = String(rec.itemName || '').trim().toUpperCase();
+    const key = rawCode || rawName;
+    if (!key) continue;
+    const existing = latestByItem.get(key);
+    const recTs = String(rec.detectedAt || rec.dateRecorded || '');
+    const exTs = String(existing?.detectedAt || existing?.dateRecorded || '');
+    if (!existing || recTs >= exTs) {
+      latestByItem.set(key, rec);
+    }
+  }
+
+  const startingToday: T[] = [];
+  const endingToday: T[] = [];
+
+  for (const rec of latestByItem.values()) {
+    const startDate = normalizeMonitorDate(rec.promoStartDate);
+    const endDate = normalizeMonitorDate(rec.promoEndDate);
+    const endedOn = normalizeMonitorDate(rec.endedDate);
+
+    if (startDate === normalizedToday && rec.promoStatus !== 'Ended') {
+      startingToday.push(rec);
+    }
+    if (
+      endDate === normalizedToday ||
+      (rec.promoStatus === 'Ended' && endedOn === normalizedToday)
+    ) {
+      endingToday.push(rec);
+    }
+  }
+
+  startingToday.sort((a, b) => a.itemName.localeCompare(b.itemName));
+  endingToday.sort((a, b) => a.itemName.localeCompare(b.itemName));
+
+  return {
+    todayStr: normalizedToday,
+    startingToday,
+    endingToday,
+    startingCount: startingToday.length,
+    endingCount: endingToday.length,
+    totalCount: startingToday.length + endingToday.length,
+  };
+}
+
+

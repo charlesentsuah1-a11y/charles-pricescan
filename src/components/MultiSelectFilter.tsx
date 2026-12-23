@@ -230,6 +230,19 @@ export function MultiSelectFilter({
               })
             )}
           </ul>
+
+          <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
+            <span className="text-[11px] font-semibold text-slate-500">
+              {selected.length === 0 ? 'All selected' : `${selected.length} selected`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="inline-flex min-h-8 items-center justify-center rounded-lg bg-[#C8161D] px-4 py-1 text-xs font-extrabold text-white shadow-xs hover:bg-[#a91117] whitespace-nowrap shrink-0"
+            >
+              OK
+            </button>
+          </div>
         </div>
       )}
     </div>

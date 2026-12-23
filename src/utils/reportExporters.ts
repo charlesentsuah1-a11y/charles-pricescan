@@ -952,6 +952,9 @@ export async function exportExpiryRegisterOffline(
     todayStr: string;
     filtersSummary: string;
     sortLabel: string;
+    title?: string;
+    filenameBase?: string;
+    sheetName?: string;
   },
 ): Promise<SaveReportResult> {
   const columns: ReportColumn<ExpiryRegisterRecord>[] = [
@@ -1023,15 +1026,19 @@ export async function exportExpiryRegisterOffline(
     },
   ];
 
+  const reportTitle = payload.title || 'Expiry Report';
+  const reportSheet = (payload.sheetName || reportTitle).slice(0, 31);
+  const reportFilenameBase = payload.filenameBase || `expiry-report-${payload.todayStr}`;
+
   return exportTabularReport(format, {
-    title: 'Expiry Report',
+    title: reportTitle,
     reportDate: payload.reportDate || payload.todayStr,
     todayStr: payload.todayStr,
     filtersSummary: payload.filtersSummary,
     sortLabel: payload.sortLabel,
     summaryLine: `Lots: ${(payload.summary?.matchingRecords ?? 0).toLocaleString()} | Qty: ${(payload.summary?.totalQty ?? 0).toLocaleString()} | Value: GHS ${(payload.summary?.totalValue ?? 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} | Expired: ${(payload.summary?.expiredCount ?? 0).toLocaleString()} | Expiring/Near <=30d: ${(payload.summary?.expiring30DaysCount ?? 0).toLocaleString()}`,
-    filenameBase: `expiry-report-${payload.todayStr}`,
-    sheetName: 'Expiry Report',
+    filenameBase: reportFilenameBase,
+    sheetName: reportSheet,
     columns,
     rows: payload.records ?? [],
     totalsRow: {

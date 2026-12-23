@@ -111,6 +111,7 @@ import {
   getPendingOfflineSyncCount,
   getTodayDateString,
   linkBarcodeToItem,
+  listPromoHistoryRecords,
   lookupItemSmart,
   recordLocalAppUse,
   runDailyDatabaseSync,
@@ -126,7 +127,7 @@ import {
   triggerServerDailySyncWithResult,
 } from './db/catalogDb.ts';
 import {useConnectionStatus} from './hooks/useOnlineStatus.ts';
-import {getMonitorDateString} from './utils/pricePromoMonitor.ts';
+import {computePromoDateAlerts, getMonitorDateString} from './utils/pricePromoMonitor.ts';
 import type {
   AppVersionManifest,
   AuthMessageResponse,
@@ -301,6 +302,9 @@ export default function App() {
     savedWorkspaceRef.current?.reportPreset || 'all',
   );
   const [reportPresetNonce, setReportPresetNonce] = useState(0);
+  const [reportPromoAlertFilter, setReportPromoAlertFilter] = useState<'starting' | 'ending' | null>(
+    null,
+  );
   const [expiryRegisterCount, setExpiryRegisterCount] = useState(0);
   const [receiptSummary, setReceiptSummary] = useState<{
     total: number;
@@ -333,6 +337,16 @@ export default function App() {
     loadScanFeedbackMode(),
   );
   const [adminApprovalAlert, setAdminApprovalAlert] = useState<string | null>(null);
+  const [promoDateAlertSummary, setPromoDateAlertSummary] = useState<{
+    startingCount: number;
+    endingCount: number;
+    startingSample: string[];
+    endingSample: string[];
+    dateStr: string;
+  } | null>(null);
+  const [promoAlertBannerDismissedDate, setPromoAlertBannerDismissedDate] = useState<string | null>(
+    null,
+  );
   const [latestVersionManifest, setLatestVersionManifest] = useState<AppVersionManifest | null>(null);
   const [swHasPendingUpdate, setSwHasPendingUpdate] = useState(false);
   const [updateBannerDismissedKey, setUpdateBannerDismissedKey] = useState<string | null>(null);
@@ -1158,6 +1172,36 @@ export default function App() {
     refreshPendingSyncCount,
     showReconnectNotice,
   ]);
+
+  useEffect(() => {
+    if (!currentUser || !isApprovedSession) {
+      setPromoDateAlertSummary(null);
+      return;
+    }
+    let cancelled = false;
+    void listPromoHistoryRecords(undefined, {syncFromServer: effectiveOnline})
+      .then((records) => {
+        if (cancelled) return;
+        const alerts = computePromoDateAlerts(records ?? [], todayDateStr);
+        if (alerts.totalCount > 0) {
+          setPromoDateAlertSummary({
+            startingCount: alerts.startingCount,
+            endingCount: alerts.endingCount,
+            startingSample: alerts.startingToday.slice(0, 2).map((r) => r.itemName),
+            endingSample: alerts.endingToday.slice(0, 2).map((r) => r.itemName),
+            dateStr: alerts.todayStr,
+          });
+        } else {
+          setPromoDateAlertSummary(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPromoDateAlertSummary(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, isApprovedSession, effectiveOnline, todayDateStr]);
 
   const handleAuthenticated = useCallback(
     (token: string | null, user: AuthUser, options?: AuthSuccessOptions) => {
@@ -2659,6 +2703,80 @@ export default function App() {
         </div>
       )}
 
+      {/* Promo Start / End Date Alerts Banner */}
+      {promoDateAlertSummary &&
+        promoAlertBannerDismissedDate !== promoDateAlertSummary.dateStr &&
+        activePanel !== 'reports' && (
+          <div
+            role="alert"
+            aria-live="polite"
+            className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-2 text-amber-950 sm:px-6"
+          >
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs font-semibold">
+              <div className="flex min-w-0 items-center gap-2">
+                <Bell className="h-3.5 w-3.5 shrink-0 text-[#C8161D]" />
+                <span className="min-w-0">
+                  {promoDateAlertSummary.startingCount > 0 && (
+                    <span className="font-extrabold text-[#0F8A4B]">
+                      {promoDateAlertSummary.startingCount}{' '}
+                      {promoDateAlertSummary.startingCount === 1 ? 'promo starts' : 'promos start'}{' '}
+                      today
+                    </span>
+                  )}
+                  {promoDateAlertSummary.startingCount > 0 &&
+                    promoDateAlertSummary.endingCount > 0 && <span className="mx-1.5">·</span>}
+                  {promoDateAlertSummary.endingCount > 0 && (
+                    <span className="font-extrabold text-[#C8161D]">
+                      {promoDateAlertSummary.endingCount}{' '}
+                      {promoDateAlertSummary.endingCount === 1 ? 'promo ends' : 'promos end'} today
+                    </span>
+                  )}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {promoDateAlertSummary.startingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsScanning(false);
+                      setReportInitialTab('promo');
+                      setReportPromoAlertFilter('starting');
+                      setReportPresetNonce((n) => n + 1);
+                      setActivePanel('reports');
+                    }}
+                    className="rounded-lg bg-[#0F8A4B] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#0b703c] whitespace-nowrap"
+                  >
+                    Starting Today
+                  </button>
+                )}
+                {promoDateAlertSummary.endingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsScanning(false);
+                      setReportInitialTab('promo');
+                      setReportPromoAlertFilter('ending');
+                      setReportPresetNonce((n) => n + 1);
+                      setActivePanel('reports');
+                    }}
+                    className="rounded-lg bg-[#C8161D] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#a91218] whitespace-nowrap"
+                  >
+                    Ending Today
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPromoAlertBannerDismissedDate(promoDateAlertSummary.dateStr)}
+                  aria-label="Dismiss promo date alert"
+                  className="flex h-6 w-6 items-center justify-center rounded text-amber-800 hover:bg-amber-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
       {/* Live Daily Sync Progress Bar (shown across every screen whenever local or server daily sync is running) */}
       {(isSyncing || dailySyncStatus?.running || reportSyncActive) && (() => {
         const live = dailySyncStatus?.progress;
@@ -2921,6 +3039,7 @@ export default function App() {
                   setIsScanning(false);
                   setReportInitialTab('register');
                   setReportPreset('all');
+                  setReportPromoAlertFilter(null);
                   setReportPresetNonce((n) => n + 1);
                   setActivePanel('reports');
                 }}
@@ -2928,6 +3047,7 @@ export default function App() {
                   setIsScanning(false);
                   setReportInitialTab('expiry');
                   setReportPreset(preset);
+                  setReportPromoAlertFilter(null);
                   setReportPresetNonce((n) => n + 1);
                   setActivePanel('reports');
                 }}
@@ -2969,6 +3089,7 @@ export default function App() {
                 initialTab={reportInitialTab}
                 initialExpiryPreset={reportPreset}
                 initialPresetNonce={reportPresetNonce}
+                initialPromoAlertFilter={reportPromoAlertFilter}
               />
             </div>
           ) : activePanel === 'database' ? (

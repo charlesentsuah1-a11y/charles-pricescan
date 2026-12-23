@@ -3575,6 +3575,11 @@ export async function downloadExpiryRegisterFile(
   params: ExpiryRegisterFilterParams,
   format: ReportExportFormat,
   isOnline: boolean,
+  reportMeta?: {
+    title?: string;
+    filenameBase?: string;
+    sheetName?: string;
+  },
 ): Promise<SaveReportResult | null> {
   const ext =
     format === 'xlsx'
@@ -3586,7 +3591,24 @@ export async function downloadExpiryRegisterFile(
           : format === 'pdf'
             ? 'pdf'
             : 'csv';
-  let filename = `expiry-register-${getTodayDateString()}.${ext}`;
+  const defaultBase =
+    reportMeta?.filenameBase ||
+    (params.preset === 'expired'
+      ? `expired-report-${getTodayDateString()}`
+      : params.preset === '1day'
+        ? `close-to-expiry-1-day-report-${getTodayDateString()}`
+        : params.preset === '7days'
+          ? `close-to-expiry-7-days-report-${getTodayDateString()}`
+          : params.preset === '14days'
+            ? `close-to-expiry-14-days-report-${getTodayDateString()}`
+            : params.preset === '30days'
+              ? `close-to-expiry-30-days-report-${getTodayDateString()}`
+              : params.preset === 'thisMonth'
+                ? `close-to-expiry-this-month-report-${getTodayDateString()}`
+                : params.withinDays !== null && params.withinDays !== undefined
+                  ? `close-to-expiry-${params.withinDays}-days-report-${getTodayDateString()}`
+                  : `expiry-report-${getTodayDateString()}`);
+  let filename = `${defaultBase}.${ext}`;
 
   if (isOnline && authTokenGetter()) {
     try {
@@ -3596,9 +3618,9 @@ export async function downloadExpiryRegisterFile(
         skipUnauthorizedRedirect: true,
       });
       if (res.ok) {
-        const disp = res.headers.get('content-disposition') || '';
-        const fnMatch = disp.match(/filename="([^"]+)"/);
-        if (fnMatch?.[1]) filename = fnMatch[1];
+        if (!reportMeta?.filenameBase) {
+          filename = `${defaultBase}.${ext}`;
+        }
         const blob = await res.blob();
         return saveReportBlob(blob, filename);
       }
@@ -3628,6 +3650,9 @@ export async function downloadExpiryRegisterFile(
     todayStr: allMatched.todayStr,
     filtersSummary: allMatched.filtersSummary,
     sortLabel: EXPIRY_SORT_OPTION_LABELS[sortKey] || EXPIRY_SORT_OPTION_LABELS.expiryAsc,
+    title: reportMeta?.title,
+    filenameBase: defaultBase,
+    sheetName: reportMeta?.sheetName,
   });
 }
 
