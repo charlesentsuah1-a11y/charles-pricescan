@@ -3625,440 +3625,717 @@ export function StockReportsPanel({
     </div>
   );
 
-  const renderPromoFilters = () => (
-    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-extrabold tracking-wide text-slate-700 uppercase">
-            Filters
-          </span>
-          <div
-            className="inline-flex items-center gap-1 rounded-xl bg-slate-200/70 p-1"
-            role="group"
-            aria-label="Promo report mode"
-          >
-            <button
-              type="button"
-              onClick={() => setPromoViewMode('history')}
-              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                promoViewMode === 'history'
-                  ? 'bg-white text-[#0B1220] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+  const renderPromoFilters = () => {
+    const isEndedView = endedTodayOnly || promoStatusFilter === 'Ended' || promoReasonFilter === 'ended';
+    const activeDateFrom = isEndedView ? endedFromDate : promoFromDate;
+    const activeDateTo = isEndedView ? endedToDate : promoToDate;
+
+    const applyPromoDateRange = (from: string, to: string) => {
+      setHistoryDateFilter('');
+      setEndedTodayOnly(false);
+      if (isEndedView) {
+        setPromoFromDate('');
+        setPromoToDate('');
+        setEndedFromDate(from);
+        setEndedToDate(to);
+        if (from || to) setPromoStatusFilter('Ended');
+      } else {
+        setEndedFromDate('');
+        setEndedToDate('');
+        setPromoFromDate(from);
+        setPromoToDate(to);
+      }
+    };
+
+    const activeQuickType =
+      endedTodayOnly
+        ? 'ended_today'
+        : promoReasonFilter === 'price_changed'
+          ? 'price_changed'
+          : promoReasonFilter === 'new_promo'
+            ? 'new_promo'
+            : promoStatusFilter === 'Active' && promoReasonFilter === 'all'
+              ? 'active'
+              : promoStatusFilter === 'Ended' && !endedTodayOnly && promoReasonFilter === 'all'
+                ? 'ended_all'
+                : promoStatusFilter === 'all' && promoReasonFilter === 'all'
+                  ? 'all'
+                  : 'custom';
+
+    const selectQuickPromoType = (
+      kind: 'all' | 'active' | 'price_changed' | 'new_promo' | 'ended_today' | 'ended_all',
+    ) => {
+      setHistoryDateFilter('');
+      if (kind === 'all') {
+        setEndedTodayOnly(false);
+        setEndedFromDate('');
+        setEndedToDate('');
+        setPromoStatusFilter('all');
+        setPromoReasonFilter('all');
+        return;
+      }
+      if (kind === 'active') {
+        setEndedTodayOnly(false);
+        setEndedFromDate('');
+        setEndedToDate('');
+        setPromoStatusFilter('Active');
+        setPromoReasonFilter('all');
+        return;
+      }
+      if (kind === 'price_changed') {
+        setEndedTodayOnly(false);
+        setEndedFromDate('');
+        setEndedToDate('');
+        setPromoStatusFilter('all');
+        setPromoReasonFilter('price_changed');
+        return;
+      }
+      if (kind === 'new_promo') {
+        setEndedTodayOnly(false);
+        setEndedFromDate('');
+        setEndedToDate('');
+        setPromoStatusFilter('all');
+        setPromoReasonFilter('new_promo');
+        return;
+      }
+      if (kind === 'ended_today') {
+        setPromoFromDate('');
+        setPromoToDate('');
+        setEndedFromDate('');
+        setEndedToDate('');
+        setPromoReasonFilter('all');
+        setPromoStatusFilter('Ended');
+        setEndedTodayOnly(true);
+        return;
+      }
+      // ended_all
+      setPromoFromDate('');
+      setPromoToDate('');
+      setEndedTodayOnly(false);
+      setPromoReasonFilter('all');
+      setPromoStatusFilter('Ended');
+    };
+
+    return (
+      <div className="space-y-3.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:p-4">
+        {/* Step 1: Source */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-extrabold text-slate-700">1. Show:</span>
+            <div
+              className="inline-flex items-center gap-1 rounded-xl bg-slate-200/70 p-1"
+              role="group"
+              aria-label="Promo report source"
             >
-              Promo Monitoring ({promoHistoryRecords.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setPromoViewMode('compare')}
-              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                promoViewMode === 'compare'
-                  ? 'bg-white text-[#0B1220] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Live Comparison
-            </button>
+              <button
+                type="button"
+                onClick={() => setPromoViewMode('history')}
+                className={`rounded-lg px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  promoViewMode === 'history'
+                    ? 'bg-white text-[#0B1220] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Saved History ({promoHistoryRecords.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPromoViewMode('compare')}
+                className={`rounded-lg px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  promoViewMode === 'compare'
+                    ? 'bg-white text-[#0B1220] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Latest Check
+              </button>
+            </div>
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Comparison scope"
-            value={compareScope}
-            onChange={(e) => setCompareScope(e.target.value as PriceComparisonScope)}
-            disabled={compareRunning}
-            className="min-h-9 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none disabled:opacity-60"
-          >
-            <option value="priority">Priority Items (Synced &amp; Scanned)</option>
-            <option value="department">Selected Departments</option>
-            <option value="all">All Catalog Items (Full Sweep)</option>
-          </select>
-
-          {compareRunning ? (
-            <button
-              type="button"
-              onClick={handleStopPriceComparison}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
-            >
-              <Square className="h-3.5 w-3.5" />
-              <span>Stop</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handleRunPriceComparison()}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-[#C8161D] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-[#a91117] disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <Play className="h-3.5 w-3.5" />
-              <span>Compare Live</span>
-            </button>
-          )}
 
           {hasActiveCompareFilters && (
             <button
               type="button"
               onClick={clearCompareFilters}
-              className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-8 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
             >
               <RotateCcw className="h-3 w-3" />
-              <span>Reset Filters</span>
+              <span>Clear Filters</span>
             </button>
           )}
         </div>
-      </div>
 
-      {promoViewMode === 'history' && (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          {/* Group 1: Promo Price Change Date-to-Date */}
-          <div className="rounded-xl border border-slate-200 bg-white p-2.5">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-extrabold tracking-wide text-slate-700 uppercase">
-                Promo Price Change (Date to Date)
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setHistoryDateFilter('');
-                  setEndedTodayOnly(false);
-                  setEndedFromDate('');
-                  setEndedToDate('');
-                  setPromoFromDate(shiftDateStr(6));
-                  setPromoToDate(today);
-                  setPromoReasonFilter('price_changed');
-                }}
-                className="rounded-md bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
-              >
-                Last 7d Changes
-              </button>
+        {/* Step 2: Quick promo type buttons (History mode) */}
+        {promoViewMode === 'history' && (
+          <div className="space-y-2">
+            <p className="text-xs font-extrabold text-slate-700">2. What do you want to see?</p>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Promo report type">
+              {(
+                [
+                  {id: 'all', label: 'All Promos'},
+                  {id: 'active', label: 'Active Now'},
+                  {id: 'price_changed', label: 'Promo Price Changed'},
+                  {id: 'new_promo', label: 'New Promos'},
+                  {id: 'ended_today', label: 'Ended Today'},
+                  {id: 'ended_all', label: 'All Ended'},
+                ] as const
+              ).map((opt) => {
+                const isActive = activeQuickType === opt.id;
+                const isEndedBtn = opt.id === 'ended_today' || opt.id === 'ended_all';
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => selectQuickPromoType(opt.id)}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                      isActive
+                        ? isEndedBtn
+                          ? 'bg-[#C8161D] text-white shadow-xs'
+                          : 'bg-[#0B1220] text-white shadow-xs'
+                        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label
-                  htmlFor="promo-from-date"
-                  className="block text-[11px] font-bold text-slate-600"
-                >
-                  From Date
-                </label>
-                <input
-                  id="promo-from-date"
-                  type="date"
-                  value={promoFromDate}
-                  max={promoToDate || undefined}
-                  onChange={(e) => {
-                    setHistoryDateFilter('');
-                    setEndedTodayOnly(false);
-                    setEndedFromDate('');
-                    setEndedToDate('');
-                    setPromoFromDate(e.target.value);
-                  }}
-                  className="mt-1 min-h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="promo-to-date"
-                  className="block text-[11px] font-bold text-slate-600"
-                >
-                  To Date
-                </label>
-                <input
-                  id="promo-to-date"
-                  type="date"
-                  value={promoToDate}
-                  min={promoFromDate || undefined}
-                  onChange={(e) => {
-                    setHistoryDateFilter('');
-                    setEndedTodayOnly(false);
-                    setEndedFromDate('');
-                    setEndedToDate('');
-                    setPromoToDate(e.target.value);
-                  }}
-                  className="mt-1 min-h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Group 2: Ended Promo Filters (Today + Date-to-Date) */}
-          <div className="rounded-xl border border-red-200/80 bg-white p-2.5">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-extrabold tracking-wide text-[#C8161D] uppercase">
-                Ended Promo Filters
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !endedTodayOnly;
-                  setEndedTodayOnly(next);
-                  if (next) {
-                    setHistoryDateFilter('');
-                    setPromoFromDate('');
-                    setPromoToDate('');
-                    setEndedFromDate('');
-                    setEndedToDate('');
-                    setPromoStatusFilter('Ended');
-                  } else {
-                    setPromoStatusFilter('all');
-                  }
-                }}
-                className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold transition-colors ${
-                  endedTodayOnly
-                    ? 'bg-[#C8161D] text-white'
-                    : 'bg-red-50 text-[#C8161D] hover:bg-red-100'
-                }`}
-              >
-                {endedTodayOnly ? 'Ended Today ✓' : 'Item Ended Today'}
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label
-                  htmlFor="ended-from-date"
-                  className="block text-[11px] font-bold text-slate-600"
-                >
-                  Ended From
-                </label>
-                <input
-                  id="ended-from-date"
-                  type="date"
-                  value={endedFromDate}
-                  max={endedToDate || undefined}
-                  onChange={(e) => {
-                    setHistoryDateFilter('');
-                    setEndedTodayOnly(false);
-                    setPromoFromDate('');
-                    setPromoToDate('');
-                    setEndedFromDate(e.target.value);
-                    if (e.target.value) setPromoStatusFilter('Ended');
-                  }}
-                  className="mt-1 min-h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="ended-to-date"
-                  className="block text-[11px] font-bold text-slate-600"
-                >
-                  Ended To
-                </label>
-                <input
-                  id="ended-to-date"
-                  type="date"
-                  value={endedToDate}
-                  min={endedFromDate || undefined}
-                  onChange={(e) => {
-                    setHistoryDateFilter('');
-                    setEndedTodayOnly(false);
-                    setPromoFromDate('');
-                    setPromoToDate('');
-                    setEndedToDate(e.target.value);
-                    if (e.target.value) setPromoStatusFilter('Ended');
-                  }}
-                  className="mt-1 min-h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:bg-white focus:outline-none"
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <div className="flex flex-wrap items-end gap-2.5">
-        {promoViewMode === 'history' ? (
-          <>
-            <div className={FILTER_FIELD_CLASS}>
-              <label
-                htmlFor="promo-status-select"
-                className="block text-xs font-bold text-slate-600"
-              >
-                Promo Status
-              </label>
-              <select
-                id="promo-status-select"
-                value={promoStatusFilter}
-                onChange={(e) => {
-                  setEndedTodayOnly(false);
-                  setPromoStatusFilter(e.target.value as 'all' | PromoLifecycleStatus);
-                }}
-                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-              >
-                <option value="all">All Statuses</option>
-                <option value="Active">Current / Active</option>
-                <option value="Upcoming">Upcoming</option>
-                <option value="Ended">{formatPromoStatusDisplay('Ended')}</option>
-              </select>
-            </div>
-
-            <div className={FILTER_FIELD_CLASS}>
-              <label
-                htmlFor="promo-reason-select"
-                className="block text-xs font-bold text-slate-600"
-              >
-                Change Detected
-              </label>
-              <select
-                id="promo-reason-select"
-                value={promoReasonFilter}
-                onChange={(e) =>
-                  setPromoReasonFilter(
-                    e.target.value as
-                      | 'all'
-                      | 'new_promo'
-                      | 'price_changed'
-                      | 'regular_price_changed'
-                      | 'period_changed'
-                      | 'ended',
-                  )
-                }
-                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-              >
-                <option value="all">All Changes</option>
-                <option value="new_promo">New Promotion</option>
-                <option value="price_changed">Promo Price Change</option>
-                <option value="regular_price_changed">Regular Price Change</option>
-                <option value="period_changed">Promo Period Change</option>
-                <option value="ended">Promo Ended</option>
-              </select>
-            </div>
-          </>
-        ) : (
-          <div className={FILTER_FIELD_CLASS}>
-            <label htmlFor="promo-date-select" className="block text-xs font-bold text-slate-600">
-              Report Date
-            </label>
-            <select
-              id="promo-date-select"
-              value={compareDate}
-              onChange={(e) => {
-                hasPickedCompareDateRef.current = true;
-                setCompareDate(e.target.value);
-              }}
-              className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-            >
-              {(availableCompareDates.length > 0 ? availableCompareDates : [today]).map((dt) => (
-                <option key={dt} value={dt}>
-                  {dt === today ? `${dt} (Today)` : dt}
-                </option>
-              ))}
-            </select>
           </div>
         )}
 
-        <MultiSelectFilter
-          id="promo-dept-filter"
-          label="Departments"
-          allLabel="All Departments"
-          options={compareDepartmentOptions}
-          selected={compareDepts}
-          onChange={setCompareDepts}
-          className={FILTER_FIELD_CLASS}
-        />
+        {/* Step 3: Dates & simple dropdowns */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-extrabold text-slate-700">
+              {promoViewMode === 'history'
+                ? isEndedView
+                  ? '3. Pick Ended Dates:'
+                  : '3. Pick Dates:'
+                : '2. Pick Check Date:'}
+            </p>
+            {promoViewMode === 'history' && (
+              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Quick promo dates">
+                {(
+                  [
+                    {label: 'All Dates', from: '', to: ''},
+                    {label: 'Today', from: today, to: today},
+                    {label: 'Last 7 Days', from: shiftDateStr(6), to: today},
+                    {label: 'Last 30 Days', from: shiftDateStr(29), to: today},
+                  ] as const
+                ).map((preset) => {
+                  const active =
+                    !endedTodayOnly &&
+                    activeDateFrom === preset.from &&
+                    activeDateTo === preset.to &&
+                    !historyDateFilter;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => applyPromoDateRange(preset.from, preset.to)}
+                      className={`rounded-lg px-2 py-0.5 text-[11px] font-bold transition-colors ${
+                        active
+                          ? 'bg-[#0B1220] text-white'
+                          : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
-        <MultiSelectFilter
-          id="promo-area-filter"
-          label="Department Areas"
-          allLabel="All Areas"
-          options={compareAreaOptions}
-          selected={compareAreas}
-          onChange={setCompareAreas}
-          className={FILTER_FIELD_CLASS}
-        />
+          <div className="flex flex-wrap items-end gap-2.5">
+            {promoViewMode === 'history' ? (
+              <>
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="promo-from-date" className="block text-xs font-bold text-slate-600">
+                    From
+                  </label>
+                  <input
+                    id="promo-from-date"
+                    type="date"
+                    value={activeDateFrom}
+                    max={activeDateTo || undefined}
+                    onChange={(e) => applyPromoDateRange(e.target.value, activeDateTo)}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                  />
+                </div>
 
-        <div className={FILTER_SEARCH_CLASS}>
-          <label htmlFor="promo-search-input" className="block text-xs font-bold text-slate-600">
-            Search Item Code / Name
-          </label>
-          <div className="relative mt-1">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input
-              id="promo-search-input"
-              type="search"
-              value={compareSearch}
-              onChange={(e) => setCompareSearch(e.target.value)}
-              placeholder="Item code, description, barcode..."
-              className="min-h-9 w-full rounded-xl border border-slate-200 bg-white py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:outline-none"
-            />
+                <div className={FILTER_FIELD_CLASS}>
+                  <label htmlFor="promo-to-date" className="block text-xs font-bold text-slate-600">
+                    To
+                  </label>
+                  <input
+                    id="promo-to-date"
+                    type="date"
+                    value={activeDateTo}
+                    min={activeDateFrom || undefined}
+                    onChange={(e) => applyPromoDateRange(activeDateFrom, e.target.value)}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                  />
+                </div>
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label
+                    htmlFor="promo-status-select"
+                    className="block text-xs font-bold text-slate-600"
+                  >
+                    Status
+                  </label>
+                  <select
+                    id="promo-status-select"
+                    value={promoStatusFilter}
+                    onChange={(e) => {
+                      setEndedTodayOnly(false);
+                      const next = e.target.value as 'all' | PromoLifecycleStatus;
+                      setPromoStatusFilter(next);
+                      if (next === 'Ended') {
+                        setPromoFromDate('');
+                        setPromoToDate('');
+                      } else {
+                        setEndedFromDate('');
+                        setEndedToDate('');
+                      }
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="Active">Active</option>
+                    <option value="Upcoming">Upcoming</option>
+                    <option value="Ended">{formatPromoStatusDisplay('Ended')}</option>
+                  </select>
+                </div>
+
+                <div className={FILTER_FIELD_CLASS}>
+                  <label
+                    htmlFor="promo-reason-select"
+                    className="block text-xs font-bold text-slate-600"
+                  >
+                    Change Type
+                  </label>
+                  <select
+                    id="promo-reason-select"
+                    value={promoReasonFilter}
+                    onChange={(e) => {
+                      setEndedTodayOnly(false);
+                      setPromoReasonFilter(
+                        e.target.value as
+                          | 'all'
+                          | 'new_promo'
+                          | 'price_changed'
+                          | 'regular_price_changed'
+                          | 'period_changed'
+                          | 'ended',
+                      );
+                    }}
+                    className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                  >
+                    <option value="all">All Changes</option>
+                    <option value="new_promo">New Promo</option>
+                    <option value="price_changed">Promo Price Changed</option>
+                    <option value="regular_price_changed">Normal Price Changed</option>
+                    <option value="period_changed">Promo Dates Changed</option>
+                    <option value="ended">Promo Ended</option>
+                  </select>
+                </div>
+              </>
+            ) : (
+              <div className={FILTER_FIELD_CLASS}>
+                <label htmlFor="promo-date-select" className="block text-xs font-bold text-slate-600">
+                  Check Date
+                </label>
+                <select
+                  id="promo-date-select"
+                  value={compareDate}
+                  onChange={(e) => {
+                    hasPickedCompareDateRef.current = true;
+                    setCompareDate(e.target.value);
+                  }}
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                >
+                  {(availableCompareDates.length > 0 ? availableCompareDates : [today]).map((dt) => (
+                    <option key={dt} value={dt}>
+                      {dt === today ? `${dt} (Today)` : dt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
         </div>
 
-        <div className={FILTER_FIELD_CLASS}>
-          <label htmlFor="promo-sort-select" className="block text-xs font-bold text-slate-600">
-            Sort Order
-          </label>
-          <select
-            id="promo-sort-select"
-            value={compareSortBy}
-            onChange={(e) => setCompareSortBy(e.target.value as PriceCompareSortBy)}
-            className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-          >
-            {(Object.entries(PRICE_COMPARE_SORT_LABELS) as Array<[PriceCompareSortBy, string]>).map(
-              ([k, lbl]) => (
-                <option key={k} value={k}>
-                  {lbl}
-                </option>
-              ),
+        {/* Step 4: Narrow down (optional) */}
+        <div className="space-y-2">
+          <p className="text-xs font-extrabold text-slate-700">
+            {promoViewMode === 'history' ? '4. Narrow down (optional):' : '3. Narrow down (optional):'}
+          </p>
+          <div className="flex flex-wrap items-end gap-2.5">
+            <MultiSelectFilter
+              id="promo-dept-filter"
+              label="Department"
+              allLabel="All Departments"
+              options={compareDepartmentOptions}
+              selected={compareDepts}
+              onChange={setCompareDepts}
+              className={FILTER_FIELD_CLASS}
+            />
+
+            <MultiSelectFilter
+              id="promo-area-filter"
+              label="Area"
+              allLabel="All Areas"
+              options={compareAreaOptions}
+              selected={compareAreas}
+              onChange={setCompareAreas}
+              className={FILTER_FIELD_CLASS}
+            />
+
+            <div className={FILTER_SEARCH_CLASS}>
+              <label htmlFor="promo-search-input" className="block text-xs font-bold text-slate-600">
+                Search item
+              </label>
+              <div className="relative mt-1">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  id="promo-search-input"
+                  type="search"
+                  value={compareSearch}
+                  onChange={(e) => setCompareSearch(e.target.value)}
+                  placeholder="Code, name, or barcode..."
+                  className="min-h-9 w-full rounded-xl border border-slate-200 bg-white py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className={FILTER_FIELD_CLASS}>
+              <label htmlFor="promo-sort-select" className="block text-xs font-bold text-slate-600">
+                Sort by
+              </label>
+              <select
+                id="promo-sort-select"
+                value={compareSortBy}
+                onChange={(e) => setCompareSortBy(e.target.value as PriceCompareSortBy)}
+                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+              >
+                {(Object.entries(PRICE_COMPARE_SORT_LABELS) as Array<[PriceCompareSortBy, string]>).map(
+                  ([k, lbl]) => (
+                    <option key={k} value={k}>
+                      {lbl}
+                    </option>
+                  ),
+                )}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Separated Live Check action */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-3">
+          <span className="text-[11px] font-medium text-slate-500">
+            Want fresh promos from the live catalog?
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Items to check live"
+              value={compareScope}
+              onChange={(e) => setCompareScope(e.target.value as PriceComparisonScope)}
+              disabled={compareRunning}
+              className="min-h-8 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 focus:border-[#C8161D] focus:outline-none disabled:opacity-60"
+            >
+              <option value="priority">Priority items</option>
+              <option value="department">Selected departments</option>
+              <option value="all">All catalog items</option>
+            </select>
+
+            {compareRunning ? (
+              <button
+                type="button"
+                onClick={handleStopPriceComparison}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <Square className="h-3.5 w-3.5" />
+                <span>Stop</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleRunPriceComparison()}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-[#C8161D] px-3 py-1 text-xs font-bold text-white shadow-xs hover:bg-[#a91117] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Play className="h-3.5 w-3.5" />
+                <span>Check Live</span>
+              </button>
             )}
-          </select>
+          </div>
         </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderPriceFilters = () => (
-    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:p-4">
+    <div className="space-y-3.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:p-4">
+      {/* Step 1: Source */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-extrabold tracking-wide text-slate-700 uppercase">
-            Filters
-          </span>
+          <span className="text-xs font-extrabold text-slate-700">1. Show:</span>
           <div
             className="inline-flex items-center gap-1 rounded-xl bg-slate-200/70 p-1"
             role="group"
-            aria-label="Price report mode"
+            aria-label="Price report source"
           >
             <button
               type="button"
               onClick={() => setPriceViewMode('history')}
-              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+              className={`rounded-lg px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
                 priceViewMode === 'history'
                   ? 'bg-white text-[#0B1220] shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Monitoring History ({priceHistoryRecords.length})
+              Saved History ({priceHistoryRecords.length})
             </button>
             <button
               type="button"
               onClick={() => setPriceViewMode('compare')}
-              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+              className={`rounded-lg px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
                 priceViewMode === 'compare'
                   ? 'bg-white text-[#0B1220] shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Live Comparison ({priceCategoryCounts.price_change})
+              Latest Check ({priceCategoryCounts.price_change})
             </button>
           </div>
         </div>
 
+        {hasActiveCompareFilters && (
+          <button
+            type="button"
+            onClick={clearCompareFilters}
+            className="inline-flex min-h-8 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Clear Filters</span>
+          </button>
+        )}
+      </div>
+
+      {/* Step 2: Dates & Price direction */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-extrabold text-slate-700">
+            {priceViewMode === 'history' ? '2. Pick Dates & Change:' : '2. Pick Check Date:'}
+          </p>
+          {priceViewMode === 'history' && (
+            <div
+              className="flex flex-wrap items-center gap-1"
+              role="group"
+              aria-label="Quick price dates"
+            >
+              {(
+                [
+                  {label: 'All Dates', from: '', to: ''},
+                  {label: 'Today', from: today, to: today},
+                  {label: 'Last 7 Days', from: shiftDateStr(6), to: today},
+                  {label: 'Last 30 Days', from: shiftDateStr(29), to: today},
+                ] as const
+              ).map((preset) => {
+                const active =
+                  priceFromDate === preset.from && priceToDate === preset.to && !historyDateFilter;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => {
+                      setHistoryDateFilter('');
+                      setPriceFromDate(preset.from);
+                      setPriceToDate(preset.to);
+                    }}
+                    className={`rounded-lg px-2 py-0.5 text-[11px] font-bold transition-colors ${
+                      active
+                        ? 'bg-[#0B1220] text-white'
+                        : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-end gap-2.5">
+          {priceViewMode === 'history' ? (
+            <>
+              <div className={FILTER_FIELD_CLASS}>
+                <label htmlFor="price-from-date" className="block text-xs font-bold text-slate-600">
+                  From
+                </label>
+                <input
+                  id="price-from-date"
+                  type="date"
+                  value={priceFromDate}
+                  max={priceToDate || undefined}
+                  onChange={(e) => {
+                    setHistoryDateFilter('');
+                    setPriceFromDate(e.target.value);
+                  }}
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                />
+              </div>
+
+              <div className={FILTER_FIELD_CLASS}>
+                <label htmlFor="price-to-date" className="block text-xs font-bold text-slate-600">
+                  To
+                </label>
+                <input
+                  id="price-to-date"
+                  type="date"
+                  value={priceToDate}
+                  min={priceFromDate || undefined}
+                  onChange={(e) => {
+                    setHistoryDateFilter('');
+                    setPriceToDate(e.target.value);
+                  }}
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                />
+              </div>
+
+              <div className={FILTER_FIELD_CLASS}>
+                <label
+                  htmlFor="price-change-type"
+                  className="block text-xs font-bold text-slate-600"
+                >
+                  Change
+                </label>
+                <select
+                  id="price-change-type"
+                  value={priceChangeFilter}
+                  onChange={(e) =>
+                    setPriceChangeFilter(e.target.value as 'all' | 'increase' | 'reduction')
+                  }
+                  className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+                >
+                  <option value="all">All changes</option>
+                  <option value="increase">Price went UP</option>
+                  <option value="reduction">Price went DOWN</option>
+                </select>
+              </div>
+            </>
+          ) : (
+            <div className={FILTER_FIELD_CLASS}>
+              <label htmlFor="price-date-select" className="block text-xs font-bold text-slate-600">
+                Check Date
+              </label>
+              <select
+                id="price-date-select"
+                value={compareDate}
+                onChange={(e) => {
+                  hasPickedCompareDateRef.current = true;
+                  setCompareDate(e.target.value);
+                }}
+                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+              >
+                {(availableCompareDates.length > 0 ? availableCompareDates : [today]).map((dt) => (
+                  <option key={dt} value={dt}>
+                    {dt === today ? `${dt} (Today)` : dt}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Step 3: Narrow down (optional) */}
+      <div className="space-y-2">
+        <p className="text-xs font-extrabold text-slate-700">3. Narrow down (optional):</p>
+        <div className="flex flex-wrap items-end gap-2.5">
+          <MultiSelectFilter
+            id="price-dept-filter"
+            label="Department"
+            allLabel="All Departments"
+            options={compareDepartmentOptions}
+            selected={compareDepts}
+            onChange={setCompareDepts}
+            className={FILTER_FIELD_CLASS}
+          />
+
+          <MultiSelectFilter
+            id="price-area-filter"
+            label="Area"
+            allLabel="All Areas"
+            options={compareAreaOptions}
+            selected={compareAreas}
+            onChange={setCompareAreas}
+            className={FILTER_FIELD_CLASS}
+          />
+
+          <div className={FILTER_SEARCH_CLASS}>
+            <label htmlFor="price-search-input" className="block text-xs font-bold text-slate-600">
+              Search item
+            </label>
+            <div className="relative mt-1">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                id="price-search-input"
+                type="search"
+                value={compareSearch}
+                onChange={(e) => setCompareSearch(e.target.value)}
+                placeholder="Code, name, or barcode..."
+                className="min-h-9 w-full rounded-xl border border-slate-200 bg-white py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className={FILTER_FIELD_CLASS}>
+            <label htmlFor="price-sort-select" className="block text-xs font-bold text-slate-600">
+              Sort by
+            </label>
+            <select
+              id="price-sort-select"
+              value={compareSortBy}
+              onChange={(e) => setCompareSortBy(e.target.value as PriceCompareSortBy)}
+              className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
+            >
+              {(Object.entries(PRICE_COMPARE_SORT_LABELS) as Array<[PriceCompareSortBy, string]>).map(
+                ([k, lbl]) => (
+                  <option key={k} value={k}>
+                    {lbl}
+                  </option>
+                ),
+              )}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* Separated Live Check action */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-3">
+        <span className="text-[11px] font-medium text-slate-500">
+          Want fresh prices from the live catalog?
+        </span>
         <div className="flex flex-wrap items-center gap-2">
           <select
-            aria-label="Comparison scope"
+            aria-label="Items to check live"
             value={compareScope}
             onChange={(e) => setCompareScope(e.target.value as PriceComparisonScope)}
             disabled={compareRunning}
-            className="min-h-9 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none disabled:opacity-60"
+            className="min-h-8 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 focus:border-[#C8161D] focus:outline-none disabled:opacity-60"
           >
-            <option value="priority">Priority Items (Synced &amp; Scanned)</option>
-            <option value="department">Selected Departments</option>
-            <option value="all">All Catalog Items (Full Sweep)</option>
+            <option value="priority">Priority items</option>
+            <option value="department">Selected departments</option>
+            <option value="all">All catalog items</option>
           </select>
 
           {compareRunning ? (
             <button
               type="button"
               onClick={handleStopPriceComparison}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
             >
               <Square className="h-3.5 w-3.5" />
               <span>Stop</span>
@@ -4067,200 +4344,12 @@ export function StockReportsPanel({
             <button
               type="button"
               onClick={() => void handleRunPriceComparison()}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-[#C8161D] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-[#a91117] disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-[#C8161D] px-3 py-1 text-xs font-bold text-white shadow-xs hover:bg-[#a91117] disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Play className="h-3.5 w-3.5" />
-              <span>Compare Live</span>
+              <span>Check Live</span>
             </button>
           )}
-
-          {hasActiveCompareFilters && (
-            <button
-              type="button"
-              onClick={clearCompareFilters}
-              className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-[#C8161D] hover:bg-red-50 whitespace-nowrap shrink-0"
-            >
-              <RotateCcw className="h-3 w-3" />
-              <span>Reset Filters</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      {priceViewMode === 'history' && (
-        <div
-          className="flex flex-wrap items-center gap-1.5"
-          role="group"
-          aria-label="Quick price date presets"
-        >
-          {(
-            [
-              {label: 'All Dates', from: '', to: ''},
-              {label: 'Today', from: today, to: today},
-              {label: 'Last 7d', from: shiftDateStr(6), to: today},
-              {label: 'Last 30d', from: shiftDateStr(29), to: today},
-            ] as const
-          ).map((preset) => {
-            const active =
-              priceFromDate === preset.from && priceToDate === preset.to && !historyDateFilter;
-            return (
-              <button
-                key={preset.label}
-                type="button"
-                onClick={() => {
-                  setHistoryDateFilter('');
-                  setPriceFromDate(preset.from);
-                  setPriceToDate(preset.to);
-                }}
-                className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors ${
-                  active
-                    ? 'bg-[#0B1220] text-white'
-                    : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                {preset.label}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      <div className="flex flex-wrap items-end gap-2.5">
-        {priceViewMode === 'history' ? (
-          <>
-            <div className={FILTER_FIELD_CLASS}>
-              <label htmlFor="price-from-date" className="block text-xs font-bold text-slate-600">
-                Price Change From
-              </label>
-              <input
-                id="price-from-date"
-                type="date"
-                value={priceFromDate}
-                max={priceToDate || undefined}
-                onChange={(e) => {
-                  setHistoryDateFilter('');
-                  setPriceFromDate(e.target.value);
-                }}
-                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-              />
-            </div>
-
-            <div className={FILTER_FIELD_CLASS}>
-              <label htmlFor="price-to-date" className="block text-xs font-bold text-slate-600">
-                Price Change To
-              </label>
-              <input
-                id="price-to-date"
-                type="date"
-                value={priceToDate}
-                min={priceFromDate || undefined}
-                onChange={(e) => {
-                  setHistoryDateFilter('');
-                  setPriceToDate(e.target.value);
-                }}
-                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-              />
-            </div>
-
-            <div className={FILTER_FIELD_CLASS}>
-              <label
-                htmlFor="price-change-type"
-                className="block text-xs font-bold text-slate-600"
-              >
-                Change Type
-              </label>
-              <select
-                id="price-change-type"
-                value={priceChangeFilter}
-                onChange={(e) =>
-                  setPriceChangeFilter(e.target.value as 'all' | 'increase' | 'reduction')
-                }
-                className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-              >
-                <option value="all">All Changes</option>
-                <option value="increase">Price Increases</option>
-                <option value="reduction">Price Reductions</option>
-              </select>
-            </div>
-          </>
-        ) : (
-          <div className={FILTER_FIELD_CLASS}>
-            <label htmlFor="price-date-select" className="block text-xs font-bold text-slate-600">
-              Report Date
-            </label>
-            <select
-              id="price-date-select"
-              value={compareDate}
-              onChange={(e) => {
-                hasPickedCompareDateRef.current = true;
-                setCompareDate(e.target.value);
-              }}
-              className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-            >
-              {(availableCompareDates.length > 0 ? availableCompareDates : [today]).map((dt) => (
-                <option key={dt} value={dt}>
-                  {dt === today ? `${dt} (Today)` : dt}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        <MultiSelectFilter
-          id="price-dept-filter"
-          label="Departments"
-          allLabel="All Departments"
-          options={compareDepartmentOptions}
-          selected={compareDepts}
-          onChange={setCompareDepts}
-          className={FILTER_FIELD_CLASS}
-        />
-
-        <MultiSelectFilter
-          id="price-area-filter"
-          label="Department Areas"
-          allLabel="All Areas"
-          options={compareAreaOptions}
-          selected={compareAreas}
-          onChange={setCompareAreas}
-          className={FILTER_FIELD_CLASS}
-        />
-
-        <div className={FILTER_SEARCH_CLASS}>
-          <label htmlFor="price-search-input" className="block text-xs font-bold text-slate-600">
-            Search Item Code / Name
-          </label>
-          <div className="relative mt-1">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input
-              id="price-search-input"
-              type="search"
-              value={compareSearch}
-              onChange={(e) => setCompareSearch(e.target.value)}
-              placeholder="Item code, description, barcode..."
-              className="min-h-9 w-full rounded-xl border border-slate-200 bg-white py-1.5 pr-2.5 pl-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-[#C8161D] focus:outline-none"
-            />
-          </div>
-        </div>
-
-        <div className={FILTER_FIELD_CLASS}>
-          <label htmlFor="price-sort-select" className="block text-xs font-bold text-slate-600">
-            Sort Order
-          </label>
-          <select
-            id="price-sort-select"
-            value={compareSortBy}
-            onChange={(e) => setCompareSortBy(e.target.value as PriceCompareSortBy)}
-            className="mt-1 min-h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:border-[#C8161D] focus:outline-none"
-          >
-            {(Object.entries(PRICE_COMPARE_SORT_LABELS) as Array<[PriceCompareSortBy, string]>).map(
-              ([k, lbl]) => (
-                <option key={k} value={k}>
-                  {lbl}
-                </option>
-              ),
-            )}
-          </select>
         </div>
       </div>
     </div>
