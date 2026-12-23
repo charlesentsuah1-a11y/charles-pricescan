@@ -472,7 +472,11 @@ async function fetchWithServerTimeout(
   }
 }
 
-async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> {
+async function queryUpstreamCatalog(
+  queryCode: string,
+  options?: {fastMode?: boolean},
+): Promise<LookupResponse> {
+  const fastMode = Boolean(options?.fastMode);
   const checkedAt = new Date().toISOString();
   if (Date.now() < upstreamBackoffUntilMs) {
     return {
@@ -484,7 +488,10 @@ async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> 
     };
   }
   const primaryUrl = resolveSafeLookupUrl();
-  const candidateUrls = buildCandidateLookupUrls(primaryUrl);
+  const candidateUrls = fastMode
+    ? [new URL(primaryUrl.toString())]
+    : buildCandidateLookupUrls(primaryUrl);
+  const timeoutMs = fastMode ? 3500 : 8000;
 
   let lastStatus: number | undefined;
   let lastErrorMessage = 'Live catalog is currently unreachable — using local database.';
@@ -503,13 +510,13 @@ async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> 
         'Mozilla/5.0 (compatible; Demaadi-Stock-Query/1.0)',
     };
 
-    const maxAttempts = cIdx === 0 ? 2 : 1;
+    const maxAttempts = !fastMode && cIdx === 0 ? 2 : 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         let upstreamResponse = await fetchWithServerTimeout(
           getUrl.toString(),
           {method: 'GET', headers: commonHeaders},
-          8000,
+          timeoutMs,
         );
 
         if (upstreamResponse.status === 405) {
@@ -523,7 +530,7 @@ async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> 
               },
               body: new URLSearchParams({itemCode: queryCode}).toString(),
             },
-            8000,
+            timeoutMs,
           );
         }
 
@@ -902,7 +909,7 @@ async function runServerDailyMidnightSync(options?: {
     let attentionCount = 0;
     let failedCount = 0;
 
-    const CONCURRENCY = 8;
+    const CONCURRENCY = 24;
     let cursor = 0;
     let abortedDueToUpstream = false;
     let lastProgressAt = 0;
@@ -968,7 +975,7 @@ async function runServerDailyMidnightSync(options?: {
         const idx = cursor;
         cursor += 1;
         const code = targetCodes[idx];
-        const lookup = await queryUpstreamCatalog(code);
+        const lookup = await queryUpstreamCatalog(code, {fastMode: true});
         checkedCount += 1;
         syncProgressSnapshot(code);
         if (lookup.status === 'upstream_error' && Date.now() < upstreamBackoffUntilMs) {

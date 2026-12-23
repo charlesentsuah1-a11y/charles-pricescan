@@ -4429,9 +4429,102 @@ export async function getPendingOfflineSyncCount(): Promise<number> {
   }
 }
 
+function normalizeDailySyncStatusResponse(
+  rawBody: Partial<DailySyncStatusResponse>,
+): DailySyncStatusResponse {
+  const scanned = Number(
+    rawBody?.scannedCount ??
+      rawBody?.checkedCount ??
+      rawBody?.scanned ??
+      rawBody?.sync?.scanned ??
+      0,
+  );
+  const priceChanges = Number(
+    rawBody?.priceChangeCount ??
+      rawBody?.priceChanges ??
+      rawBody?.sync?.priceChanges ??
+      0,
+  );
+  const promoChanges = Number(
+    rawBody?.promoChangeCount ??
+      rawBody?.promoChanges ??
+      rawBody?.sync?.promoChanges ??
+      0,
+  );
+  const newPromos = Number(
+    rawBody?.newPromoCount ?? rawBody?.sync?.newPromos ?? 0,
+  );
+  const promoUpdated = Number(
+    rawBody?.promoUpdatedCount ?? rawBody?.sync?.promoUpdated ?? 0,
+  );
+  const ended = Number(
+    rawBody?.endedPromoCount ?? rawBody?.sync?.ended ?? 0,
+  );
+  const dbUpdated = Number(
+    rawBody?.updatedProductsCount ??
+      rawBody?.dbUpdated ??
+      rawBody?.sync?.dbUpdated ??
+      0,
+  );
+  const attention = Number(
+    rawBody?.attentionCount ?? rawBody?.attention ?? rawBody?.sync?.attention ?? 0,
+  );
+  const failed = Number(
+    rawBody?.failedCount ?? rawBody?.failed ?? rawBody?.sync?.failed ?? 0,
+  );
+  const ref = rawBody?.syncRef ?? rawBody?.ref ?? rawBody?.sync?.ref ?? null;
+  return {
+    ...(rawBody as DailySyncStatusResponse),
+    ok: rawBody?.ok !== false,
+    schedulerActive: Boolean(rawBody?.schedulerActive ?? true),
+    scheduleTime: rawBody?.scheduleTime || '00:00',
+    timezone: rawBody?.timezone || 'Africa/Accra',
+    running: Boolean(rawBody?.running),
+    syncRef: ref,
+    ref,
+    lastSyncDate: rawBody?.lastSyncDate ?? null,
+    lastSyncAt: rawBody?.lastSyncAt ?? null,
+    lastSyncSummary: rawBody?.lastSyncSummary ?? null,
+    nextScheduledSyncAt: rawBody?.nextScheduledSyncAt || '',
+    checkedCount: Number(rawBody?.checkedCount ?? scanned),
+    scannedCount: scanned,
+    priceChangeCount: priceChanges,
+    promoChangeCount: promoChanges,
+    newPromoCount: newPromos,
+    promoUpdatedCount: promoUpdated,
+    endedPromoCount: ended,
+    updatedProductsCount: dbUpdated,
+    attentionCount: attention,
+    failedCount: failed,
+    scanned,
+    priceChanges,
+    promoChanges,
+    dbUpdated,
+    attention,
+    failed,
+    sync: {
+      scanned,
+      priceChanges,
+      promoChanges,
+      newPromos,
+      promoUpdated,
+      ended,
+      dbUpdated,
+      attention,
+      failed,
+      ref,
+    },
+    attentionItems: Array.isArray(rawBody?.attentionItems)
+      ? rawBody.attentionItems
+      : [],
+    progress: rawBody?.progress ?? null,
+  };
+}
+
 export async function triggerServerDailySyncWithResult(options?: {
   force?: boolean;
   async?: boolean;
+  onProgress?: (status: DailySyncStatusResponse) => void;
 }): Promise<TriggerServerDailySyncResult> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return {
@@ -4446,7 +4539,7 @@ export async function triggerServerDailySyncWithResult(options?: {
     const res = await authedFetch('/api/catalog/daily-sync/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({force, async: runAsync}),
+      body: JSON.stringify({force, async: runAsync, supportsChunked: true}),
     });
     const rawBody = (await res.json().catch(() => ({}))) as Partial<DailySyncStatusResponse> & {
       message?: string;
@@ -4465,64 +4558,252 @@ export async function triggerServerDailySyncWithResult(options?: {
         error: errorMsg,
       };
     }
-    const scanned = Number(rawBody?.scannedCount ?? rawBody?.checkedCount ?? rawBody?.scanned ?? rawBody?.sync?.scanned ?? 0);
-    const priceChanges = Number(rawBody?.priceChangeCount ?? rawBody?.priceChanges ?? rawBody?.sync?.priceChanges ?? 0);
-    const promoChanges = Number(rawBody?.promoChangeCount ?? rawBody?.promoChanges ?? rawBody?.sync?.promoChanges ?? 0);
-    const newPromos = Number(rawBody?.newPromoCount ?? rawBody?.sync?.newPromos ?? 0);
-    const promoUpdated = Number(rawBody?.promoUpdatedCount ?? rawBody?.sync?.promoUpdated ?? 0);
-    const ended = Number(rawBody?.endedPromoCount ?? rawBody?.sync?.ended ?? 0);
-    const dbUpdated = Number(rawBody?.updatedProductsCount ?? rawBody?.dbUpdated ?? rawBody?.sync?.dbUpdated ?? 0);
-    const attention = Number(rawBody?.attentionCount ?? rawBody?.attention ?? rawBody?.sync?.attention ?? 0);
-    const failed = Number(rawBody?.failedCount ?? rawBody?.failed ?? rawBody?.sync?.failed ?? 0);
-    const ref = rawBody?.syncRef ?? rawBody?.ref ?? rawBody?.sync?.ref ?? null;
-    const data: DailySyncStatusResponse = {
-      ...(rawBody as DailySyncStatusResponse),
-      ok: rawBody?.ok !== false,
-      schedulerActive: Boolean(rawBody?.schedulerActive ?? true),
-      scheduleTime: rawBody?.scheduleTime || '00:00',
-      timezone: rawBody?.timezone || 'Africa/Accra',
-      running: Boolean(rawBody?.running),
-      syncRef: ref,
-      ref,
-      lastSyncDate: rawBody?.lastSyncDate ?? null,
-      lastSyncAt: rawBody?.lastSyncAt ?? null,
-      lastSyncSummary: rawBody?.lastSyncSummary ?? null,
-      nextScheduledSyncAt: rawBody?.nextScheduledSyncAt || '',
-      checkedCount: Number(rawBody?.checkedCount ?? scanned),
-      scannedCount: scanned,
-      priceChangeCount: priceChanges,
-      promoChangeCount: promoChanges,
-      newPromoCount: newPromos,
-      promoUpdatedCount: promoUpdated,
-      endedPromoCount: ended,
-      updatedProductsCount: dbUpdated,
-      attentionCount: attention,
-      failedCount: failed,
-      scanned,
-      priceChanges,
-      promoChanges,
-      dbUpdated,
-      attention,
-      failed,
-      sync: {
-        scanned,
-        priceChanges,
-        promoChanges,
-        newPromos,
-        promoUpdated,
-        ended,
-        dbUpdated,
-        attention,
-        failed,
-        ref,
-      },
-      attentionItems: Array.isArray(rawBody?.attentionItems) ? rawBody.attentionItems : [],
-      progress: rawBody?.progress ?? null,
-    };
-    if (!data.running) {
+
+    const initialData = normalizeDailySyncStatusResponse(rawBody);
+
+    // Cloudflare Worker parallel chunked mode: keeps each invocation under
+    // the 50-subrequest limit while processing 3 chunks concurrently.
+    if (rawBody.mode === 'worker_chunked') {
+      const syncRef =
+        initialData.syncRef ||
+        `SYNC-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString(36).toUpperCase()}`;
+      const totalCount = Math.max(0, Number(rawBody.totalCount || 0));
+      const chunkSize = Math.max(1, Math.min(100, Number(rawBody.chunkSize || 35)));
+      const parallelChunks = Math.max(
+        1,
+        Math.min(5, Number(rawBody.parallelChunks || 3)),
+      );
+      const startedAt =
+        initialData.progress?.startedAt || new Date().toISOString();
+
+      options?.onProgress?.({
+        ...initialData,
+        running: true,
+        syncRef,
+        ref: syncRef,
+      });
+
+      const offsets: number[] = [];
+      for (let off = 0; off < totalCount; off += chunkSize) {
+        offsets.push(off);
+      }
+
+      let cursor = 0;
+      let checkedCount = 0;
+      let reachableCount = 0;
+      let priceChangeCount = 0;
+      let promoChangeCount = 0;
+      let newPromoCount = 0;
+      let promoUpdatedCount = 0;
+      let endedPromoCount = 0;
+      let updatedProductsCount = 0;
+      let attentionCount = 0;
+      let failedCount = 0;
+      let abortedDueToUpstream = false;
+      let stopRequested = false;
+      let consecutiveChunkErrors = 0;
+      const attentionItems: DailySyncStatusResponse['attentionItems'] = [];
+
+      const emitChunkProgress = () => {
+        const processedCount = Math.min(totalCount, checkedCount);
+        const percent =
+          totalCount > 0
+            ? Math.min(99, Math.round((processedCount / totalCount) * 100))
+            : 100;
+        const progressStatus = normalizeDailySyncStatusResponse({
+          ...initialData,
+          running: true,
+          syncRef,
+          ref: syncRef,
+          checkedCount,
+          scannedCount: checkedCount,
+          priceChangeCount,
+          promoChangeCount,
+          newPromoCount,
+          promoUpdatedCount,
+          endedPromoCount,
+          updatedProductsCount,
+          attentionCount,
+          failedCount,
+          attentionItems: attentionItems.slice(0, 25),
+          progress: {
+            phase: 'scanning',
+            syncRef,
+            totalCount,
+            processedCount,
+            percent,
+            startedAt,
+            priceChangeCount,
+            promoChangeCount,
+            newPromoCount,
+            promoUpdatedCount,
+            endedPromoCount,
+            updatedProductsCount,
+            attentionCount,
+            failedCount,
+          },
+        });
+        options?.onProgress?.(progressStatus);
+      };
+
+      const runChunkWorker = async () => {
+        while (!stopRequested) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= offsets.length) break;
+          const offset = offsets[idx];
+          try {
+            const chunkRes = await authedFetch('/api/catalog/daily-sync/run', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                force,
+                chunkMode: 'chunk',
+                syncRef,
+                offset,
+                limit: chunkSize,
+              }),
+            });
+            const chunkBody = (await chunkRes.json().catch(() => ({}))) as {
+              ok?: boolean;
+              message?: string;
+              checkedCount?: number;
+              reachableCount?: number;
+              priceChangeCount?: number;
+              promoChangeCount?: number;
+              newPromoCount?: number;
+              promoUpdatedCount?: number;
+              endedPromoCount?: number;
+              updatedProductsCount?: number;
+              attentionCount?: number;
+              failedCount?: number;
+              abortedDueToUpstream?: boolean;
+              attentionItems?: DailySyncStatusResponse['attentionItems'];
+            };
+            if (!chunkRes.ok) {
+              consecutiveChunkErrors += 1;
+              failedCount += 1;
+              attentionCount += 1;
+              if (attentionItems.length < 25) {
+                attentionItems.push({
+                  itemCode: `OFFSET-${offset}`,
+                  itemName: `Batch starting at ${offset + 1}`,
+                  reason:
+                    chunkBody.message || `Chunk request failed (HTTP ${chunkRes.status}).`,
+                  occurredAt: new Date().toISOString(),
+                });
+              }
+              if (consecutiveChunkErrors >= 3 && reachableCount === 0) {
+                abortedDueToUpstream = true;
+                stopRequested = true;
+              } else {
+                await new Promise((r) => setTimeout(r, 250));
+              }
+              emitChunkProgress();
+              continue;
+            }
+
+            consecutiveChunkErrors = 0;
+            checkedCount += Number(chunkBody.checkedCount || 0);
+            reachableCount += Number(chunkBody.reachableCount || 0);
+            priceChangeCount += Number(chunkBody.priceChangeCount || 0);
+            promoChangeCount += Number(chunkBody.promoChangeCount || 0);
+            newPromoCount += Number(chunkBody.newPromoCount || 0);
+            promoUpdatedCount += Number(chunkBody.promoUpdatedCount || 0);
+            endedPromoCount += Number(chunkBody.endedPromoCount || 0);
+            updatedProductsCount += Number(chunkBody.updatedProductsCount || 0);
+            attentionCount += Number(chunkBody.attentionCount || 0);
+            failedCount += Number(chunkBody.failedCount || 0);
+            if (Array.isArray(chunkBody.attentionItems)) {
+              for (const item of chunkBody.attentionItems) {
+                if (attentionItems.length >= 25) break;
+                attentionItems.push(item);
+              }
+            }
+            if (chunkBody.abortedDueToUpstream && reachableCount === 0) {
+              abortedDueToUpstream = true;
+              stopRequested = true;
+            }
+            emitChunkProgress();
+          } catch (chunkErr) {
+            consecutiveChunkErrors += 1;
+            failedCount += 1;
+            attentionCount += 1;
+            if (attentionItems.length < 25) {
+              attentionItems.push({
+                itemCode: `OFFSET-${offset}`,
+                itemName: `Batch starting at ${offset + 1}`,
+                reason:
+                  chunkErr instanceof Error && chunkErr.message
+                    ? chunkErr.message
+                    : 'Network error during sync batch.',
+                occurredAt: new Date().toISOString(),
+              });
+            }
+            if (consecutiveChunkErrors >= 3 && reachableCount === 0) {
+              abortedDueToUpstream = true;
+              stopRequested = true;
+            } else {
+              await new Promise((r) => setTimeout(r, 250));
+            }
+            emitChunkProgress();
+          }
+        }
+      };
+
+      const workerCount = Math.min(parallelChunks, Math.max(1, offsets.length));
+      if (offsets.length > 0) {
+        await Promise.all(
+          Array.from({length: workerCount}, () => runChunkWorker()),
+        );
+      }
+
+      const finalRes = await authedFetch('/api/catalog/daily-sync/run', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          force,
+          chunkMode: 'finalize',
+          syncRef,
+          totals: {
+            checkedCount,
+            reachableCount,
+            priceChangeCount,
+            promoChangeCount,
+            newPromoCount,
+            promoUpdatedCount,
+            endedPromoCount,
+            updatedProductsCount,
+            attentionCount,
+            failedCount,
+            totalCount,
+            abortedDueToUpstream,
+            attentionItems: attentionItems.slice(0, 25),
+          },
+        }),
+      });
+      const finalBody = (await finalRes.json().catch(() => ({}))) as Partial<DailySyncStatusResponse> & {
+        message?: string;
+      };
+      if (!finalRes.ok) {
+        return {
+          ok: false,
+          status: null,
+          httpStatus: finalRes.status,
+          error:
+            finalBody.message ||
+            `Could not finalize sync (HTTP ${finalRes.status}).`,
+        };
+      }
+      const finalData = normalizeDailySyncStatusResponse(finalBody);
+      await syncDailyHistoryFromServer();
+      return {ok: true, status: finalData, httpStatus: finalRes.status};
+    }
+
+    if (!initialData.running) {
       await syncDailyHistoryFromServer();
     }
-    return {ok: true, status: data, httpStatus: res.status};
+    return {ok: true, status: initialData, httpStatus: res.status};
   } catch (err) {
     return {
       ok: false,

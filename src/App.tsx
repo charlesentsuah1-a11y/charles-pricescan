@@ -1913,6 +1913,9 @@ export default function App() {
       const result = await triggerServerDailySyncWithResult({
         force: true,
         async: true,
+        onProgress: (status) => {
+          setDailySyncStatus(status);
+        },
       });
       if (!result.ok || !result.status) {
         setIsSyncing(false);

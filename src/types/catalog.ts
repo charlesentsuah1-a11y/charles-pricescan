@@ -239,6 +239,12 @@ export interface DailySyncStatusResponse {
   attention?: number;
   failed?: number;
   ref?: string | null;
+  mode?: 'worker_chunked' | 'server_full';
+  totalCount?: number;
+  chunkSize?: number;
+  parallelChunks?: number;
+  resumeOffset?: number;
+  hasMore?: boolean;
   sync?: {
     scanned: number;
     priceChanges: number;
