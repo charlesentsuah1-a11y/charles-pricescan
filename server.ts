@@ -418,17 +418,58 @@ let upstreamBackoffUntilMs = 0;
 let upstreamBackoffMessage = 'Live catalog is currently unreachable — using local database.';
 
 function buildCandidateLookupUrls(baseUrl: URL): URL[] {
+  // Always try the configured/default protocol first (item.melcom.com serves HTTP only;
+  // forcing HTTPS first wasted a timeout/502 round-trip on every single lookup and sync).
   const candidates: URL[] = [new URL(baseUrl.toString())];
   if (baseUrl.protocol === 'http:') {
     const httpsAlt = new URL(baseUrl.toString());
     httpsAlt.protocol = 'https:';
-    candidates.unshift(httpsAlt);
+    candidates.push(httpsAlt);
   } else if (baseUrl.protocol === 'https:') {
     const httpAlt = new URL(baseUrl.toString());
     httpAlt.protocol = 'http:';
     candidates.push(httpAlt);
   }
   return candidates;
+}
+
+function parseServerUpstreamJsonArray(rawText: string): unknown[] | null {
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    const startIdx = cleaned.indexOf('[');
+    const endIdx = cleaned.lastIndexOf(']');
+    if (startIdx >= 0 && endIdx > startIdx) {
+      try {
+        const sliced = JSON.parse(cleaned.slice(startIdx, endIdx + 1)) as unknown;
+        return Array.isArray(sliced) ? sliced : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+async function fetchWithServerTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> {
@@ -449,7 +490,8 @@ async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> 
   let lastErrorMessage = 'Live catalog is currently unreachable — using local database.';
   let sawAnyHttpResponse = false;
 
-  for (const candidate of candidateUrls) {
+  for (let cIdx = 0; cIdx < candidateUrls.length; cIdx += 1) {
+    const candidate = candidateUrls[cIdx];
     const getUrl = new URL(candidate.toString());
     getUrl.searchParams.set('itemCode', queryCode);
     const referer = `${candidate.protocol}//${candidate.host}/`;
@@ -461,78 +503,89 @@ async function queryUpstreamCatalog(queryCode: string): Promise<LookupResponse> 
         'Mozilla/5.0 (compatible; Demaadi-Stock-Query/1.0)',
     };
 
-    try {
-      let upstreamResponse = await fetch(getUrl.toString(), {
-        method: 'GET',
-        headers: commonHeaders,
-        signal: AbortSignal.timeout(4500),
-      });
-
-      if (upstreamResponse.status === 405) {
-        upstreamResponse = await fetch(candidate.toString(), {
-          method: 'POST',
-          headers: {
-            ...commonHeaders,
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          },
-          body: new URLSearchParams({itemCode: queryCode}).toString(),
-          signal: AbortSignal.timeout(4500),
-        });
-      }
-
-      sawAnyHttpResponse = true;
-      lastStatus = upstreamResponse.status;
-      const responseText = await upstreamResponse.text();
-
-      if (!upstreamResponse.ok) {
-        lastErrorMessage = `Live catalog returned HTTP ${upstreamResponse.status}.`;
-        continue;
-      }
-
-      let parsed: unknown;
+    const maxAttempts = cIdx === 0 ? 2 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        parsed = JSON.parse(responseText);
-      } catch {
-        lastErrorMessage = 'Live catalog returned an unexpected non-JSON response.';
-        continue;
-      }
+        let upstreamResponse = await fetchWithServerTimeout(
+          getUrl.toString(),
+          {method: 'GET', headers: commonHeaders},
+          8000,
+        );
 
-      upstreamBackoffUntilMs = 0;
+        if (upstreamResponse.status === 405) {
+          upstreamResponse = await fetchWithServerTimeout(
+            candidate.toString(),
+            {
+              method: 'POST',
+              headers: {
+                ...commonHeaders,
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              },
+              body: new URLSearchParams({itemCode: queryCode}).toString(),
+            },
+            8000,
+          );
+        }
 
-      if (
-        Array.isArray(parsed) &&
-        parsed.length > 0 &&
-        typeof parsed[0] === 'object' &&
-        parsed[0] !== null
-      ) {
-        const item = await mapCatalogRow(parsed[0] as Record<string, unknown>, queryCode);
+        sawAnyHttpResponse = true;
+        lastStatus = upstreamResponse.status;
+        const responseText = await upstreamResponse.text();
+
+        if (!upstreamResponse.ok) {
+          lastErrorMessage = `Live catalog returned HTTP ${upstreamResponse.status}.`;
+          if (upstreamResponse.status >= 500 && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+          break;
+        }
+
+        const parsed = parseServerUpstreamJsonArray(responseText);
+        if (!parsed) {
+          lastErrorMessage = 'Live catalog returned an unexpected non-JSON response.';
+          break;
+        }
+
+        upstreamBackoffUntilMs = 0;
+
+        if (
+          parsed.length > 0 &&
+          typeof parsed[0] === 'object' &&
+          parsed[0] !== null
+        ) {
+          const item = await mapCatalogRow(parsed[0] as Record<string, unknown>, queryCode);
+          return {
+            status: 'found',
+            queryCode,
+            sourceUrl: PUBLIC_SOURCE_LABEL,
+            upstreamStatus: upstreamResponse.status,
+            item,
+            checkedAt,
+            dataSource: 'live',
+            syncStatus: 'online_updated',
+            lastLiveLookupAt: item.lastLiveLookupAt || checkedAt,
+          };
+        }
+
         return {
-          status: 'found',
+          status: 'not_found',
           queryCode,
           sourceUrl: PUBLIC_SOURCE_LABEL,
           upstreamStatus: upstreamResponse.status,
-          item,
+          message: 'Item not found on the live catalog portal.',
           checkedAt,
-          dataSource: 'live',
-          syncStatus: 'online_updated',
-          lastLiveLookupAt: item.lastLiveLookupAt || checkedAt,
         };
+      } catch (error) {
+        const isTimeout =
+          error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+        lastErrorMessage = isTimeout
+          ? 'Connection to the live catalog timed out — using local database.'
+          : 'Live catalog is currently unreachable — using local database.';
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
       }
-
-      return {
-        status: 'not_found',
-        queryCode,
-        sourceUrl: PUBLIC_SOURCE_LABEL,
-        upstreamStatus: upstreamResponse.status,
-        message: 'Item not found on the live catalog portal.',
-        checkedAt,
-      };
-    } catch (error) {
-      const isTimeout =
-        error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
-      lastErrorMessage = isTimeout
-        ? 'Connection to the live catalog timed out — using local database.'
-        : 'Live catalog is currently unreachable — using local database.';
     }
   }
 

@@ -199,6 +199,62 @@ function mapWorkerUpstreamRow(row: Record<string, unknown>, fallbackCode: string
   };
 }
 
+function parseUpstreamJsonArray(rawText: string): unknown[] | null {
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    // Upstream PHP/WAMP server may prepend whitespace or HTML notices before the JSON array.
+    const startIdx = cleaned.indexOf('[');
+    const endIdx = cleaned.lastIndexOf(']');
+    if (startIdx >= 0 && endIdx > startIdx) {
+      try {
+        const sliced = JSON.parse(cleaned.slice(startIdx, endIdx + 1)) as unknown;
+        return Array.isArray(sliced) ? sliced : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+async function fetchWithWorkerTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildWorkerCandidateLookupUrls(primary: URL): URL[] {
+  // Always try the configured/default protocol first (item.melcom.com serves HTTP only;
+  // forcing HTTPS first wasted a timeout/502 round-trip on every single lookup and sync).
+  const candidates: URL[] = [new URL(primary.toString())];
+  if (primary.protocol === 'http:') {
+    const httpsAlt = new URL(primary.toString());
+    httpsAlt.protocol = 'https:';
+    candidates.push(httpsAlt);
+  } else if (primary.protocol === 'https:') {
+    const httpAlt = new URL(primary.toString());
+    httpAlt.protocol = 'http:';
+    candidates.push(httpAlt);
+  }
+  return candidates;
+}
+
 async function queryUpstreamCatalogWorker(
   queryCode: string,
   env: WorkerEnv,
@@ -209,21 +265,13 @@ async function queryUpstreamCatalogWorker(
   message?: string;
 }> {
   const primary = resolveWorkerLookupUrl(env);
-  const candidates: URL[] = [new URL(primary.toString())];
-  if (primary.protocol === 'http:') {
-    const httpsAlt = new URL(primary.toString());
-    httpsAlt.protocol = 'https:';
-    candidates.unshift(httpsAlt);
-  } else if (primary.protocol === 'https:') {
-    const httpAlt = new URL(primary.toString());
-    httpAlt.protocol = 'http:';
-    candidates.push(httpAlt);
-  }
+  const candidates = buildWorkerCandidateLookupUrls(primary);
 
   let lastStatus: number | undefined;
   let lastMessage = 'Unable to reach Live Catalog right now.';
 
-  for (const candidate of candidates) {
+  for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
+    const candidate = candidates[cIdx];
     const targetUrl = new URL(candidate.toString());
     targetUrl.searchParams.set('itemCode', queryCode);
     const headers = {
@@ -232,40 +280,70 @@ async function queryUpstreamCatalogWorker(
       'X-Requested-With': 'XMLHttpRequest',
       'User-Agent': 'Mozilla/5.0 (compatible; Demaadi-Stock-Query/1.0)',
     };
-    try {
-      let res = await fetch(targetUrl.toString(), {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(4500),
-      });
-      if (res.status === 405) {
-        res = await fetch(candidate.toString(), {
-          method: 'POST',
-          headers: {
-            ...headers,
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          },
-          body: new URLSearchParams({itemCode: queryCode}).toString(),
-          signal: AbortSignal.timeout(4500),
-        });
-      }
-      lastStatus = res.status;
-      const text = await res.text();
-      if (!res.ok) {
-        lastMessage = `Upstream HTTP ${res.status}`;
-        continue;
-      }
-      const parsed = JSON.parse(text) as unknown;
-      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
+
+    // Retry once on the primary endpoint for transient timeout / 5xx / network blips.
+    const maxAttempts = cIdx === 0 ? 2 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        let res = await fetchWithWorkerTimeout(
+          targetUrl.toString(),
+          {method: 'GET', headers},
+          8000,
+        );
+        if (res.status === 405) {
+          res = await fetchWithWorkerTimeout(
+            candidate.toString(),
+            {
+              method: 'POST',
+              headers: {
+                ...headers,
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              },
+              body: new URLSearchParams({itemCode: queryCode}).toString(),
+            },
+            8000,
+          );
+        }
+        lastStatus = res.status;
+        const text = await res.text();
+        if (!res.ok) {
+          lastMessage = `Upstream HTTP ${res.status}`;
+          if (res.status >= 500 && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+          break;
+        }
+        const parsed = parseUpstreamJsonArray(text);
+        if (!parsed) {
+          lastMessage = 'Upstream returned non-JSON response.';
+          break;
+        }
+        if (parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
+          return {
+            status: 'found',
+            upstreamStatus: res.status,
+            item: mapWorkerUpstreamRow(parsed[0] as Record<string, unknown>, queryCode),
+          };
+        }
         return {
-          status: 'found',
+          status: 'not_found',
           upstreamStatus: res.status,
-          item: mapWorkerUpstreamRow(parsed[0] as Record<string, unknown>, queryCode),
+          message: 'Item not found on live catalog portal.',
         };
+      } catch (err) {
+        const isAbort =
+          err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+        lastMessage = isAbort
+          ? 'Live catalog connection timed out.'
+          : err instanceof Error && err.message
+            ? `Unable to reach Live Catalog (${err.message.slice(0, 80)}).`
+            : 'Unable to reach Live Catalog right now.';
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
       }
-      return {status: 'not_found', upstreamStatus: res.status, message: 'Item not found on live catalog portal.'};
-    } catch {
-      lastMessage = 'Unable to reach Live Catalog right now.';
     }
   }
 
@@ -1131,11 +1209,13 @@ async function runWorkerDailySync(
       }
     }
 
+    const firstErrorReason = attentionItems[0]?.reason?.trim() || '';
+    const errorSuffix = firstErrorReason ? ` — ${firstErrorReason}` : '';
     const summary = syncCompleted
       ? `Sync ${syncRef} complete — scanned ${checkedCount} item(s), ${priceChangeCount} price change(s), ${promoChangeCount} promo price change(s), ${newPromoCount} new promo(s), ${promoUpdatedCount} promo(s) updated, ${endedPromoCount} promo(s) ended, ${updatedProductsCount} DB record(s) updated, ${attentionCount} attention, ${failedCount} failed.`
       : abortedDueToUpstream
-        ? `Sync ${syncRef} stopped early — live catalog portal unreachable (existing database preserved).`
-        : `Sync ${syncRef} scanned ${checkedCount} item(s); live catalog portal was unreachable (existing database preserved).`;
+        ? `Sync ${syncRef} stopped early — live catalog portal unreachable${errorSuffix} (existing database preserved).`
+        : `Sync ${syncRef} scanned ${checkedCount} item(s); live catalog portal was unreachable${errorSuffix} (existing database preserved).`;
 
     const finishedAt = new Date().toISOString();
     const nextMeta: StoredWorkerDailySyncMeta = {
