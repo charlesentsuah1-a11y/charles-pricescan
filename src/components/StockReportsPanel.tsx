@@ -81,8 +81,13 @@ import type {
   StoreDepartmentActivity,
 } from '../types/catalog.ts';
 import {
+  PROMO_ENDED_GRACE_DAYS,
+  PROMO_ENDED_REPORT_WINDOW_DAYS,
   computePromoDateAlerts,
+  diffMonitorDays,
   formatPromoStatusDisplay,
+  getReductionResumeInfo,
+  isReducedToClearItem,
   normalizeMonitorDate,
 } from '../utils/pricePromoMonitor.ts';
 import {exportTabularReport, type ReportColumn, type ReportExportFormat} from '../utils/reportExporters.ts';
@@ -104,7 +109,7 @@ interface StockReportsPanelProps {
   initialExpiryPreset?: ExpiryPreset;
   initialPresetNonce?: number;
   initialTab?: ReportTab;
-  initialPromoAlertFilter?: 'starting' | 'ending' | null;
+  initialPromoAlertFilter?: 'starting' | 'ending' | 'reduced_to_clear' | 'ended_7days' | null;
 }
 
 export type ReportTab =
@@ -342,8 +347,9 @@ export function StockReportsPanel({
   const [endedToDate, setEndedToDate] = useState<string>('');
   const [endedTodayOnly, setEndedTodayOnly] = useState<boolean>(false);
   const [promoAlertDateFilter, setPromoAlertDateFilter] = useState<
-    'none' | 'starting_today' | 'ending_today'
+    'none' | 'starting_today' | 'ending_today' | 'ended_past_7_days' | 'reduced_to_clear'
   >('none');
+  const [groupByMainDept, setGroupByMainDept] = useState<boolean>(true);
   const [promoAlertsDismissed, setPromoAlertsDismissed] = useState<boolean>(false);
   const [priceChangeFilter, setPriceChangeFilter] = useState<'all' | 'increase' | 'reduction'>('all');
   const [promoStatusFilter, setPromoStatusFilter] = useState<'all' | PromoLifecycleStatus>('all');
@@ -616,11 +622,49 @@ export function StockReportsPanel({
       setPromoStatusFilter('all');
       setPromoReasonFilter('all');
       setPromoAlertDateFilter('ending_today');
+    } else if (initialPromoAlertFilter === 'ended_7days') {
+      setPromoViewMode('history');
+      setHistoryDateFilter('');
+      setPromoFromDate('');
+      setPromoToDate('');
+      setEndedFromDate('');
+      setEndedToDate('');
+      setEndedTodayOnly(false);
+      setPromoStatusFilter('all');
+      setPromoReasonFilter('all');
+      setPromoAlertDateFilter('ended_past_7_days');
+    } else if (initialPromoAlertFilter === 'reduced_to_clear') {
+      setPromoViewMode('history');
+      setHistoryDateFilter('');
+      setPromoFromDate('');
+      setPromoToDate('');
+      setEndedFromDate('');
+      setEndedToDate('');
+      setEndedTodayOnly(false);
+      setPromoStatusFilter('all');
+      setPromoReasonFilter('all');
+      setPromoAlertDateFilter('reduced_to_clear');
     } else {
       setPromoAlertDateFilter('none');
     }
     applyExpiryPreset(initialExpiryPreset);
   }, [initialTab, initialExpiryPreset, initialPresetNonce, initialPromoAlertFilter, applyExpiryPreset]);
+
+  const resolveMainDepartment = useCallback(
+    (itemCode?: string, rawDept?: string): string => {
+      void areaIndexVersion;
+      const deptInfo = getDemaadiItemAreaInfo(itemCode || '', rawDept || '');
+      if (deptInfo?.department) {
+        return normalizeDepartmentLabel(deptInfo.department) || deptInfo.department.toUpperCase();
+      }
+      const parent = getDepartmentForArea(rawDept || '');
+      if (parent) {
+        return normalizeDepartmentLabel(parent) || parent.toUpperCase();
+      }
+      return normalizeDepartmentLabel(rawDept || 'GENERAL') || 'GENERAL';
+    },
+    [areaIndexVersion],
+  );
 
   const activeCategory = resolveCategoryFromTab(activeTab);
   const priceReportKind: PriceComparisonCategory =
@@ -911,7 +955,7 @@ export function StockReportsPanel({
     const map = new Map<string, StoreDepartmentActivity>();
     for (const r of activeRows) {
       const storeLabel = r.storeBranch || assignedStore || 'Unassigned';
-      const deptLabel = normalizeDepartmentLabel(r.department) || 'GENERAL';
+      const deptLabel = resolveMainDepartment(r.itemCode, r.department);
       const key = `${storeLabel.toLowerCase()}::${deptLabel.toLowerCase()}`;
       const cartons = typeof r.cartons === 'number' && r.cartons > 0 ? r.cartons : r.quantity;
       const existing = map.get(key) ?? {
@@ -1211,9 +1255,31 @@ export function StockReportsPanel({
         if (rec.promoStatus === 'Ended') return false;
       } else if (promoAlertDateFilter === 'ending_today') {
         const endsToday = normalizeMonitorDate(rec.promoEndDate) === today;
-        const endedToday =
-          rec.promoStatus === 'Ended' && normalizeMonitorDate(rec.endedDate) === today;
-        if (!endsToday && !endedToday) return false;
+        const endedRef = normalizeMonitorDate(rec.endedDate || rec.promoEndDate);
+        const daysSinceEnded = endedRef ? diffMonitorDays(endedRef, today) : -1;
+        const endedWithinGrace =
+          rec.promoStatus === 'Ended' &&
+          daysSinceEnded >= 0 &&
+          daysSinceEnded <= PROMO_ENDED_GRACE_DAYS;
+        if (!endsToday && !endedWithinGrace) return false;
+      } else if (promoAlertDateFilter === 'ended_past_7_days') {
+        if (rec.promoStatus !== 'Ended') return false;
+        const endedRef = normalizeMonitorDate(rec.endedDate || rec.promoEndDate || rec.dateRecorded);
+        if (!endedRef) return false;
+        const daysSinceEnded = diffMonitorDays(endedRef, today);
+        if (daysSinceEnded < 0 || daysSinceEnded > PROMO_ENDED_REPORT_WINDOW_DAYS) return false;
+      } else if (promoAlertDateFilter === 'reduced_to_clear') {
+        if (
+          !isReducedToClearItem({
+            itemName: rec.itemName,
+            department: rec.department,
+            normalPrice: rec.normalPrice,
+            promoPrice: rec.promoPrice,
+            promoStatus: rec.promoStatus,
+          })
+        ) {
+          return false;
+        }
       } else {
         if (historyDateFilter && rec.dateRecorded !== historyDateFilter) return false;
 
@@ -1235,9 +1301,7 @@ export function StockReportsPanel({
 
       if (promoReasonFilter !== 'all' && rec.changeReason !== promoReasonFilter) return false;
       const deptInfo = getDemaadiItemAreaInfo(rec.itemCode, rec.department);
-      const resolvedDept = normalizeDepartmentLabel(
-        deptInfo?.department || rec.department || 'GENERAL',
-      ).toLowerCase();
+      const resolvedDept = resolveMainDepartment(rec.itemCode, rec.department).toLowerCase();
       const resolvedArea = (deptInfo?.departmentArea || rec.department || '').trim().toLowerCase();
       if (deptSet.size > 0 && !deptSet.has(resolvedDept)) {
         return false;
@@ -1269,29 +1333,43 @@ export function StockReportsPanel({
     );
 
     const sorted = [...deduped];
-    if (compareSortBy === 'diffDesc') {
-      sorted.sort((a, b) => (b.normalPrice - b.promoPrice) - (a.normalPrice - a.promoPrice));
-    } else if (compareSortBy === 'increaseDesc') {
-      sorted.sort((a, b) => b.promoPrice - a.promoPrice);
-    } else if (compareSortBy === 'dropDesc') {
-      sorted.sort((a, b) => a.promoPrice - b.promoPrice);
-    } else if (compareSortBy === 'codeAsc') {
-      sorted.sort((a, b) => a.itemCode.localeCompare(b.itemCode));
-    } else if (compareSortBy === 'nameAsc') {
-      sorted.sort((a, b) => a.itemName.localeCompare(b.itemName));
-    } else if (compareSortBy === 'deptAsc') {
-      sorted.sort(
-        (a, b) =>
-          (a.department || 'GENERAL').localeCompare(b.department || 'GENERAL') ||
-          a.itemName.localeCompare(b.itemName),
+    const compareInner = (a: PromoHistoryRecord, b: PromoHistoryRecord) => {
+      if (compareSortBy === 'diffDesc') {
+        return b.normalPrice - b.promoPrice - (a.normalPrice - a.promoPrice);
+      }
+      if (compareSortBy === 'increaseDesc') {
+        return b.promoPrice - a.promoPrice;
+      }
+      if (compareSortBy === 'dropDesc') {
+        return a.promoPrice - b.promoPrice;
+      }
+      if (compareSortBy === 'codeAsc') {
+        return a.itemCode.localeCompare(b.itemCode);
+      }
+      if (compareSortBy === 'nameAsc') {
+        return a.itemName.localeCompare(b.itemName);
+      }
+      if (compareSortBy === 'deptAsc') {
+        return (
+          resolveMainDepartment(a.itemCode, a.department).localeCompare(
+            resolveMainDepartment(b.itemCode, b.department),
+          ) || a.itemName.localeCompare(b.itemName)
+        );
+      }
+      return (
+        b.dateRecorded.localeCompare(a.dateRecorded) ||
+        b.detectedAt.localeCompare(a.detectedAt)
       );
-    } else {
-      sorted.sort(
-        (a, b) =>
-          b.dateRecorded.localeCompare(a.dateRecorded) ||
-          b.detectedAt.localeCompare(a.detectedAt),
-      );
-    }
+    };
+    sorted.sort((a, b) => {
+      if (groupByMainDept) {
+        const deptCmp = resolveMainDepartment(a.itemCode, a.department).localeCompare(
+          resolveMainDepartment(b.itemCode, b.department),
+        );
+        if (deptCmp !== 0) return deptCmp;
+      }
+      return compareInner(a, b);
+    });
     return sorted;
   }, [
     promoHistoryRecords,
@@ -1310,6 +1388,8 @@ export function StockReportsPanel({
     compareSortBy,
     areaIndexVersion,
     today,
+    groupByMainDept,
+    resolveMainDepartment,
   ]);
 
   const activePriceReportRows = useMemo(() => {
@@ -1364,25 +1444,30 @@ export function StockReportsPanel({
     );
 
     const sorted = [...deduped];
-    if (compareSortBy === 'diffDesc') {
-      sorted.sort((a, b) => Math.abs(primaryDiff(b)) - Math.abs(primaryDiff(a)));
-    } else if (compareSortBy === 'increaseDesc') {
-      sorted.sort((a, b) => primaryDiff(b) - primaryDiff(a));
-    } else if (compareSortBy === 'dropDesc') {
-      sorted.sort((a, b) => primaryDiff(a) - primaryDiff(b));
-    } else if (compareSortBy === 'codeAsc') {
-      sorted.sort((a, b) => a.itemCode.localeCompare(b.itemCode));
-    } else if (compareSortBy === 'nameAsc') {
-      sorted.sort((a, b) => a.itemName.localeCompare(b.itemName));
-    } else if (compareSortBy === 'deptAsc') {
-      sorted.sort(
-        (a, b) =>
-          (a.department || 'GENERAL').localeCompare(b.department || 'GENERAL') ||
-          a.itemName.localeCompare(b.itemName),
-      );
-    } else {
-      sorted.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
-    }
+    const compareInner = (a: PriceComparisonRecord, b: PriceComparisonRecord) => {
+      if (compareSortBy === 'diffDesc') return Math.abs(primaryDiff(b)) - Math.abs(primaryDiff(a));
+      if (compareSortBy === 'increaseDesc') return primaryDiff(b) - primaryDiff(a);
+      if (compareSortBy === 'dropDesc') return primaryDiff(a) - primaryDiff(b);
+      if (compareSortBy === 'codeAsc') return a.itemCode.localeCompare(b.itemCode);
+      if (compareSortBy === 'nameAsc') return a.itemName.localeCompare(b.itemName);
+      if (compareSortBy === 'deptAsc') {
+        return (
+          resolveMainDepartment(a.itemCode, a.department).localeCompare(
+            resolveMainDepartment(b.itemCode, b.department),
+          ) || a.itemName.localeCompare(b.itemName)
+        );
+      }
+      return b.checkedAt.localeCompare(a.checkedAt);
+    };
+    sorted.sort((a, b) => {
+      if (groupByMainDept) {
+        const deptCmp = resolveMainDepartment(a.itemCode, a.department).localeCompare(
+          resolveMainDepartment(b.itemCode, b.department),
+        );
+        if (deptCmp !== 0) return deptCmp;
+      }
+      return compareInner(a, b);
+    });
     return sorted;
   }, [
     compareRecords,
@@ -1392,6 +1477,8 @@ export function StockReportsPanel({
     compareSearch,
     compareSortBy,
     areaIndexVersion,
+    groupByMainDept,
+    resolveMainDepartment,
   ]);
 
   const handleRunPriceComparison = async () => {
@@ -1661,9 +1748,23 @@ export function StockReportsPanel({
     }
     if (promoAlertDateFilter === 'ending_today') {
       return {
-        title: 'Promo Ending Today Report',
-        sheetName: 'Promo Ending Today',
-        filenameBase: `promo-ending-today-report-${today}`,
+        title: `Promo Ending & Ended (${PROMO_ENDED_GRACE_DAYS}-Day Alert)`,
+        sheetName: 'Promo Ending 3d Alert',
+        filenameBase: `promo-ending-3d-alert-${today}`,
+      };
+    }
+    if (promoAlertDateFilter === 'ended_past_7_days') {
+      return {
+        title: `Ended Promos (Past ${PROMO_ENDED_REPORT_WINDOW_DAYS} Days)`,
+        sheetName: 'Ended Past 7 Days',
+        filenameBase: `ended-promos-past-7-days-${today}`,
+      };
+    }
+    if (promoAlertDateFilter === 'reduced_to_clear') {
+      return {
+        title: 'Reduced to Clear Report',
+        sheetName: 'Reduced to Clear',
+        filenameBase: `reduced-to-clear-report-${today}`,
       };
     }
     if (endedTodayOnly) {
@@ -1874,7 +1975,11 @@ export function StockReportsPanel({
         if (promoAlertDateFilter === 'starting_today') {
           filterParts.push(`Promo Starting Today (${today})`);
         } else if (promoAlertDateFilter === 'ending_today') {
-          filterParts.push(`Promo Ending Today (${today})`);
+          filterParts.push(`Promo Ending / Ended (3-Day Alert · ${today})`);
+        } else if (promoAlertDateFilter === 'ended_past_7_days') {
+          filterParts.push(`Ended Promos: Past ${PROMO_ENDED_REPORT_WINDOW_DAYS} Days`);
+        } else if (promoAlertDateFilter === 'reduced_to_clear') {
+          filterParts.push('Reduced to Clear Items (with Normal Price Resume Dates)');
         } else if (endedTodayOnly) {
           filterParts.push(`Ended Promo: Today (${today})`);
         } else if (endedFromDate || endedToDate) {
@@ -1883,6 +1988,9 @@ export function StockReportsPanel({
           filterParts.push(`Promo Dates: ${promoFromDate || 'Start'} to ${promoToDate || today}`);
         } else {
           filterParts.push(`Date: ${historyDateFilter || 'All Active & Retained'}`);
+        }
+        if (groupByMainDept) {
+          filterParts.push('Grouped by Main Department');
         }
         if (
           promoAlertDateFilter === 'none' &&
@@ -1989,11 +2097,32 @@ export function StockReportsPanel({
                   : '0.06 0.54 0.29',
           },
           {
-            header: 'Department',
-            excelWidth: 18,
-            pdfMaxChars: 13,
-            pdfRatio: 8,
-            getValue: (r) => r.department || 'GENERAL',
+            header: 'Main Department',
+            excelWidth: 20,
+            pdfMaxChars: 15,
+            pdfRatio: 9,
+            getValue: (r) => resolveMainDepartment(r.itemCode, r.department),
+          },
+          {
+            header: 'Reduction / Resume',
+            excelWidth: 28,
+            pdfMaxChars: 24,
+            pdfRatio: 13,
+            getValue: (r) => {
+              const rtc = isReducedToClearItem({
+                itemName: r.itemName,
+                department: r.department,
+                normalPrice: r.normalPrice,
+                promoPrice: r.promoPrice,
+                promoStatus: r.promoStatus,
+              });
+              if (!rtc) return '';
+              return getReductionResumeInfo({
+                promoEndDate: r.promoEndDate,
+                normalPrice: r.normalPrice,
+                todayStr: today,
+              }).message;
+            },
           },
           {
             header: 'Date Recorded',
@@ -2765,14 +2894,18 @@ export function StockReportsPanel({
             {promoAlertDateFilter === 'starting_today'
               ? `Showing promos starting today (${today})`
               : promoAlertDateFilter === 'ending_today'
-                ? `Showing promos ending today (${today})`
-                : endedTodayOnly
-                  ? `Showing promos ended today (${today})`
-                  : endedFromDate || endedToDate
-                    ? `Ended promos ${formatDateRangeText(endedFromDate, endedToDate, 'all dates')}`
-                    : promoFromDate || promoToDate
-                      ? `Promo changes ${formatDateRangeText(promoFromDate, promoToDate, 'all dates')}`
-                      : `Active promos stay retained; ended promos show ${formatPromoStatusDisplay('Ended')} and remain for 2 days after ending`}
+                ? `Showing promos ending today or ended within ${PROMO_ENDED_GRACE_DAYS} days`
+                : promoAlertDateFilter === 'ended_past_7_days'
+                  ? `Showing promos that ended in the past ${PROMO_ENDED_REPORT_WINDOW_DAYS} days`
+                  : promoAlertDateFilter === 'reduced_to_clear'
+                    ? 'Showing Reduced to Clear items and when normal price resumes'
+                    : endedTodayOnly
+                      ? `Showing promos ended today (${today})`
+                      : endedFromDate || endedToDate
+                        ? `Ended promos ${formatDateRangeText(endedFromDate, endedToDate, 'all dates')}`
+                        : promoFromDate || promoToDate
+                          ? `Promo changes ${formatDateRangeText(promoFromDate, promoToDate, 'all dates')}`
+                          : `Ended promo alerts stay for ${PROMO_ENDED_GRACE_DAYS} days; Past ${PROMO_ENDED_REPORT_WINDOW_DAYS}-day ended report available above`}
           </p>
         </div>
         <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
@@ -2812,60 +2945,113 @@ export function StockReportsPanel({
                   <th className="px-3 py-3">Promo Start Date - End Date</th>
                   <th className="px-3 py-3">Promo Change</th>
                   <th className="px-3 py-3">Status</th>
-                  <th className="px-3 py-3">Department</th>
+                  <th className="px-3 py-3">Main Department</th>
                   <th className="px-3 py-3">Date Recorded</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredPromoHistoryRows.map((rec, idx) => {
-                  const prices = resolvePromoPrices(rec);
-                  const periodLabel = formatPromoPeriod(rec.promoStartDate, rec.promoEndDate);
-                  const changeLabel = describePromoChange(rec, today);
-                  const statusTone =
-                    rec.promoStatus === 'Ended'
-                      ? 'text-[#C8161D]'
-                      : rec.promoStatus === 'Upcoming'
-                        ? 'text-[#0B63B8]'
-                        : 'text-[#0F8A4B]';
-                  return (
-                    <tr key={rec.id} className="hover:bg-slate-50/70">
-                      <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">
-                        {idx + 1}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
-                        {normalizeItemCodeNumber(rec.itemCode) || '—'}
-                      </td>
-                      <td className="max-w-xs px-3 py-2.5 font-semibold text-slate-900">
-                        {rec.itemName}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
-                        {formatGhs(prices.oldPrice)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                        {formatGhs(prices.newPrice)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
-                        {prices.oldPromoPrice > 0 ? formatGhs(prices.oldPromoPrice) : '—'}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                        {prices.newPromoPrice > 0 ? formatGhs(prices.newPromoPrice) : '—'}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-700 tabular-nums">
-                        {periodLabel || '—'}
-                      </td>
-                      <td className={`px-3 py-2.5 font-bold ${statusTone}`}>{changeLabel}</td>
-                      <td className={`px-3 py-2.5 font-bold ${statusTone}`}>
-                        {formatPromoStatusDisplay(rec.promoStatus)}
-                      </td>
-                      <td className="px-3 py-2.5 text-slate-600">
-                        {rec.department || 'GENERAL'}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-slate-700 tabular-nums">
-                        {formatConsistentDate(rec.dateRecorded) || rec.dateRecorded}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {(() => {
+                  const deptCounts = new Map<string, number>();
+                  if (groupByMainDept) {
+                    for (const row of filteredPromoHistoryRows) {
+                      const md = resolveMainDepartment(row.itemCode, row.department);
+                      deptCounts.set(md, (deptCounts.get(md) || 0) + 1);
+                    }
+                  }
+                  let prevMainDept = '';
+                  return filteredPromoHistoryRows.flatMap((rec, idx) => {
+                    const mainDept = resolveMainDepartment(rec.itemCode, rec.department);
+                    const showDeptHeader = groupByMainDept && mainDept !== prevMainDept;
+                    prevMainDept = mainDept;
+                    const prices = resolvePromoPrices(rec);
+                    const periodLabel = formatPromoPeriod(rec.promoStartDate, rec.promoEndDate);
+                    const changeLabel = describePromoChange(rec, today);
+                    const isRtc = isReducedToClearItem({
+                      itemName: rec.itemName,
+                      department: rec.department,
+                      normalPrice: rec.normalPrice,
+                      promoPrice: rec.promoPrice,
+                      promoStatus: rec.promoStatus,
+                    });
+                    const rtcInfo = isRtc
+                      ? getReductionResumeInfo({
+                          promoEndDate: rec.promoEndDate,
+                          normalPrice: rec.normalPrice,
+                          todayStr: today,
+                        })
+                      : null;
+                    const statusTone =
+                      rec.promoStatus === 'Ended'
+                        ? 'text-[#C8161D]'
+                        : rec.promoStatus === 'Upcoming'
+                          ? 'text-[#0B63B8]'
+                          : 'text-[#0F8A4B]';
+                    const out = [];
+                    if (showDeptHeader) {
+                      out.push(
+                        <tr
+                          key={`dept-hdr-${mainDept}`}
+                          className="border-y border-slate-200 bg-[var(--theme-accent-soft)]"
+                        >
+                          <td
+                            colSpan={12}
+                            className="px-3 py-2 text-[11px] font-extrabold tracking-wide text-[var(--theme-accent-ink)] uppercase"
+                          >
+                            {mainDept}{' '}
+                            <span className="ml-1 font-mono opacity-80">
+                              ({deptCounts.get(mainDept) || 0}{' '}
+                              {(deptCounts.get(mainDept) || 0) === 1 ? 'item' : 'items'})
+                            </span>
+                          </td>
+                        </tr>,
+                      );
+                    }
+                    out.push(
+                      <tr key={rec.id} className="hover:bg-slate-50/70">
+                        <td className="px-3 py-2.5 text-right font-mono text-slate-500 tabular-nums">
+                          {idx + 1}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono font-bold text-[#0B4EA2] tabular-nums">
+                          {normalizeItemCodeNumber(rec.itemCode) || '—'}
+                        </td>
+                        <td className="max-w-xs px-3 py-2.5 font-semibold text-slate-900">
+                          <div>{rec.itemName}</div>
+                          {rtcInfo && (
+                            <div className="mt-0.5 text-[11px] font-bold text-amber-700">
+                              Reduced to Clear · {rtcInfo.message}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                          {formatGhs(prices.oldPrice)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {formatGhs(prices.newPrice)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums">
+                          {prices.oldPromoPrice > 0 ? formatGhs(prices.oldPromoPrice) : '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {prices.newPromoPrice > 0 ? formatGhs(prices.newPromoPrice) : '—'}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-700 tabular-nums">
+                          {periodLabel || '—'}
+                        </td>
+                        <td className={`px-3 py-2.5 font-bold ${statusTone}`}>{changeLabel}</td>
+                        <td className={`px-3 py-2.5 font-bold ${statusTone}`}>
+                          {formatPromoStatusDisplay(rec.promoStatus)}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-700 font-semibold">
+                          {mainDept}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-slate-700 tabular-nums">
+                          {formatConsistentDate(rec.dateRecorded) || rec.dateRecorded}
+                        </td>
+                      </tr>,
+                    );
+                    return out;
+                  });
+                })()}
               </tbody>
             </table>
           </div>
@@ -3927,19 +4113,23 @@ export function StockReportsPanel({
         ? 'starting_today'
         : promoAlertDateFilter === 'ending_today'
           ? 'ending_today'
-          : endedTodayOnly
-            ? 'ended_today'
-            : promoReasonFilter === 'price_changed'
-              ? 'price_changed'
-              : promoReasonFilter === 'new_promo'
-                ? 'new_promo'
-                : promoStatusFilter === 'Active' && promoReasonFilter === 'all'
-                  ? 'active'
-                  : promoStatusFilter === 'Ended' && !endedTodayOnly && promoReasonFilter === 'all'
-                    ? 'ended_all'
-                    : promoStatusFilter === 'all' && promoReasonFilter === 'all'
-                      ? 'all'
-                      : 'custom';
+          : promoAlertDateFilter === 'ended_past_7_days'
+            ? 'ended_past_7_days'
+            : promoAlertDateFilter === 'reduced_to_clear'
+              ? 'reduced_to_clear'
+              : endedTodayOnly
+                ? 'ended_today'
+                : promoReasonFilter === 'price_changed'
+                  ? 'price_changed'
+                  : promoReasonFilter === 'new_promo'
+                    ? 'new_promo'
+                    : promoStatusFilter === 'Active' && promoReasonFilter === 'all'
+                      ? 'active'
+                      : promoStatusFilter === 'Ended' && !endedTodayOnly && promoReasonFilter === 'all'
+                        ? 'ended_all'
+                        : promoStatusFilter === 'all' && promoReasonFilter === 'all'
+                          ? 'all'
+                          : 'custom';
 
     const selectQuickPromoType = (
       kind:
@@ -3947,6 +4137,8 @@ export function StockReportsPanel({
         | 'active'
         | 'starting_today'
         | 'ending_today'
+        | 'ended_past_7_days'
+        | 'reduced_to_clear'
         | 'price_changed'
         | 'new_promo'
         | 'ended_today'
@@ -3973,6 +4165,28 @@ export function StockReportsPanel({
         setPromoStatusFilter('all');
         setPromoReasonFilter('all');
         setPromoAlertDateFilter('ending_today');
+        return;
+      }
+      if (kind === 'ended_past_7_days') {
+        setPromoFromDate('');
+        setPromoToDate('');
+        setEndedFromDate('');
+        setEndedToDate('');
+        setEndedTodayOnly(false);
+        setPromoStatusFilter('all');
+        setPromoReasonFilter('all');
+        setPromoAlertDateFilter('ended_past_7_days');
+        return;
+      }
+      if (kind === 'reduced_to_clear') {
+        setPromoFromDate('');
+        setPromoToDate('');
+        setEndedFromDate('');
+        setEndedToDate('');
+        setEndedTodayOnly(false);
+        setPromoStatusFilter('all');
+        setPromoReasonFilter('all');
+        setPromoAlertDateFilter('reduced_to_clear');
         return;
       }
       setPromoAlertDateFilter('none');
@@ -4083,7 +4297,18 @@ export function StockReportsPanel({
                 [
                   {id: 'all', label: 'All Promos'},
                   {id: 'starting_today', label: `Starting Today (${promoDateAlerts.startingCount})`},
-                  {id: 'ending_today', label: `Ending Today (${promoDateAlerts.endingCount})`},
+                  {
+                    id: 'ending_today',
+                    label: `Ending/Ended (3d) (${promoDateAlerts.endingCount})`,
+                  },
+                  {
+                    id: 'ended_past_7_days',
+                    label: `Ended Past 7 Days (${promoDateAlerts.endedPast7DaysCount})`,
+                  },
+                  {
+                    id: 'reduced_to_clear',
+                    label: `Reduced to Clear (${promoDateAlerts.reducedToClearCount})`,
+                  },
                   {id: 'active', label: 'Active Now'},
                   {id: 'price_changed', label: 'Promo Price Changed'},
                   {id: 'new_promo', label: 'New Promos'},
@@ -4093,7 +4318,11 @@ export function StockReportsPanel({
               ).map((opt) => {
                 const isActive = activeQuickType === opt.id;
                 const isEndedBtn =
-                  opt.id === 'ended_today' || opt.id === 'ended_all' || opt.id === 'ending_today';
+                  opt.id === 'ended_today' ||
+                  opt.id === 'ended_all' ||
+                  opt.id === 'ending_today' ||
+                  opt.id === 'ended_past_7_days';
+                const isRtcBtn = opt.id === 'reduced_to_clear';
                 return (
                   <button
                     key={opt.id}
@@ -4103,7 +4332,9 @@ export function StockReportsPanel({
                       isActive
                         ? isEndedBtn
                           ? 'bg-[#C8161D] text-white shadow-xs'
-                          : 'bg-[#0B1220] text-white shadow-xs'
+                          : isRtcBtn
+                            ? 'bg-amber-600 text-white shadow-xs'
+                            : 'theme-accent-btn shadow-xs'
                         : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
                     }`}
                   >
@@ -5873,7 +6104,10 @@ export function StockReportsPanel({
         </section>
       )}
 
-      {!promoAlertsDismissed && promoDateAlerts.totalCount > 0 && (
+      {!promoAlertsDismissed &&
+        (promoDateAlerts.totalCount > 0 ||
+          promoDateAlerts.endedPast7DaysCount > 0 ||
+          promoDateAlerts.reducedToClearCount > 0) && (
         <section
           role="alert"
           aria-live="polite"
@@ -5881,10 +6115,10 @@ export function StockReportsPanel({
         >
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
-              <Bell className="mt-0.5 h-4 w-4 shrink-0 text-[#C8161D]" />
+              <Bell className="mt-0.5 h-4 w-4 shrink-0 text-[var(--theme-accent)]" />
               <div className="min-w-0 flex-1 space-y-2">
                 <p className="text-xs font-extrabold text-slate-900">
-                  Promo Date Alerts — {today}
+                  Promo &amp; Clearance Alerts — {today}
                 </p>
 
                 {promoDateAlerts.startingCount > 0 && (
@@ -5929,7 +6163,7 @@ export function StockReportsPanel({
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-white/90 px-3 py-2">
                     <div className="min-w-0 text-xs text-slate-800">
                       <span className="font-extrabold text-[#C8161D]">
-                        Ending Today ({promoDateAlerts.endingCount}):
+                        Ending / Ended (3-Day Alert · {promoDateAlerts.endingCount}):
                       </span>{' '}
                       <span className="text-slate-600">
                         {promoDateAlerts.endingToday
@@ -5958,7 +6192,79 @@ export function StockReportsPanel({
                       }}
                       className="rounded-lg bg-[#C8161D] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#a91117] whitespace-nowrap shrink-0"
                     >
-                      View Ending
+                      View 3-Day Alert
+                    </button>
+                  </div>
+                )}
+
+                {promoDateAlerts.endedPast7DaysCount > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-white/90 px-3 py-2">
+                    <div className="min-w-0 text-xs text-slate-800">
+                      <span className="font-extrabold text-rose-700">
+                        Ended in Past 7 Days ({promoDateAlerts.endedPast7DaysCount}):
+                      </span>{' '}
+                      <span className="text-slate-600">
+                        Full 7-day ended promotion history ready for review or export.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('promo');
+                        setPromoViewMode('history');
+                        setHistoryDateFilter('');
+                        setPromoFromDate('');
+                        setPromoToDate('');
+                        setEndedFromDate('');
+                        setEndedToDate('');
+                        setEndedTodayOnly(false);
+                        setPromoStatusFilter('all');
+                        setPromoReasonFilter('all');
+                        setPromoAlertDateFilter('ended_past_7_days');
+                      }}
+                      className="rounded-lg bg-rose-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-800 whitespace-nowrap shrink-0"
+                    >
+                      Past 7 Days
+                    </button>
+                  </div>
+                )}
+
+                {promoDateAlerts.reducedToClearCount > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-white/95 px-3 py-2">
+                    <div className="min-w-0 text-xs text-slate-800">
+                      <span className="font-extrabold text-amber-800">
+                        Reduced to Clear ({promoDateAlerts.reducedToClearCount}):
+                      </span>{' '}
+                      <span className="text-slate-700">
+                        {(() => {
+                          const first = promoDateAlerts.reducedToClear[0];
+                          const info = getReductionResumeInfo({
+                            promoEndDate: first?.promoEndDate,
+                            normalPrice: first?.normalPrice,
+                            todayStr: today,
+                          });
+                          return `${first?.itemName} — ${info.message}`;
+                        })()}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('promo');
+                        setPromoViewMode('history');
+                        setHistoryDateFilter('');
+                        setPromoFromDate('');
+                        setPromoToDate('');
+                        setEndedFromDate('');
+                        setEndedToDate('');
+                        setEndedTodayOnly(false);
+                        setPromoStatusFilter('all');
+                        setPromoReasonFilter('all');
+                        setPromoAlertDateFilter('reduced_to_clear');
+                      }}
+                      className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700 whitespace-nowrap shrink-0"
+                    >
+                      View Reduced
                     </button>
                   </div>
                 )}
@@ -5976,6 +6282,181 @@ export function StockReportsPanel({
           </div>
         </section>
       )}
+
+      {/* Interactive Next-Filter Guide & Main Department Grouping Bar */}
+      <section className="rounded-2xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-extrabold tracking-wide text-[var(--theme-accent-ink)] uppercase">
+              Guided Filter Suggestion
+            </p>
+            <p className="mt-0.5 text-xs font-semibold text-slate-800">
+              {activeCategory === 'promo'
+                ? promoAlertDateFilter === 'none' &&
+                  promoStatusFilter === 'all' &&
+                  promoReasonFilter === 'all' &&
+                  !endedTodayOnly
+                  ? 'Next step: Choose a promo filter such as Ended Past 7 Days, Ending/Ended (3d), or Reduced to Clear.'
+                  : compareDepts.length === 0
+                    ? 'Next step: Narrow by Main Department (for example SUPERMARKET) to group matching items.'
+                    : 'Ready: Export grouped results below or pick a specific Department Area.'
+                : activeCategory === 'expiry'
+                  ? expiryPreset === 'all'
+                    ? 'Next step: Select an urgency window (Expired, 7 Days, or 30 Days) to focus your expiry report.'
+                    : selectedDepartments.length === 0
+                      ? 'Next step: Filter by Main Department (e.g. SUPERMARKET) to assign follow-up.'
+                      : 'Ready: Group by Main Department and export PDF or Excel.'
+                  : activeCategory === 'receipts'
+                    ? !receivedFrom && !receivedTo
+                      ? 'Next step: Pick a receipt date range or filter by Main Department.'
+                      : selectedDepartments.length === 0
+                        ? 'Next step: Choose a Main Department (e.g. SUPERMARKET) to organize deliveries.'
+                        : 'Ready: Download your grouped Stock Receipt report.'
+                    : !priceFromDate && !priceToDate && priceChangeFilter === 'all'
+                      ? 'Next step: Choose Price Increases, Price Reductions, or a date range.'
+                      : compareDepts.length === 0
+                        ? 'Next step: Filter by Main Department (e.g. SUPERMARKET).'
+                        : 'Ready: Export your grouped Price Change report.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setGroupByMainDept((prev) => !prev)}
+            className={`rounded-lg px-3 py-1.5 text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+              groupByMainDept
+                ? 'theme-accent-btn'
+                : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            {groupByMainDept ? 'Grouped by Main Dept: ON' : 'Group by Main Dept: OFF'}
+          </button>
+        </div>
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          {activeCategory === 'promo' &&
+            promoAlertDateFilter === 'none' &&
+            promoStatusFilter === 'all' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPromoViewMode('history');
+                    setPromoAlertDateFilter('ended_past_7_days');
+                    setExpandedSection('promo');
+                  }}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-slate-100"
+                >
+                  Ended Past 7 Days ({promoDateAlerts.endedPast7DaysCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPromoViewMode('history');
+                    setPromoAlertDateFilter('reduced_to_clear');
+                    setExpandedSection('promo');
+                  }}
+                  className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-bold text-amber-800 hover:bg-amber-50"
+                >
+                  Reduced to Clear ({promoDateAlerts.reducedToClearCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPromoViewMode('history');
+                    setPromoAlertDateFilter('ending_today');
+                    setExpandedSection('promo');
+                  }}
+                  className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-bold text-[#C8161D] hover:bg-red-50"
+                >
+                  Ending/Ended 3d ({promoDateAlerts.endingCount})
+                </button>
+              </>
+            )}
+          {activeCategory === 'expiry' && expiryPreset === 'all' && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  applyExpiryPreset('expired');
+                  setExpandedSection('expiry');
+                }}
+                className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-bold text-[#C8161D] hover:bg-red-50"
+              >
+                Expired Only
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  applyExpiryPreset('7days');
+                  setExpandedSection('expiry');
+                }}
+                className="rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-[11px] font-bold text-amber-800 hover:bg-amber-50"
+              >
+                Expiring in 7 Days
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  applyExpiryPreset('30days');
+                  setExpandedSection('expiry');
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-slate-100"
+              >
+                Expiring in 30 Days
+              </button>
+            </>
+          )}
+          {(activeCategory === 'promo' || activeCategory === 'price') &&
+            compareDepts.length === 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCompareDepts(['SUPERMARKET']);
+                  setExpandedSection(activeCategory);
+                }}
+                className="rounded-lg border border-[var(--theme-accent-border)] bg-white px-2.5 py-1 text-[11px] font-bold text-[var(--theme-accent-ink)] hover:bg-slate-50"
+              >
+                + SUPERMARKET
+              </button>
+            )}
+          {(activeCategory === 'receipts' || activeCategory === 'expiry') &&
+            selectedDepartments.length === 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedDepartments(['SUPERMARKET']);
+                  setExpandedSection(activeCategory);
+                }}
+                className="rounded-lg border border-[var(--theme-accent-border)] bg-white px-2.5 py-1 text-[11px] font-bold text-[var(--theme-accent-ink)] hover:bg-slate-50"
+              >
+                + SUPERMARKET
+              </button>
+            )}
+          {activeCategory === 'price' && priceChangeFilter === 'all' && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setPriceChangeFilter('increase');
+                  setExpandedSection('price');
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-slate-100"
+              >
+                Price Increases
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPriceChangeFilter('reduction');
+                  setExpandedSection('price');
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-slate-100"
+              >
+                Price Reductions
+              </button>
+            </>
+          )}
+        </div>
+      </section>
 
       {/* 1. Stock Receipt Report -> Filters
           2. Expiry Report        -> Filters

@@ -54,6 +54,7 @@ import {
   normalizeItemCodeNumber,
 } from '../utils/itemCode.ts';
 import {
+  computeExactPercent,
   computePromoLifecycleStatus,
   evaluatePromoHistoryRetention,
   getMonitorDateString,
@@ -168,11 +169,18 @@ interface AuthedFetchOptions extends RequestInit {
 async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promise<Response> {
   const {skipUnauthorizedRedirect = false, ...fetchInit} = init;
   const tokenUsed = authTokenGetter() || readFallbackAuthToken();
+  const isCatalogFootprintFree =
+    input.includes('/api/catalog/lookup') ||
+    input.includes('/api/catalog/daily-sync') ||
+    input.includes('/api/catalog/sync-') ||
+    input.includes('/api/catalog/data');
   const headers = new Headers(fetchInit.headers);
   if (tokenUsed) {
     headers.set('Authorization', `Bearer ${tokenUsed}`);
   }
-  headers.set('X-Device-Id', getOrCreateClientDeviceId());
+  if (!isCatalogFootprintFree) {
+    headers.set('X-Device-Id', getOrCreateClientDeviceId());
+  }
 
   const response = await fetch(apiUrl(input), {
     credentials: 'include',
@@ -182,9 +190,10 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
 
   if (response.status === 401) {
     try {
-      const refreshHeaders = new Headers({
-        'X-Device-Id': getOrCreateClientDeviceId(),
-      });
+      const refreshHeaders = new Headers();
+      if (!isCatalogFootprintFree) {
+        refreshHeaders.set('X-Device-Id', getOrCreateClientDeviceId());
+      }
       if (tokenUsed) {
         refreshHeaders.set('Authorization', `Bearer ${tokenUsed}`);
       }
@@ -202,7 +211,9 @@ async function authedFetch(input: string, init: AuthedFetchOptions = {}): Promis
           tokenRefreshedHandler?.(sessionBody.token, sessionBody.user);
           const retryHeaders = new Headers(fetchInit.headers);
           retryHeaders.set('Authorization', `Bearer ${sessionBody.token}`);
-          retryHeaders.set('X-Device-Id', getOrCreateClientDeviceId());
+          if (!isCatalogFootprintFree) {
+            retryHeaders.set('X-Device-Id', getOrCreateClientDeviceId());
+          }
           return fetch(apiUrl(input), {
             credentials: 'include',
             ...fetchInit,
@@ -2118,7 +2129,15 @@ export async function runDailyDatabaseSync(
         const statusData = (await statusRes.json()) as SyncStatusResponse;
         upstreamReachable = statusData.upstreamReachable;
 
-        if (statusData.version && statusData.version !== currentSeedVersion && authTokenGetter()) {
+        const preKeysTx = db.transaction(STORE_ITEMS, 'readonly');
+        const preLocalKeys = (await idbRequest(
+          preKeysTx.objectStore(STORE_ITEMS).getAllKeys(),
+        )) as string[];
+        const serverHasMoreItems =
+          typeof statusData.count === 'number' && statusData.count > preLocalKeys.length;
+        const versionChanged = Boolean(statusData.version && statusData.version !== currentSeedVersion);
+
+        if ((versionChanged || serverHasMoreItems || force) && authTokenGetter()) {
           const catalogRes = await authedFetch('/api/catalog/data', {
             skipUnauthorizedRedirect: true,
           });
@@ -4606,10 +4625,7 @@ export async function triggerServerDailySyncWithResult(options?: {
 
       const emitChunkProgress = () => {
         const processedCount = Math.min(totalCount, checkedCount);
-        const percent =
-          totalCount > 0
-            ? Math.min(99, Math.round((processedCount / totalCount) * 100))
-            : 100;
+        const percent = computeExactPercent(processedCount, totalCount);
         const progressStatus = normalizeDailySyncStatusResponse({
           ...initialData,
           running: true,

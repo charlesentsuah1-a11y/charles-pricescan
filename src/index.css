@@ -7,33 +7,144 @@
 }
 
 :root {
-  --theme-header-bg: #C8161D;
+  --theme-header-bg: linear-gradient(120deg, #0A2463 0%, #1E40AF 60%, #0369A1 100%);
+  --theme-header-solid: #0A2463;
   --theme-header-ink: #FFFFFF;
-  --theme-accent: #C8161D;
+  --theme-accent: #1D4ED8;
+  --theme-accent-hover: #1E40AF;
+  --theme-accent-soft: #EFF6FF;
+  --theme-accent-border: #BFDBFE;
+  --theme-accent-ink: #1E3A8A;
   --theme-surface: #FFFFFF;
-  --theme-workspace: #F6F7F9;
-  --theme-ink: #0B1220;
-  --theme-tile-1-bg: #C8161D;
-  --theme-tile-1-hover: #B21319;
-  --theme-tile-1-border: #9E1117;
+  --theme-surface-alt: #F0F7FF;
+  --theme-workspace: #E8F2FC;
+  --theme-border: #C8DCF5;
+  --theme-ink: #0A192F;
+  --theme-ink-muted: #3B5678;
+  --theme-tile-1-bg: #0A2463;
+  --theme-tile-1-hover: #0F3080;
+  --theme-tile-1-border: #081B4B;
   --theme-tile-1-ink: #FFFFFF;
-  --theme-tile-1-muted: #FEE2E2;
-  --theme-tile-1-btn-ink: #C8161D;
-  --theme-tile-2-bg: #F5C400;
-  --theme-tile-2-hover: #E8B800;
-  --theme-tile-2-border: #C99A00;
-  --theme-tile-2-footer: #FFEC99;
-  --theme-tile-2-ink: #2E1600;
-  --theme-tile-2-muted: #5C2B04;
-  --theme-tile-2-badge-bg: #78350F;
-  --theme-tile-3-bg: #006B3F;
-  --theme-tile-3-hover: #005C36;
+  --theme-tile-1-muted: #DBEAFE;
+  --theme-tile-1-btn-ink: #0A2463;
+  --theme-tile-2-bg: #38BDF8;
+  --theme-tile-2-hover: #0EA5E9;
+  --theme-tile-2-border: #0284C7;
+  --theme-tile-2-footer: #BAE6FD;
+  --theme-tile-2-ink: #062038;
+  --theme-tile-2-muted: #0C4A6E;
+  --theme-tile-2-badge-bg: #0369A1;
+  --theme-tile-3-bg: #1D4ED8;
+  --theme-tile-3-hover: #1E40AF;
   --theme-tile-3-ink: #FFFFFF;
-  --theme-tile-3-muted: #D1FAE5;
-  --theme-tile-3-accent: #FCD116;
+  --theme-tile-3-muted: #E0F2FE;
+  --theme-tile-3-accent: #7DD3FC;
+  --theme-meta-color: #0A2463;
   --app-font-family: "DM Sans", system-ui, -apple-system, sans-serif;
   --app-text-scale: 1;
   --app-font-size: calc(1rem * var(--app-text-scale, 1));
+}
+
+.theme-header-surface {
+  background: var(--theme-header-bg);
+  color: var(--theme-header-ink);
+}
+
+.theme-accent-btn {
+  background-color: var(--theme-accent);
+  color: #FFFFFF;
+}
+
+.theme-accent-btn:hover {
+  background-color: var(--theme-accent-hover);
+}
+
+[data-app-theme="black"] .theme-accent-btn {
+  background-color: #F4F4F5;
+  color: #09090B;
+}
+
+[data-app-theme="black"] .theme-accent-btn:hover {
+  background-color: #FFFFFF;
+}
+
+/* Comprehensive app-wide theme propagation across cards, panels, modals, inputs & controls */
+html[data-app-theme] body {
+  background-color: var(--theme-workspace);
+  color: var(--theme-ink);
+}
+
+html[data-theme-mode="light"] main section,
+html[data-theme-mode="light"] main article {
+  border-color: var(--theme-border);
+}
+
+html[data-theme-mode="dark"] main section,
+html[data-theme-mode="dark"] main article,
+html[data-theme-mode="dark"] .bg-white,
+html[data-theme-mode="dark"] .bg-slate-50,
+html[data-theme-mode="dark"] .bg-slate-50\/70,
+html[data-theme-mode="dark"] .bg-slate-100 {
+  background-color: var(--theme-surface);
+  color: var(--theme-ink);
+  border-color: var(--theme-border);
+}
+
+html[data-theme-mode="dark"] .bg-slate-50,
+html[data-theme-mode="dark"] .bg-slate-50\/70,
+html[data-theme-mode="dark"] .bg-slate-100,
+html[data-theme-mode="dark"] .bg-slate-200\/70 {
+  background-color: var(--theme-surface-alt);
+}
+
+html[data-theme-mode="dark"] .text-slate-900,
+html[data-theme-mode="dark"] .text-slate-800,
+html[data-theme-mode="dark"] .text-\[\#0B1220\] {
+  color: var(--theme-ink);
+}
+
+html[data-theme-mode="dark"] .text-slate-700,
+html[data-theme-mode="dark"] .text-slate-600,
+html[data-theme-mode="dark"] .text-slate-500 {
+  color: var(--theme-ink-muted);
+}
+
+html[data-theme-mode="dark"] .border-slate-100,
+html[data-theme-mode="dark"] .border-slate-200,
+html[data-theme-mode="dark"] .border-slate-300,
+html[data-theme-mode="dark"] .divide-slate-100 > :not(:last-child) {
+  border-color: var(--theme-border);
+}
+
+html[data-theme-mode="dark"] input,
+html[data-theme-mode="dark"] select,
+html[data-theme-mode="dark"] textarea {
+  background-color: var(--theme-surface-alt);
+  color: var(--theme-ink);
+  border-color: var(--theme-border);
+}
+
+html[data-theme-mode="dark"] input::placeholder,
+html[data-theme-mode="dark"] textarea::placeholder {
+  color: var(--theme-ink-muted);
+}
+
+html[data-theme-mode="dark"] .hover\:bg-slate-50:hover,
+html[data-theme-mode="dark"] .hover\:bg-slate-100:hover {
+  background-color: #26262E;
+}
+
+/* Sync brand-colored header controls and soft badges across every light theme */
+html[data-theme-mode="light"] .bg-\[\#F6F7F9\] {
+  background-color: var(--theme-workspace);
+}
+
+html[data-theme-mode="light"] .bg-\[\#FFF5F5\] {
+  background-color: var(--theme-accent-soft);
+}
+
+html[data-theme-mode="light"] .focus\:border-\[\#C8161D\]:focus {
+  border-color: var(--theme-accent);
 }
 
 @layer base {

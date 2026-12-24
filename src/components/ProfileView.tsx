@@ -571,9 +571,9 @@ export function ProfileView({
             <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <p className="text-xs font-extrabold text-slate-500 uppercase">Color Theme</p>
+                  <p className="text-xs font-extrabold text-slate-500 uppercase">Color Theme (9 Palettes)</p>
                   <p className="mt-0.5 text-xs font-medium text-slate-600">
-                    Pick a harmonious palette for the header and landing operation panels
+                    Colors every area of Demaadi — header, cards, scanner, reports, and guide
                   </p>
                 </div>
                 {themeId !== DEFAULT_APP_THEME_ID && (
@@ -598,25 +598,25 @@ export function ProfileView({
                       aria-pressed={isSelected}
                       className={`flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${
                         isSelected
-                          ? 'border-slate-900 bg-white ring-1 ring-slate-900/20'
-                          : 'border-slate-200 bg-white hover:border-slate-400'
+                          ? 'border-[var(--theme-ink)] bg-[var(--theme-surface)] ring-1 ring-[var(--theme-ink)]/25'
+                          : 'border-[var(--theme-border)] bg-[var(--theme-surface)] hover:border-[var(--theme-accent)]'
                       }`}
                     >
-                      <span className="flex shrink-0 overflow-hidden rounded-lg border border-black/10">
+                      <span className="flex shrink-0 overflow-hidden rounded-lg border border-black/15">
                         {theme.swatches.map((hex) => (
-                          <span key={hex} className="h-7 w-3.5" style={{backgroundColor: hex}} />
+                          <span key={hex} className="h-7 w-2.5" style={{backgroundColor: hex}} />
                         ))}
                       </span>
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-xs font-extrabold text-slate-900">
+                        <span className="block truncate text-xs font-extrabold text-[var(--theme-ink)]">
                           {theme.name}
                         </span>
-                        <span className="block truncate text-[11px] font-medium text-slate-500">
+                        <span className="block truncate text-[11px] font-medium text-[var(--theme-ink-muted)]">
                           {theme.tagline}
                         </span>
                       </span>
                       {isSelected && (
-                        <CheckCircle2 className="h-4 w-4 shrink-0 text-slate-900" />
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--theme-ink)]" />
                       )}
                     </button>
                   );

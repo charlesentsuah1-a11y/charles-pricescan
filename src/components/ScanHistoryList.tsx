@@ -23,6 +23,7 @@ import {
   uploadExpiryRegisterCsv,
 } from '../db/catalogDb.ts';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
+import {computeExactPercent, formatExactPercent} from '../utils/pricePromoMonitor.ts';
 import type {
   CatalogItem,
   DailySyncStatusResponse,
@@ -411,15 +412,13 @@ export function ScanHistoryList({
               const isActive = Boolean(dailySyncStatus?.running || isSyncing);
               const totalCount = live?.totalCount ?? (dailySyncStatus?.scannedCount ?? dailySyncStatus?.checkedCount ?? 0);
               const processedCount = live?.processedCount ?? (dailySyncStatus?.checkedCount ?? 0);
-              const pct = live
-                ? Math.min(100, Math.max(0, live.percent))
-                : dailySyncStatus?.lastSyncAt && processedCount > 0
-                  ? 100
-                  : 0;
+              const pct = computeExactPercent(processedCount, totalCount);
+              const pctLabel =
+                totalCount > 0 ? formatExactPercent(processedCount, totalCount) : '0%';
               const syncedToday = Boolean(dailySyncStatus?.syncedToday);
               const triggerLabel =
                 dailySyncStatus?.lastTriggerSource === 'manual'
-                  ? `Manual${dailySyncStatus.lastTriggerBy ? ` (${dailySyncStatus.lastTriggerBy})` : ''}`
+                  ? 'Manual'
                   : dailySyncStatus?.lastTriggerSource === 'scheduled'
                     ? 'Auto 00:00 GMT'
                     : null;
@@ -427,12 +426,12 @@ export function ScanHistoryList({
                 ? live?.phase === 'loading'
                   ? 'Preparing catalog items…'
                   : live?.phase === 'saving'
-                    ? 'Saving verified updates…'
+                    ? `Saving verified updates… (${pctLabel})`
                     : live?.phase === 'scanning' && live.totalCount > 0
-                      ? `Scanning ${live.processedCount.toLocaleString()} / ${live.totalCount.toLocaleString()} (${pct}%)`
+                      ? `Scanning ${live.processedCount.toLocaleString()} / ${live.totalCount.toLocaleString()} (${pctLabel})`
                       : 'Running now…'
                 : syncedToday
-                  ? 'Done today (GMT)'
+                  ? `Done today (GMT · ${pctLabel})`
                   : dailySyncStatus?.schedulerActive
                     ? 'Due after 00:00 GMT'
                     : 'Once daily after 00:00 GMT';
@@ -516,11 +515,6 @@ export function ScanHistoryList({
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      {isActive && live?.currentItemCode && (
-                        <span className="font-mono text-[11px] font-semibold text-[#0B63B8] tabular-nums">
-                          #{live.currentItemCode}
-                        </span>
-                      )}
                       {dailySyncStatus?.nextScheduledSyncAt && (
                         <span className="font-mono text-[11px] text-slate-500 tabular-nums">
                           Next: {formatGmtDateTime(dailySyncStatus.nextScheduledSyncAt)}
@@ -573,7 +567,9 @@ export function ScanHistoryList({
                               : 'Waiting for first daily sync'}
                       </span>
                       <span className="font-mono font-bold text-slate-800 tabular-nums">
-                        {isActive && (!live || live.phase === 'loading') && totalCount === 0 ? '…' : `${pct}%`}
+                        {isActive && (!live || live.phase === 'loading') && totalCount === 0
+                          ? '…'
+                          : pctLabel}
                       </span>
                     </div>
                     <div

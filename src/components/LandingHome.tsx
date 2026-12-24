@@ -39,7 +39,7 @@ export function LandingHome({
   isOnline,
   connectionIssue,
   textScale = 1,
-  themeId = 'heritage',
+  themeId = 'blue',
   onThemeChange,
   receiptsCount,
   expiryRegisterCount = 0,
@@ -130,9 +130,9 @@ export function LandingHome({
           </div>
         </div>
 
-        {/* Inline System-Generated Theme Picker */}
+        {/* Inline System-Generated Theme Picker (9 Themes) */}
         {showThemePicker && onThemeChange && (
-          <div className="mt-2.5 grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-2 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="mt-2.5 grid grid-cols-2 gap-1.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-alt)] p-2 sm:grid-cols-3 lg:grid-cols-5">
             {APP_THEMES.map((theme) => {
               const isSelected = theme.id === themeId;
               return (
@@ -144,21 +144,21 @@ export function LandingHome({
                     setShowThemePicker(false);
                   }}
                   aria-pressed={isSelected}
-                  className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors ${
+                  className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left transition-colors ${
                     isSelected
-                      ? 'border-slate-900 bg-white ring-1 ring-slate-900/20'
-                      : 'border-slate-200 bg-white hover:border-slate-400'
+                      ? 'border-[var(--theme-ink)] bg-[var(--theme-surface)] ring-1 ring-[var(--theme-ink)]/25'
+                      : 'border-[var(--theme-border)] bg-[var(--theme-surface)] hover:border-[var(--theme-accent)]'
                   }`}
                 >
-                  <span className="flex shrink-0 overflow-hidden rounded-md border border-black/10">
+                  <span className="flex shrink-0 overflow-hidden rounded-md border border-black/15">
                     {theme.swatches.map((hex) => (
-                      <span key={hex} className="h-5 w-2.5" style={{backgroundColor: hex}} />
+                      <span key={hex} className="h-5 w-2" style={{backgroundColor: hex}} />
                     ))}
                   </span>
-                  <span className="min-w-0 flex-1 truncate text-[11px] font-bold text-slate-900">
+                  <span className="min-w-0 flex-1 truncate text-[11px] font-bold text-[var(--theme-ink)]">
                     {theme.name}
                   </span>
-                  {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-slate-900" />}
+                  {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--theme-ink)]" />}
                 </button>
               );
             })}

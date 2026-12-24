@@ -1,11 +1,15 @@
 import {type FormEvent, useEffect, useState} from 'react';
-import {Barcode, Check, Plus, RotateCcw, Search, WifiOff, X} from 'lucide-react';
+import {AlertTriangle, Barcode, Check, Plus, RotateCcw, Search, WifiOff, X} from 'lucide-react';
 import {
   getDemaadiItemAreaInfo,
   loadDemaadiItemAreaIndex,
 } from '../constants/csvDepartments.ts';
 import {searchLocalItems} from '../db/catalogDb.ts';
 import type {CatalogItem, LookupResponse} from '../types/catalog.ts';
+import {
+  getReductionResumeInfo,
+  isReducedToClearItem,
+} from '../utils/pricePromoMonitor.ts';
 import {scaledClampStyle} from '../utils/textScale.ts';
 
 interface PriceDisplayCardProps {
@@ -214,6 +218,23 @@ export function PriceDisplayCard({
 
   const displayedShopMetric = item ? item.shop || '0' : '—';
   const displayedWarehouse = item ? item.wh || '0' : '—';
+  const showReducedToClearAlert = Boolean(
+    item &&
+      isReducedToClearItem({
+        itemName: item.itemName,
+        department: item.department,
+        type: item.type,
+        category: item.category,
+        sellingPrice: item.sellingPrice,
+        promoPrice: item.promoPrice,
+      }),
+  );
+  const reductionResumeInfo = showReducedToClearAlert && item
+    ? getReductionResumeInfo({
+        promoEndDate: item.promoEndDate,
+        normalPrice: item.sellingPrice,
+      })
+    : null;
 
   const allBarcodes: string[] = [];
   if (item) {
@@ -308,7 +329,7 @@ export function PriceDisplayCard({
       <section className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] px-3 py-1.5 sm:px-4 sm:py-3.5">
         <div className="flex items-start justify-between gap-2">
           <span
-            style={scaledClampStyle(0.78, 2.4, 1.2, textScale, 1.2)}
+            style={scaledClampStyle(0.78 * 0.75, 2.4 * 0.75, 1.2 * 0.75, textScale, 1.2)}
             className="shrink-0 font-extrabold tracking-wider text-[#0B63B8] uppercase"
           >
             Item Description
@@ -329,7 +350,7 @@ export function PriceDisplayCard({
               className={`font-display font-extrabold tracking-tight uppercase ${
                 textScale > 1.25 ? 'break-words' : 'line-clamp-2'
               } ${isLoading ? 'text-slate-600' : 'text-[#0B1220]'}`}
-              style={scaledClampStyle(1.3, 4.3, 2, textScale, 1.15)}
+              style={scaledClampStyle(1.3 * 1.25, 4.3 * 1.25, 2 * 1.25, textScale, 1.15)}
             >
               {descriptionTitle}
             </h2>
@@ -358,7 +379,7 @@ export function PriceDisplayCard({
         <div className="grid grid-cols-2 gap-3">
           <div className="min-w-0">
             <p
-              style={scaledClampStyle(0.78, 2.4, 1.2, textScale, 1.2)}
+              style={scaledClampStyle(0.78 * 0.75, 2.4 * 0.75, 1.2 * 0.75, textScale, 1.2)}
               className="font-extrabold tracking-wider text-[#8C4A0B] uppercase"
             >
               Item Code
@@ -367,7 +388,7 @@ export function PriceDisplayCard({
               className={`mt-0.5 font-mono font-bold tracking-wider text-[#7A3B08] sm:mt-1 ${
                 textScale > 1.25 ? 'break-all' : 'truncate'
               }`}
-              style={scaledClampStyle(1.28, 4.1, 2.24, textScale, 1.14)}
+              style={scaledClampStyle(1.28 * 1.25, 4.1 * 1.25, 2.24 * 1.25, textScale, 1.14)}
             >
               {displayedCode}
             </p>
@@ -377,7 +398,7 @@ export function PriceDisplayCard({
             <div className="flex flex-wrap items-center justify-between gap-1">
               <div className="flex min-w-0 flex-wrap items-center gap-1">
                 <p
-                  style={scaledClampStyle(0.78, 2.4, 1.2, textScale, 1.2)}
+                  style={scaledClampStyle(0.78 * 0.75, 2.4 * 0.75, 1.2 * 0.75, textScale, 1.2)}
                   className="font-extrabold tracking-wider text-[#8C4A0B] uppercase"
                 >
                   Barcode
@@ -409,7 +430,7 @@ export function PriceDisplayCard({
               className={`mt-0.5 font-mono font-bold tracking-wider sm:mt-1 ${
                 textScale > 1.25 ? 'break-all' : 'truncate'
               } ${primaryBarcode ? 'text-[#7A3B08]' : 'text-[#8C4A0B]/70'}`}
-              style={scaledClampStyle(1.22, 3.9, 2.12, textScale, 1.14)}
+              style={scaledClampStyle(1.22 * 1.25, 3.9 * 1.25, 2.12 * 1.25, textScale, 1.14)}
               title={allBarcodes.join(', ') || displayedBarcode}
             >
               {displayedBarcode}
@@ -597,12 +618,29 @@ export function PriceDisplayCard({
         )}
       </section>
 
+      {showReducedToClearAlert && reductionResumeInfo && (
+        <section
+          role="alert"
+          className={`flex items-start gap-2 rounded-2xl border px-3 py-2 text-xs font-bold sm:px-4 ${
+            reductionResumeInfo.isEndingSoon
+              ? 'border-[#C8161D]/40 bg-[#FFF1F2] text-[#9F1239]'
+              : 'border-amber-300 bg-amber-50 text-amber-950'
+          }`}
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="min-w-0">
+            <p className="font-extrabold">Reduced to Clear</p>
+            <p className="font-semibold opacity-95">{reductionResumeInfo.message}</p>
+          </div>
+        </section>
+      )}
+
       {/* 3. 2x2 METRICS GRID: Price, Promo Price, Shop Stock Qty, Warehouse Stock Qty */}
       <div className="grid grid-cols-2 gap-1.5 sm:gap-3">
         {/* Price */}
         <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
           <p
-            style={scaledClampStyle(0.84, 2.6, 1.3, textScale, 1.2)}
+            style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
             className="truncate font-bold text-[#2E5BFF]"
           >
             Price
@@ -611,7 +649,7 @@ export function PriceDisplayCard({
             className={`font-mono font-bold tracking-tight text-[#0B1220] ${
               textScale > 1.25 ? 'break-all' : 'truncate'
             }`}
-            style={scaledClampStyle(1.4, 4.7, 2.36, textScale, 1.12)}
+            style={scaledClampStyle(1.4 * 1.25, 4.7 * 1.25, 2.36 * 1.25, textScale, 1.12)}
           >
             {displayedPrice}
           </p>
@@ -620,7 +658,7 @@ export function PriceDisplayCard({
         {/* Promo Price */}
         <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#A2E3BB] bg-[#EEFAF2] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
           <p
-            style={scaledClampStyle(0.84, 2.6, 1.3, textScale, 1.2)}
+            style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
             className="truncate font-bold text-[#0F8A4B]"
           >
             Promo Price
@@ -629,7 +667,7 @@ export function PriceDisplayCard({
             className={`font-mono font-bold tracking-tight text-[#0A8748] ${
               textScale > 1.25 ? 'break-all' : 'truncate'
             }`}
-            style={scaledClampStyle(1.4, 4.7, 2.36, textScale, 1.12)}
+            style={scaledClampStyle(1.4 * 1.25, 4.7 * 1.25, 2.36 * 1.25, textScale, 1.12)}
           >
             {displayedPromo}
           </p>
@@ -638,7 +676,7 @@ export function PriceDisplayCard({
         {/* Shop Stock Qty */}
         <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
           <p
-            style={scaledClampStyle(0.84, 2.6, 1.3, textScale, 1.2)}
+            style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
             className="truncate font-bold text-[#2E5BFF]"
           >
             Shop Stock Qty
@@ -648,7 +686,7 @@ export function PriceDisplayCard({
             className={`font-mono font-bold tracking-tight text-[#0B1220] ${
               textScale > 1.25 ? 'break-all' : 'truncate'
             }`}
-            style={scaledClampStyle(1.4, 4.7, 2.36, textScale, 1.12)}
+            style={scaledClampStyle(1.4 * 1.25, 4.7 * 1.25, 2.36 * 1.25, textScale, 1.12)}
           >
             {displayedShopMetric}
           </p>
@@ -657,7 +695,7 @@ export function PriceDisplayCard({
         {/* Warehouse Stock Qty */}
         <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#F0D68A] bg-[#FFFBEA] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
           <p
-            style={scaledClampStyle(0.84, 2.6, 1.3, textScale, 1.2)}
+            style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
             className="truncate font-bold text-[#9A530B]"
           >
             Warehouse Stock Qty
@@ -666,7 +704,7 @@ export function PriceDisplayCard({
             className={`font-mono font-bold tracking-tight text-[#0B1220] ${
               textScale > 1.25 ? 'break-all' : 'truncate'
             }`}
-            style={scaledClampStyle(1.4, 4.7, 2.36, textScale, 1.12)}
+            style={scaledClampStyle(1.4 * 1.25, 4.7 * 1.25, 2.36 * 1.25, textScale, 1.12)}
           >
             {displayedWarehouse}
           </p>

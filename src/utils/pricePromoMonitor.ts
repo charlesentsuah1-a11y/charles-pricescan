@@ -2,7 +2,8 @@ import type {PromoLifecycleStatus} from '../types/catalog.ts';
 
 export const APP_TIMEZONE = 'Africa/Accra';
 export const PRICE_HISTORY_RETENTION_DAYS = 40;
-export const PROMO_ENDED_GRACE_DAYS = 2;
+export const PROMO_ENDED_GRACE_DAYS = 3;
+export const PROMO_ENDED_REPORT_WINDOW_DAYS = 7;
 export const PROMO_INACTIVE_RETENTION_DAYS = 40;
 export const HARVARD_DAGGER_SYMBOL = '\u2020'; // †
 
@@ -95,6 +96,151 @@ export function addMonitorDays(ymd: string, days: number): string {
   const mo = String(base.getUTCMonth() + 1).padStart(2, '0');
   const d = String(base.getUTCDate()).padStart(2, '0');
   return `${y}-${mo}-${d}`;
+}
+
+/**
+ * Exact completion percentage — never rounds up to 100% unless processed >= total.
+ * Returns up to 1 decimal place (e.g. 99.4, 73.2, or 100 strictly when complete).
+ */
+export function computeExactPercent(processed: number, total: number): number {
+  if (!Number.isFinite(processed) || !Number.isFinite(total) || total <= 0) {
+    return 0;
+  }
+  const safeProcessed = Math.max(0, Math.min(total, processed));
+  if (safeProcessed >= total) {
+    return 100;
+  }
+  const raw = (safeProcessed / total) * 100;
+  const rounded = Math.floor(raw * 10) / 10;
+  return Math.min(99.9, Math.max(0, rounded));
+}
+
+export function formatExactPercent(processed: number, total: number): string {
+  const pct = computeExactPercent(processed, total);
+  if (pct === 0 || pct === 100) return `${pct}%`;
+  return Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+}
+
+const CLEARANCE_KEYWORDS_RE =
+  /\b(REDUCED\s+TO\s+CLEAR|TO\s+CLEAR|CLEARANCE|MARKDOWN|SHORT\s*DATE|RTC)\b/i;
+
+function parseNumericPriceValue(val: number | string | null | undefined): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val !== 'string') return 0;
+  const cleaned = val.replace(/[^0-9.-]/g, '').trim();
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Detects whether an item is "Reduced to Clear" via clearance keywords
+ * or an active significant markdown (>= 30% off normal selling price).
+ */
+export function isReducedToClearItem(input: {
+  itemName?: string;
+  department?: string;
+  type?: string;
+  category?: string;
+  normalPrice?: number | string;
+  sellingPrice?: number | string;
+  promoPrice?: number | string;
+  promoStatus?: PromoLifecycleStatus | string;
+}): boolean {
+  if (input.promoStatus === 'Ended') return false;
+  const combinedText = [
+    input.itemName || '',
+    input.department || '',
+    input.type || '',
+    input.category || '',
+  ].join(' ');
+  if (CLEARANCE_KEYWORDS_RE.test(combinedText)) {
+    return true;
+  }
+  const normal = parseNumericPriceValue(input.normalPrice ?? input.sellingPrice);
+  const promo = parseNumericPriceValue(input.promoPrice);
+  if (normal > 0 && promo > 0 && promo < normal) {
+    const discountPct = ((normal - promo) / normal) * 100;
+    if (discountPct >= 30) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface ReductionResumeInfo {
+  endsDate: string;
+  resumesDate: string;
+  daysLeft: number | null;
+  isEndingSoon: boolean;
+  isEnded: boolean;
+  message: string;
+}
+
+/**
+ * Builds a clear human message stating when a reduction ends and normal price resumes.
+ */
+export function getReductionResumeInfo(params: {
+  promoEndDate?: string;
+  normalPrice?: number | string;
+  todayStr?: string;
+}): ReductionResumeInfo {
+  const today = normalizeMonitorDate(params.todayStr) || getMonitorDateString();
+  const endsDate = normalizeMonitorDate(params.promoEndDate);
+  const normalVal = parseNumericPriceValue(params.normalPrice);
+  const normalText = normalVal > 0 ? `GH₵ ${normalVal.toFixed(2)}` : 'normal price';
+
+  if (!endsDate) {
+    return {
+      endsDate: '',
+      resumesDate: '',
+      daysLeft: null,
+      isEndingSoon: false,
+      isEnded: false,
+      message: `End date not set — verify when ${normalText} resumes`,
+    };
+  }
+
+  const resumesDate = addMonitorDays(endsDate, 1);
+  const daysLeft = diffMonitorDays(today, endsDate);
+
+  if (daysLeft < 0) {
+    return {
+      endsDate,
+      resumesDate,
+      daysLeft,
+      isEndingSoon: false,
+      isEnded: true,
+      message: `Reduction ended ${endsDate} · ${normalText} resumed ${resumesDate}`,
+    };
+  }
+  if (daysLeft === 0) {
+    return {
+      endsDate,
+      resumesDate,
+      daysLeft: 0,
+      isEndingSoon: true,
+      isEnded: false,
+      message: `Reduction ends today (${endsDate}) · ${normalText} resumes tomorrow (${resumesDate})`,
+    };
+  }
+  if (daysLeft === 1) {
+    return {
+      endsDate,
+      resumesDate,
+      daysLeft: 1,
+      isEndingSoon: true,
+      isEnded: false,
+      message: `Reduction ends tomorrow (${endsDate}) · ${normalText} resumes ${resumesDate}`,
+    };
+  }
+  return {
+    endsDate,
+    resumesDate,
+    daysLeft,
+    isEndingSoon: daysLeft <= 3,
+    isEnded: false,
+    message: `Reduction ends ${endsDate} (${daysLeft} days left) · ${normalText} resumes ${resumesDate}`,
+  };
 }
 
 export function extractUpstreamPromoDates(row: Record<string, unknown>): {
@@ -244,6 +390,9 @@ export function evaluatePromoHistoryRetention<
 export interface PromoDateAlertRecord {
   itemCode: string;
   itemName: string;
+  department?: string;
+  normalPrice?: number;
+  promoPrice?: number;
   promoStartDate: string;
   promoEndDate: string;
   promoStatus: PromoLifecycleStatus;
@@ -256,15 +405,23 @@ export interface PromoDateAlertsResult<T extends PromoDateAlertRecord> {
   todayStr: string;
   startingToday: T[];
   endingToday: T[];
+  endedRecent3Days: T[];
+  endedPast7Days: T[];
+  reducedToClear: T[];
   startingCount: number;
   endingCount: number;
+  endedRecent3DaysCount: number;
+  endedPast7DaysCount: number;
+  reducedToClearCount: number;
   totalCount: number;
 }
 
 /**
- * Finds promos whose start date is today (starting today) and promos whose
- * end date is today or were marked ended today (ending today).
- * Deduplicates by item code (or name) keeping the latest detected record.
+ * Finds:
+ * - promos starting today
+ * - promos ending today or that ended within the last 3 days (3-day ended alert retention)
+ * - promos ended in the past 7 days (for reporting)
+ * - reduced-to-clear items currently active (with end dates so normal price resume is clear)
  */
 export function computePromoDateAlerts<T extends PromoDateAlertRecord>(
   records: T[],
@@ -289,33 +446,75 @@ export function computePromoDateAlerts<T extends PromoDateAlertRecord>(
 
   const startingToday: T[] = [];
   const endingToday: T[] = [];
+  const endedRecent3Days: T[] = [];
+  const endedPast7Days: T[] = [];
+  const reducedToClear: T[] = [];
 
   for (const rec of latestByItem.values()) {
     const startDate = normalizeMonitorDate(rec.promoStartDate);
     const endDate = normalizeMonitorDate(rec.promoEndDate);
-    const endedOn = normalizeMonitorDate(rec.endedDate);
+    const endedOn = normalizeMonitorDate(rec.endedDate) || endDate || normalizeMonitorDate(rec.dateRecorded);
 
     if (startDate === normalizedToday && rec.promoStatus !== 'Ended') {
       startingToday.push(rec);
     }
-    if (
-      endDate === normalizedToday ||
-      (rec.promoStatus === 'Ended' && endedOn === normalizedToday)
-    ) {
+
+    const isEndedStatus = rec.promoStatus === 'Ended';
+    if (isEndedStatus && endedOn) {
+      const daysSinceEnded = diffMonitorDays(endedOn, normalizedToday);
+      // 3-day alert window (today = 0, yesterday = 1, 2 days ago = 2 -> stays for 3 days)
+      if (daysSinceEnded >= 0 && daysSinceEnded < PROMO_ENDED_GRACE_DAYS) {
+        endedRecent3Days.push(rec);
+      }
+      // Past 7 days window (0..6 days ago inclusive)
+      if (daysSinceEnded >= 0 && daysSinceEnded < PROMO_ENDED_REPORT_WINDOW_DAYS) {
+        endedPast7Days.push(rec);
+      }
+    }
+
+    const endsToday = endDate === normalizedToday;
+    const endedWithinAlertWindow =
+      isEndedStatus &&
+      endedOn &&
+      diffMonitorDays(endedOn, normalizedToday) >= 0 &&
+      diffMonitorDays(endedOn, normalizedToday) < PROMO_ENDED_GRACE_DAYS;
+    if (endsToday || endedWithinAlertWindow) {
       endingToday.push(rec);
+    }
+
+    if (
+      !isEndedStatus &&
+      isReducedToClearItem({
+        itemName: rec.itemName,
+        department: rec.department,
+        normalPrice: rec.normalPrice,
+        promoPrice: rec.promoPrice,
+        promoStatus: rec.promoStatus,
+      })
+    ) {
+      reducedToClear.push(rec);
     }
   }
 
   startingToday.sort((a, b) => a.itemName.localeCompare(b.itemName));
   endingToday.sort((a, b) => a.itemName.localeCompare(b.itemName));
+  endedRecent3Days.sort((a, b) => (b.endedDate || b.promoEndDate || '').localeCompare(a.endedDate || a.promoEndDate || ''));
+  endedPast7Days.sort((a, b) => (b.endedDate || b.promoEndDate || '').localeCompare(a.endedDate || a.promoEndDate || ''));
+  reducedToClear.sort((a, b) => (a.promoEndDate || '9999-12-31').localeCompare(b.promoEndDate || '9999-12-31'));
 
   return {
     todayStr: normalizedToday,
     startingToday,
     endingToday,
+    endedRecent3Days,
+    endedPast7Days,
+    reducedToClear,
     startingCount: startingToday.length,
     endingCount: endingToday.length,
-    totalCount: startingToday.length + endingToday.length,
+    endedRecent3DaysCount: endedRecent3Days.length,
+    endedPast7DaysCount: endedPast7Days.length,
+    reducedToClearCount: reducedToClear.length,
+    totalCount: startingToday.length + endingToday.length + reducedToClear.length,
   };
 }
 

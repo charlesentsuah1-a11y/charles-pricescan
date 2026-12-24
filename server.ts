@@ -541,13 +541,8 @@ async function queryUpstreamCatalog(
     const {url: candidate, isConfiguredOverride} = candidateEntries[cIdx];
     const getUrl = new URL(candidate.toString());
     getUrl.searchParams.set('itemCode', queryCode);
-    const referer = `${candidate.protocol}//${candidate.host}/`;
     const commonHeaders = {
       Accept: 'application/json, text/plain, */*',
-      Referer: referer,
-      'X-Requested-With': 'XMLHttpRequest',
-      'User-Agent':
-        'Mozilla/5.0 (compatible; Demaadi-Stock-Query/1.0)',
     };
 
     const maxAttempts = !fastMode && cIdx === 0 ? 2 : 1;
@@ -970,7 +965,7 @@ async function runServerDailyMidnightSync(options?: {
       syncRef,
       totalCount: targetCodes.length,
       processedCount: 0,
-      percent: targetCodes.length === 0 ? 100 : 0,
+      percent: 0,
       startedAt: syncStartedAt,
       priceChangeCount: 0,
       promoChangeCount: 0,
@@ -982,21 +977,25 @@ async function runServerDailyMidnightSync(options?: {
       failedCount: 0,
     };
 
-    const syncProgressSnapshot = (currentItemCode?: string, forceUpdate = false) => {
+    const syncProgressSnapshot = (_currentItemCode?: string, forceUpdate = false) => {
       const nowMs = Date.now();
       if (!forceUpdate && checkedCount % 25 !== 0 && nowMs - lastProgressAt < 250) {
         return;
       }
       lastProgressAt = nowMs;
       const total = targetCodes.length;
-      const pct = total > 0 ? Math.min(100, Math.round((checkedCount / total) * 100)) : 100;
+      const pct =
+        total > 0
+          ? checkedCount >= total
+            ? 100
+            : Math.min(99.9, Math.floor((checkedCount / total) * 1000) / 10)
+          : 0;
       liveDailySyncProgress = {
         phase: 'scanning',
         syncRef,
         totalCount: total,
         processedCount: checkedCount,
         percent: pct,
-        currentItemCode,
         startedAt: syncStartedAt,
         priceChangeCount,
         promoChangeCount,
@@ -1382,7 +1381,12 @@ async function runServerDailyMidnightSync(options?: {
       syncRef,
       totalCount: targetCodes.length,
       processedCount: checkedCount,
-      percent: 100,
+      percent:
+        targetCodes.length > 0
+          ? checkedCount >= targetCodes.length && !abortedDueToUpstream
+            ? 100
+            : Math.min(99.9, Math.floor((checkedCount / targetCodes.length) * 1000) / 10)
+          : 0,
       startedAt: syncStartedAt,
       priceChangeCount,
       promoChangeCount,
@@ -1437,7 +1441,7 @@ async function runServerDailyMidnightSync(options?: {
       lastSyncAt: nowIso,
       lastSyncSummary: summary,
       lastTriggerSource: effectiveTriggerSource,
-      lastTriggerBy: effectiveTriggeredBy,
+      lastTriggerBy: null,
       checkedCount,
       scannedCount: checkedCount,
       priceChangeCount,

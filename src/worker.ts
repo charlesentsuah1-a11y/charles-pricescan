@@ -330,9 +330,6 @@ async function queryUpstreamCatalogWorker(
     targetUrl.searchParams.set('itemCode', queryCode);
     const headers = {
       Accept: 'application/json, text/plain, */*',
-      Referer: `${candidate.protocol}//${candidate.host}/`,
-      'X-Requested-With': 'XMLHttpRequest',
-      'User-Agent': 'Mozilla/5.0 (compatible; Demaadi-Stock-Query/1.0)',
     };
 
     // Single lookups retry once on the primary endpoint; bulk sync fails fast so slow items never stall workers.
@@ -1562,18 +1559,19 @@ async function runWorkerDailySync(
     };
 
     let lastPersistedProgressAt = 0;
-    const recordProgress = (currentItemCode: string, forcePersist = false) => {
+    const recordProgress = (_currentItemCode: string, forcePersist = false) => {
       const pct =
         targetRows.length > 0
-          ? Math.min(100, Math.round((checkedCount / targetRows.length) * 100))
-          : 100;
+          ? checkedCount >= targetRows.length
+            ? 100
+            : Math.min(99.9, Math.floor((checkedCount / targetRows.length) * 1000) / 10)
+          : 0;
       workerDailySyncProgress = {
         phase: 'scanning',
         syncRef,
         totalCount: targetRows.length,
         processedCount: checkedCount,
         percent: pct,
-        currentItemCode,
         startedAt: syncStartedAt,
         priceChangeCount,
         promoChangeCount,
@@ -2066,7 +2064,7 @@ async function runWorkerDailySync(
       lastSyncAt: finishedAt,
       lastSyncSummary: summary,
       lastTriggerSource: effectiveTriggerSource,
-      lastTriggerBy: effectiveTriggeredBy,
+      lastTriggerBy: null,
       checkedCount,
       scannedCount: checkedCount,
       priceChangeCount,
@@ -3849,7 +3847,7 @@ async function handleApiRoute(
           ...existingMeta,
           syncRef,
           lastTriggerSource: triggerSource,
-          lastTriggerBy: triggeredBy,
+          lastTriggerBy: null,
           running: true,
           runningStartedAt: startedAt,
           resumeOffset: 0,
@@ -3974,7 +3972,7 @@ async function handleApiRoute(
           lastSyncAt: new Date().toISOString(),
           lastSyncSummary: summary,
           lastTriggerSource: triggerSource,
-          lastTriggerBy: triggeredBy,
+          lastTriggerBy: null,
           checkedCount,
           scannedCount: checkedCount,
           priceChangeCount,

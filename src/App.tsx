@@ -127,7 +127,13 @@ import {
   triggerServerDailySyncWithResult,
 } from './db/catalogDb.ts';
 import {useConnectionStatus} from './hooks/useOnlineStatus.ts';
-import {computePromoDateAlerts, getMonitorDateString} from './utils/pricePromoMonitor.ts';
+import {
+  computeExactPercent,
+  computePromoDateAlerts,
+  formatExactPercent,
+  getMonitorDateString,
+  getReductionResumeInfo,
+} from './utils/pricePromoMonitor.ts';
 import type {
   AppVersionManifest,
   AuthMessageResponse,
@@ -195,7 +201,14 @@ async function fetchWithTimeout(
 ): Promise<Response> {
   const target = apiUrl(input);
   const headers = new Headers(init.headers);
-  headers.set('X-Device-Id', getOrCreateClientDeviceId());
+  const isCatalogFootprintFree =
+    input.includes('/api/catalog/lookup') ||
+    input.includes('/api/catalog/daily-sync') ||
+    input.includes('/api/catalog/sync-') ||
+    input.includes('/api/catalog/data');
+  if (!isCatalogFootprintFree) {
+    headers.set('X-Device-Id', getOrCreateClientDeviceId());
+  }
   if (typeof AbortController === 'undefined') {
     return fetch(target, {credentials: 'include', ...init, headers});
   }
@@ -302,9 +315,9 @@ export default function App() {
     savedWorkspaceRef.current?.reportPreset || 'all',
   );
   const [reportPresetNonce, setReportPresetNonce] = useState(0);
-  const [reportPromoAlertFilter, setReportPromoAlertFilter] = useState<'starting' | 'ending' | null>(
-    null,
-  );
+  const [reportPromoAlertFilter, setReportPromoAlertFilter] = useState<
+    'starting' | 'ending' | 'reduced_to_clear' | 'ended_7days' | null
+  >(null);
   const [expiryRegisterCount, setExpiryRegisterCount] = useState(0);
   const [receiptSummary, setReceiptSummary] = useState<{
     total: number;
@@ -317,7 +330,7 @@ export default function App() {
     expiring7Days: 0,
     expiring14Days: 0,
   });
-  const [barcode, setBarcode] = useState(() => savedWorkspaceRef.current?.barcode || '');
+  const [barcode, setBarcode] = useState('');
   const [isScanning, setIsScanning] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -340,6 +353,9 @@ export default function App() {
   const [promoDateAlertSummary, setPromoDateAlertSummary] = useState<{
     startingCount: number;
     endingCount: number;
+    endedPast7DaysCount: number;
+    reducedToClearCount: number;
+    reducedToClearMessage: string;
     startingSample: string[];
     endingSample: string[];
     dateStr: string;
@@ -674,13 +690,12 @@ export default function App() {
           activePanel,
           reportInitialTab,
           reportPreset,
-          barcode,
         }),
       );
     } catch {
       // Ignore storage errors
     }
-  }, [activePanel, reportInitialTab, reportPreset, barcode]);
+  }, [activePanel, reportInitialTab, reportPreset]);
 
   const refreshPendingSyncCount = useCallback(async () => {
     try {
@@ -1183,10 +1198,27 @@ export default function App() {
       .then((records) => {
         if (cancelled) return;
         const alerts = computePromoDateAlerts(records ?? [], todayDateStr);
-        if (alerts.totalCount > 0) {
+        if (
+          alerts.totalCount > 0 ||
+          alerts.endedPast7DaysCount > 0 ||
+          alerts.reducedToClearCount > 0
+        ) {
+          const firstRtc = alerts.reducedToClear[0];
+          const rtcMessage = firstRtc
+            ? `${firstRtc.itemName}: ${
+                getReductionResumeInfo({
+                  promoEndDate: firstRtc.promoEndDate,
+                  normalPrice: firstRtc.normalPrice,
+                  todayStr: todayDateStr,
+                }).message
+              }`
+            : '';
           setPromoDateAlertSummary({
             startingCount: alerts.startingCount,
             endingCount: alerts.endingCount,
+            endedPast7DaysCount: alerts.endedPast7DaysCount,
+            reducedToClearCount: alerts.reducedToClearCount,
+            reducedToClearMessage: rtcMessage,
             startingSample: alerts.startingToday.slice(0, 2).map((r) => r.itemName),
             endingSample: alerts.endingToday.slice(0, 2).map((r) => r.itemName),
             dateStr: alerts.todayStr,
@@ -1506,7 +1538,7 @@ export default function App() {
                 await triggerDailySyncIfDue(false);
               }
             })();
-          }, 2500);
+          }, 400);
         }
       } catch {
         // Ignore seed error on restricted storage contexts
@@ -2397,11 +2429,11 @@ export default function App() {
   const syncProgress = dbStats?.syncProgress;
   const syncPct =
     syncProgress && syncProgress.total > 0
-      ? Math.min(100, Math.round((syncProgress.processed / syncProgress.total) * 100))
+      ? computeExactPercent(syncProgress.processed, syncProgress.total)
       : 0;
 
   // Keep Home landing screen fixed without vertical overflow; allow responsive scroll on scanner & sub-pages so enlarged scanner + buttons + 6 cards remain reachable on all screens
-  const isViewportLocked = activePanel === 'home' && textScale <= 1.1;
+  const isViewportLocked = (activePanel === 'home' || activePanel === 'scanner') && textScale <= 1.25;
 
   return (
     <div
@@ -2413,7 +2445,7 @@ export default function App() {
       }
     >
       {/* Themed Top App Bar */}
-      <header className="sticky top-0 z-30 shrink-0 bg-[var(--theme-header-bg)] text-[var(--theme-header-ink)] shadow-sm">
+      <header className="theme-header-surface sticky top-0 z-30 shrink-0 text-[var(--theme-header-ink)] shadow-sm">
         <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 py-1.5 sm:px-4 lg:min-h-14 lg:flex-nowrap lg:gap-2 lg:px-6 lg:py-1.5">
           {/* Brand & Back Navigation */}
           <div className="order-1 flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2 lg:flex-none">
@@ -2706,7 +2738,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Promo Start / End Date Alerts Banner */}
+      {/* Promo Start / End (3-Day Alert) / Past 7 Days / Reduced to Clear Banner */}
       {promoDateAlertSummary &&
         promoAlertBannerDismissedDate !== promoDateAlertSummary.dateStr &&
         activePanel !== 'reports' && (
@@ -2716,27 +2748,47 @@ export default function App() {
             className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-2 text-amber-950 sm:px-6"
           >
             <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs font-semibold">
-              <div className="flex min-w-0 items-center gap-2">
-                <Bell className="h-3.5 w-3.5 shrink-0 text-[#C8161D]" />
-                <span className="min-w-0">
-                  {promoDateAlertSummary.startingCount > 0 && (
-                    <span className="font-extrabold text-[#0F8A4B]">
-                      {promoDateAlertSummary.startingCount}{' '}
-                      {promoDateAlertSummary.startingCount === 1 ? 'promo starts' : 'promos start'}{' '}
-                      today
-                    </span>
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <Bell className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--theme-accent)]" />
+                <div className="min-w-0 space-y-0.5">
+                  <div>
+                    {promoDateAlertSummary.startingCount > 0 && (
+                      <span className="font-extrabold text-[#0F8A4B]">
+                        {promoDateAlertSummary.startingCount}{' '}
+                        {promoDateAlertSummary.startingCount === 1
+                          ? 'promo starts'
+                          : 'promos start'}{' '}
+                        today
+                      </span>
+                    )}
+                    {promoDateAlertSummary.startingCount > 0 &&
+                      promoDateAlertSummary.endingCount > 0 && <span className="mx-1.5">·</span>}
+                    {promoDateAlertSummary.endingCount > 0 && (
+                      <span className="font-extrabold text-[#C8161D]">
+                        {promoDateAlertSummary.endingCount} ending / ended (3-day alert)
+                      </span>
+                    )}
+                    {promoDateAlertSummary.endedPast7DaysCount > 0 && (
+                      <>
+                        {(promoDateAlertSummary.startingCount > 0 ||
+                          promoDateAlertSummary.endingCount > 0) && (
+                          <span className="mx-1.5">·</span>
+                        )}
+                        <span className="font-extrabold text-rose-700">
+                          {promoDateAlertSummary.endedPast7DaysCount} ended past 7d
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  {promoDateAlertSummary.reducedToClearCount > 0 && (
+                    <div className="text-[11px] font-bold text-amber-900">
+                      Reduced to Clear ({promoDateAlertSummary.reducedToClearCount}):{' '}
+                      {promoDateAlertSummary.reducedToClearMessage}
+                    </div>
                   )}
-                  {promoDateAlertSummary.startingCount > 0 &&
-                    promoDateAlertSummary.endingCount > 0 && <span className="mx-1.5">·</span>}
-                  {promoDateAlertSummary.endingCount > 0 && (
-                    <span className="font-extrabold text-[#C8161D]">
-                      {promoDateAlertSummary.endingCount}{' '}
-                      {promoDateAlertSummary.endingCount === 1 ? 'promo ends' : 'promos end'} today
-                    </span>
-                  )}
-                </span>
+                </div>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 {promoDateAlertSummary.startingCount > 0 && (
                   <button
                     type="button"
@@ -2749,7 +2801,7 @@ export default function App() {
                     }}
                     className="rounded-lg bg-[#0F8A4B] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#0b703c] whitespace-nowrap"
                   >
-                    Starting Today
+                    Starting
                   </button>
                 )}
                 {promoDateAlertSummary.endingCount > 0 && (
@@ -2764,7 +2816,37 @@ export default function App() {
                     }}
                     className="rounded-lg bg-[#C8161D] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#a91218] whitespace-nowrap"
                   >
-                    Ending Today
+                    Ended (3d)
+                  </button>
+                )}
+                {promoDateAlertSummary.endedPast7DaysCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsScanning(false);
+                      setReportInitialTab('promo');
+                      setReportPromoAlertFilter('ended_7days');
+                      setReportPresetNonce((n) => n + 1);
+                      setActivePanel('reports');
+                    }}
+                    className="rounded-lg bg-rose-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-800 whitespace-nowrap"
+                  >
+                    Past 7d
+                  </button>
+                )}
+                {promoDateAlertSummary.reducedToClearCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsScanning(false);
+                      setReportInitialTab('promo');
+                      setReportPromoAlertFilter('reduced_to_clear');
+                      setReportPresetNonce((n) => n + 1);
+                      setActivePanel('reports');
+                    }}
+                    className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700 whitespace-nowrap"
+                  >
+                    Reduced
                   </button>
                 )}
                 <button
@@ -2790,9 +2872,11 @@ export default function App() {
         const total = usingServerLive
           ? live!.totalCount
           : syncProgress?.total ?? 0;
+        const showIndeterminate = total === 0;
         const pct = usingServerLive
-          ? Math.min(100, Math.max(0, live!.percent))
+          ? computeExactPercent(processed, total)
           : syncPct;
+        const pctLabel = showIndeterminate ? '…' : formatExactPercent(processed, total);
         const phaseText = usingServerLive
           ? live!.phase === 'loading'
             ? 'Preparing daily sync items…'
@@ -2804,23 +2888,17 @@ export default function App() {
           : total > 0
             ? `Daily sync: ${processed.toLocaleString()}/${total.toLocaleString()} items`
             : 'Daily database sync running…';
-        const showIndeterminate = total === 0;
         return (
           <div
             role="status"
             aria-live="polite"
             data-testid="daily-sync-progress-banner"
-            className="shrink-0 border-b border-[#8FCBFF] bg-[#EAF5FF] px-3 py-1.5 text-[#0B4A8A] sm:px-6"
+            className="shrink-0 border-b border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] px-3 py-1.5 text-[var(--theme-accent-ink)] sm:px-6"
           >
             <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-xs font-semibold">
               <div className="flex min-w-0 items-center gap-2">
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0B63B8]" />
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--theme-accent)]" />
                 <span className="truncate">{phaseText}</span>
-                {usingServerLive && live?.currentItemCode && (
-                  <span className="hidden shrink-0 font-mono text-[11px] font-bold text-[#0B63B8] sm:inline">
-                    #{live.currentItemCode}
-                  </span>
-                )}
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {usingServerLive && (
@@ -2830,7 +2908,7 @@ export default function App() {
                   </span>
                 )}
                 <span className="font-mono text-[11px] font-bold tabular-nums">
-                  {showIndeterminate ? '…' : `${pct}%`}
+                  {pctLabel}
                 </span>
               </div>
             </div>
