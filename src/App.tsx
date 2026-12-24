@@ -2703,7 +2703,11 @@ export default function App() {
       {renderAppUpdateBanner()}
 
       {/* Admin Notification Banner */}
-      {currentUser.role === 'admin' && adminApprovalAlert && activePanel !== 'admin' && (
+      {currentUser.role === 'admin' &&
+        adminApprovalAlert &&
+        activePanel !== 'admin' &&
+        activePanel !== 'scanner' &&
+        activePanel !== 'receiving' && (
         <div
           role="status"
           aria-live="polite"
@@ -2741,7 +2745,9 @@ export default function App() {
       {/* Promo Start / End (3-Day Alert) / Past 7 Days / Reduced to Clear Banner */}
       {promoDateAlertSummary &&
         promoAlertBannerDismissedDate !== promoDateAlertSummary.dateStr &&
-        activePanel !== 'reports' && (
+        activePanel !== 'reports' &&
+        activePanel !== 'scanner' &&
+        activePanel !== 'receiving' && (
           <div
             role="alert"
             aria-live="polite"
