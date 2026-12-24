@@ -251,18 +251,56 @@ async function fetchWithWorkerTimeout(
   }
 }
 
-function buildWorkerCandidateLookupUrls(primary: URL): URL[] {
+const WORKER_OVERRIDE_BYPASS_MS = 5 * 60_000;
+let workerOverrideBypassUntilMs = 0;
+
+function isSameWorkerEndpoint(a: URL, b: URL): boolean {
+  return (
+    a.hostname.toLowerCase() === b.hostname.toLowerCase() &&
+    a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '')
+  );
+}
+
+function buildWorkerCandidateLookupUrls(
+  primary: URL,
+  options?: {fastMode?: boolean},
+): Array<{url: URL; isConfiguredOverride: boolean}> {
+  const defaultUrl = new URL(DEFAULT_UPSTREAM_LOOKUP_URL);
+  const usingOverride = !isSameWorkerEndpoint(primary, defaultUrl);
+  const fastMode = Boolean(options?.fastMode);
+  const bypassOverride = usingOverride && Date.now() < workerOverrideBypassUntilMs;
+
+  const candidates: Array<{url: URL; isConfiguredOverride: boolean}> = [];
+  const pushUnique = (u: URL, isConfiguredOverride: boolean) => {
+    const key = u.toString();
+    if (!candidates.some((entry) => entry.url.toString() === key)) {
+      candidates.push({url: u, isConfiguredOverride});
+    }
+  };
+
+  if (bypassOverride) {
+    pushUnique(defaultUrl, false);
+    if (!fastMode) {
+      pushUnique(new URL(primary.toString()), true);
+    }
+    return candidates;
+  }
+
   // Always try the configured/default protocol first (item.melcom.com serves HTTP only;
   // forcing HTTPS first wasted a timeout/502 round-trip on every single lookup and sync).
-  const candidates: URL[] = [new URL(primary.toString())];
-  if (primary.protocol === 'http:') {
-    const httpsAlt = new URL(primary.toString());
-    httpsAlt.protocol = 'https:';
-    candidates.push(httpsAlt);
-  } else if (primary.protocol === 'https:') {
-    const httpAlt = new URL(primary.toString());
-    httpAlt.protocol = 'http:';
-    candidates.push(httpAlt);
+  pushUnique(new URL(primary.toString()), usingOverride);
+  if (usingOverride) {
+    pushUnique(defaultUrl, false);
+  } else if (!fastMode) {
+    if (primary.protocol === 'http:') {
+      const httpsAlt = new URL(primary.toString());
+      httpsAlt.protocol = 'https:';
+      pushUnique(httpsAlt, false);
+    } else if (primary.protocol === 'https:') {
+      const httpAlt = new URL(primary.toString());
+      httpAlt.protocol = 'http:';
+      pushUnique(httpAlt, false);
+    }
   }
   return candidates;
 }
@@ -279,16 +317,15 @@ async function queryUpstreamCatalogWorker(
 }> {
   const fastMode = Boolean(options?.fastMode);
   const primary = resolveWorkerLookupUrl(env);
-  const candidates = fastMode
-    ? [new URL(primary.toString())]
-    : buildWorkerCandidateLookupUrls(primary);
+  const candidates = buildWorkerCandidateLookupUrls(primary, {fastMode});
   const timeoutMs = fastMode ? 3500 : 8000;
 
   let lastStatus: number | undefined;
   let lastMessage = 'Unable to reach Live Catalog right now.';
+  let configuredOverrideFailed = false;
 
   for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
-    const candidate = candidates[cIdx];
+    const {url: candidate, isConfiguredOverride} = candidates[cIdx];
     const targetUrl = new URL(candidate.toString());
     targetUrl.searchParams.set('itemCode', queryCode);
     const headers = {
@@ -324,6 +361,7 @@ async function queryUpstreamCatalogWorker(
         lastStatus = res.status;
         const text = await res.text();
         if (!res.ok) {
+          if (isConfiguredOverride) configuredOverrideFailed = true;
           lastMessage = `Upstream HTTP ${res.status}`;
           if (res.status >= 500 && attempt < maxAttempts) {
             await new Promise((r) => setTimeout(r, 250));
@@ -333,8 +371,14 @@ async function queryUpstreamCatalogWorker(
         }
         const parsed = parseUpstreamJsonArray(text);
         if (!parsed) {
+          if (isConfiguredOverride) configuredOverrideFailed = true;
           lastMessage = 'Upstream returned non-JSON response.';
           break;
+        }
+        if (isConfiguredOverride) {
+          workerOverrideBypassUntilMs = 0;
+        } else if (configuredOverrideFailed) {
+          workerOverrideBypassUntilMs = Date.now() + WORKER_OVERRIDE_BYPASS_MS;
         }
         if (parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
           return {
@@ -349,6 +393,7 @@ async function queryUpstreamCatalogWorker(
           message: 'Item not found on live catalog portal.',
         };
       } catch (err) {
+        if (isConfiguredOverride) configuredOverrideFailed = true;
         const isAbort =
           err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
         lastMessage = isAbort
@@ -356,10 +401,11 @@ async function queryUpstreamCatalogWorker(
           : err instanceof Error && err.message
             ? `Unable to reach Live Catalog (${err.message.slice(0, 80)}).`
             : 'Unable to reach Live Catalog right now.';
-        if (attempt < maxAttempts) {
+        if (attempt < maxAttempts && !isConfiguredOverride) {
           await new Promise((r) => setTimeout(r, 250));
           continue;
         }
+        break;
       }
     }
   }
