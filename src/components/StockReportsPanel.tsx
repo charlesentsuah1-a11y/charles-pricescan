@@ -6284,54 +6284,57 @@ export function StockReportsPanel({
       )}
 
       {/* Interactive Next-Filter Guide & Main Department Grouping Bar */}
-      <section className="rounded-2xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] px-4 py-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-extrabold tracking-wide text-[var(--theme-accent-ink)] uppercase">
-              Guided Filter Suggestion
-            </p>
-            <p className="mt-0.5 text-xs font-semibold text-slate-800">
-              {activeCategory === 'promo'
-                ? promoAlertDateFilter === 'none' &&
-                  promoStatusFilter === 'all' &&
-                  promoReasonFilter === 'all' &&
-                  !endedTodayOnly
-                  ? 'Next step: Choose a promo filter such as Ended Past 7 Days, Ending/Ended (3d), or Reduced to Clear.'
-                  : compareDepts.length === 0
-                    ? 'Next step: Narrow by Main Department (for example SUPERMARKET) to group matching items.'
-                    : 'Ready: Export grouped results below or pick a specific Department Area.'
-                : activeCategory === 'expiry'
-                  ? expiryPreset === 'all'
-                    ? 'Next step: Select an urgency window (Expired, 7 Days, or 30 Days) to focus your expiry report.'
-                    : selectedDepartments.length === 0
-                      ? 'Next step: Filter by Main Department (e.g. SUPERMARKET) to assign follow-up.'
-                      : 'Ready: Group by Main Department and export PDF or Excel.'
-                  : activeCategory === 'receipts'
-                    ? !receivedFrom && !receivedTo
-                      ? 'Next step: Pick a receipt date range or filter by Main Department.'
-                      : selectedDepartments.length === 0
-                        ? 'Next step: Choose a Main Department (e.g. SUPERMARKET) to organize deliveries.'
-                        : 'Ready: Download your grouped Stock Receipt report.'
-                    : !priceFromDate && !priceToDate && priceChangeFilter === 'all'
-                      ? 'Next step: Choose Price Increases, Price Reductions, or a date range.'
-                      : compareDepts.length === 0
-                        ? 'Next step: Filter by Main Department (e.g. SUPERMARKET).'
-                        : 'Ready: Export your grouped Price Change report.'}
-            </p>
-          </div>
+      <section className="rounded-2xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] px-3 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <p className="min-w-0 truncate text-[11px] font-extrabold tracking-wide text-[var(--theme-accent-ink)] uppercase">
+            Guided Filter
+          </p>
           <button
             type="button"
             onClick={() => setGroupByMainDept((prev) => !prev)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+            aria-label={
+              groupByMainDept
+                ? 'Grouped by Main Department: ON. Tap to turn off.'
+                : 'Group by Main Department: OFF. Tap to turn on.'
+            }
+            className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-bold whitespace-nowrap transition-colors ${
               groupByMainDept
                 ? 'theme-accent-btn'
                 : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
             }`}
           >
-            {groupByMainDept ? 'Grouped by Main Dept: ON' : 'Group by Main Dept: OFF'}
+            {groupByMainDept ? 'Main Dept: ON' : 'Main Dept: OFF'}
           </button>
         </div>
-        <div className="mt-2.5 flex flex-wrap gap-1.5">
+        <p className="mt-1 text-xs font-semibold leading-snug text-slate-800">
+          {activeCategory === 'promo'
+            ? promoAlertDateFilter === 'none' &&
+              promoStatusFilter === 'all' &&
+              promoReasonFilter === 'all' &&
+              !endedTodayOnly
+              ? 'Next: Pick a promo filter below.'
+              : compareDepts.length === 0
+                ? 'Next: Filter by Main Dept (e.g. SUPERMARKET).'
+                : 'Ready: Export or pick an Area.'
+            : activeCategory === 'expiry'
+              ? expiryPreset === 'all'
+                ? 'Next: Pick an urgency window below.'
+                : selectedDepartments.length === 0
+                  ? 'Next: Filter by Main Dept (e.g. SUPERMARKET).'
+                  : 'Ready: Export PDF or Excel.'
+              : activeCategory === 'receipts'
+                ? !receivedFrom && !receivedTo
+                  ? 'Next: Pick a date range or Main Dept.'
+                  : selectedDepartments.length === 0
+                    ? 'Next: Filter by Main Dept (e.g. SUPERMARKET).'
+                    : 'Ready: Download receipt report.'
+                : !priceFromDate && !priceToDate && priceChangeFilter === 'all'
+                  ? 'Next: Pick price direction or date range.'
+                  : compareDepts.length === 0
+                    ? 'Next: Filter by Main Dept (e.g. SUPERMARKET).'
+                    : 'Ready: Export price change report.'}
+        </p>
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
           {activeCategory === 'promo' &&
             promoAlertDateFilter === 'none' &&
             promoStatusFilter === 'all' && (
