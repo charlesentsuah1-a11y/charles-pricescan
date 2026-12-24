@@ -688,6 +688,7 @@ export interface AdsAdminResponse {
 
 export interface AppVersionManifest {
   version: string;
+  buildId?: string;
   releasedAt: string;
   whatsNew: string[];
   recommendedAction: string;

@@ -2,6 +2,7 @@ export type {AppVersionManifest} from '../types/catalog.ts';
 
 declare const __APP_VERSION__: string;
 declare const __APP_RELEASED_AT__: string;
+declare const __APP_BUILD_ID__: string;
 
 export const CURRENT_APP_VERSION: string =
   typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '2.6.0';
@@ -10,6 +11,9 @@ export const CURRENT_APP_RELEASED_AT: string =
   typeof __APP_RELEASED_AT__ !== 'undefined' && __APP_RELEASED_AT__
     ? __APP_RELEASED_AT__
     : '2026-12-19T10:45:00.000Z';
+
+export const CURRENT_APP_BUILD_ID: string =
+  typeof __APP_BUILD_ID__ !== 'undefined' && __APP_BUILD_ID__ ? __APP_BUILD_ID__ : '';
 
 export const DEFAULT_WHATS_NEW: readonly string[] = [
   'Automatic app upgrades pushed to users.',

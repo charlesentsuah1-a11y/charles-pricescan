@@ -328,15 +328,23 @@ html[data-theme-mode="light"] .focus\:border-\[\#C8161D\]:focus {
   }
 }
 
-/* Cross-OS / legacy browser viewport fallbacks (vh before dvh) */
+/* Cross-OS / legacy browser viewport fallbacks (preserved against CSS minification) */
 .h-screen-safe {
   height: 100vh;
-  height: 100dvh;
 }
 
 .min-h-screen-safe {
   min-height: 100vh;
-  min-height: 100dvh;
+}
+
+@supports (height: 100dvh) {
+  .h-screen-safe {
+    height: 100dvh;
+  }
+
+  .min-h-screen-safe {
+    min-height: 100dvh;
+  }
 }
 
 .pb-safe {
@@ -345,9 +353,15 @@ html[data-theme-mode="light"] .focus\:border-\[\#C8161D\]:focus {
 
 .viewfinder-height {
   height: 29vh;
-  height: 29dvh;
   min-height: 195px;
-  max-height: 36dvh;
+  max-height: 36vh;
+}
+
+@supports (height: 29dvh) {
+  .viewfinder-height {
+    height: 29dvh;
+    max-height: 36dvh;
+  }
 }
 
 /* Unified global text scale across every surface, driven by settings (--app-text-scale) & device font size */
@@ -383,9 +397,14 @@ html[data-theme-mode="light"] .focus\:border-\[\#C8161D\]:focus {
 
   .viewfinder-height {
     height: 38vh;
-    height: 38dvh;
     min-height: 280px;
     max-height: 440px;
+  }
+
+  @supports (height: 38dvh) {
+    .viewfinder-height {
+      height: 38dvh;
+    }
   }
 }
 

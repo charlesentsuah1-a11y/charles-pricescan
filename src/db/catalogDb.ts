@@ -4225,6 +4225,7 @@ export async function fetchPublicAppVersion(): Promise<AppVersionManifest | null
       if (data?.version) {
         return {
           version: data.version,
+          buildId: typeof data.buildId === 'string' && data.buildId ? data.buildId : undefined,
           releasedAt: data.releasedAt || new Date().toISOString(),
           whatsNew: Array.isArray(data.whatsNew) ? data.whatsNew : [],
           recommendedAction:
@@ -4242,6 +4243,7 @@ export async function fetchPublicAppVersion(): Promise<AppVersionManifest | null
     if (!data?.version) return null;
     return {
       version: data.version,
+      buildId: typeof data.buildId === 'string' && data.buildId ? data.buildId : undefined,
       releasedAt: data.releasedAt || new Date().toISOString(),
       whatsNew: Array.isArray(data.whatsNew) ? data.whatsNew : [],
       recommendedAction:

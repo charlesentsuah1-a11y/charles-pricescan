@@ -22,6 +22,7 @@ import {ConnectionLostBadge, ConnectionModePill} from './components/ConnectionLo
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {SubscriptionLockScreen} from './components/SubscriptionLockScreen.tsx';
 import {
+  CURRENT_APP_BUILD_ID,
   CURRENT_APP_VERSION,
   DEFAULT_UPGRADE_RECOMMENDATION,
   DEFAULT_WHATS_NEW,
@@ -533,7 +534,7 @@ export default function App() {
     void checkAppVersion();
     const pollId = window.setInterval(() => {
       void checkAppVersion();
-    }, 60_000);
+    }, 30_000);
 
     window.addEventListener('demaadi:sw-update-available', handleSwUpdateAvailable);
     window.addEventListener('demaadi:app-updated', handleAppUpdated);
@@ -571,45 +572,58 @@ export default function App() {
       // Ignore sessionStorage errors
     }
 
+    let reloaded = false;
+    const reloadOnce = () => {
+      if (reloaded) return;
+      reloaded = true;
+      window.location.reload();
+    };
+
     const performReload = async () => {
       try {
         if (swApplyUpdateRef.current) {
           swApplyUpdateRef.current();
+          return;
         }
       } catch {
-        // Continue to cache refresh & reload
+        // Fall through to clean unregister + cache reset
       }
       try {
         if ('serviceWorker' in navigator) {
           const regs = await navigator.serviceWorker.getRegistrations();
-          await Promise.all(regs.map((r) => r.update().catch(() => {})));
+          await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
         }
         if ('caches' in window) {
           const keys = await caches.keys();
           await Promise.all(
             keys
-              .filter((k) => k.includes('workbox') || k.includes('vite-pwa'))
-              .map((k) => caches.delete(k)),
+              .filter((k) => k.includes('workbox') || k.includes('vite-pwa') || k.includes('precache'))
+              .map((k) => caches.delete(k).catch(() => false)),
           );
         }
       } catch {
         // Ignore cache cleanup errors
       }
-      window.location.reload();
+      reloadOnce();
     };
 
     void performReload();
-    window.setTimeout(() => {
-      window.location.reload();
-    }, 1500);
+    window.setTimeout(reloadOnce, 2500);
   }, []);
 
   const pendingNewerManifest = Boolean(
     latestVersionManifest?.version &&
-      compareSemver(latestVersionManifest.version, CURRENT_APP_VERSION) > 0,
+      (compareSemver(latestVersionManifest.version, CURRENT_APP_VERSION) > 0 ||
+        Boolean(
+          CURRENT_APP_BUILD_ID &&
+            latestVersionManifest.buildId &&
+            latestVersionManifest.buildId !== CURRENT_APP_BUILD_ID,
+        )),
   );
   const pendingUpdateKey =
-    latestVersionManifest?.version || (swHasPendingUpdate ? 'sw-pending' : '');
+    latestVersionManifest?.buildId ||
+    latestVersionManifest?.version ||
+    (swHasPendingUpdate ? 'sw-pending' : '');
   const isBusyForAutoUpgrade = isScanning || isLoading || isSyncing;
 
   // Automatically push updates to users after a brief 5-second countdown when idle (with loop guard)
@@ -2282,7 +2296,10 @@ export default function App() {
                 Installed: v{CURRENT_APP_VERSION}
               </span>
               <span className="font-mono font-extrabold text-[#0B1220]">
-                Latest: v{latestVersionManifest?.version || CURRENT_APP_VERSION}
+                {latestVersionManifest?.version &&
+                compareSemver(latestVersionManifest.version, CURRENT_APP_VERSION) > 0
+                  ? `Latest: v${latestVersionManifest.version}`
+                  : 'New build ready'}
               </span>
             </div>
             <div className="text-[11px] leading-snug text-slate-700">

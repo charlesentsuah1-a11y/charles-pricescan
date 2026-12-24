@@ -12,13 +12,18 @@ const pkgJson = JSON.parse(fs.readFileSync(path.resolve(rootDir, 'package.json')
 };
 const appVersion = String(pkgJson.version || '2.5.0');
 
-export default defineConfig(() => {
+export default defineConfig(({command}) => {
+  const isBuild = command === 'build';
+  const appReleasedAt = new Date().toISOString();
+  const appBuildId = isBuild ? `${appVersion}-${Date.now().toString(36)}` : '';
   return {
     define: {
       __APP_VERSION__: JSON.stringify(appVersion),
-      __APP_RELEASED_AT__: JSON.stringify(new Date().toISOString()),
+      __APP_RELEASED_AT__: JSON.stringify(appReleasedAt),
+      __APP_BUILD_ID__: JSON.stringify(appBuildId),
     },
     build: {
+      target: ['es2020', 'chrome80', 'safari13.1', 'edge80', 'firefox74'],
       cssTarget: ['chrome61', 'safari12', 'ios12', 'edge79', 'firefox60'],
       chunkSizeWarningLimit: 900,
       rolldownOptions: {
@@ -26,12 +31,6 @@ export default defineConfig(() => {
           manualChunks(id) {
             if (id.includes('node_modules/html5-qrcode')) {
               return 'scanner-vendor';
-            }
-            if (id.includes('node_modules/react') || id.includes('node_modules/react-dom')) {
-              return 'react-vendor';
-            }
-            if (id.includes('node_modules/lucide-react')) {
-              return 'icons-vendor';
             }
             return undefined;
           },
@@ -43,15 +42,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: [
-          'apple-touch-icon.png',
-          'demaadi-logo.png',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-          'default-catalog.json',
-          'ads.txt',
-        ],
+        includeAssets: ['ads.txt'],
         manifest: {
           id: '/',
           name: 'Demaadi',
@@ -103,8 +94,13 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           navigateFallbackDenylist: [
             /^\/api\//,
+            /^\/assets\//,
             /^\/health$/,
             /^\/version\.json$/,
+            /^\/sw\.js$/,
+            /^\/registerSW\.js$/,
+            /^\/workbox-/,
+            /^\/manifest\.webmanifest$/,
             /^\/ads\.txt$/,
             /^\/demaadi-user-guide\.pdf$/,
           ],
@@ -177,6 +173,37 @@ export default defineConfig(() => {
           const distAiStudioAssets = path.resolve(distDir, 'assets/aistudio');
           if (fs.existsSync(distAiStudioAssets)) {
             fs.rmSync(distAiStudioAssets, {recursive: true, force: true});
+          }
+          if (isBuild && fs.existsSync(distDir)) {
+            const publicVersionPath = path.resolve(rootDir, 'public/version.json');
+            let baseManifest: {
+              whatsNew?: string[];
+              recommendedAction?: string;
+            } = {};
+            if (fs.existsSync(publicVersionPath)) {
+              try {
+                baseManifest = JSON.parse(fs.readFileSync(publicVersionPath, 'utf8')) as typeof baseManifest;
+              } catch {
+                // Use defaults below
+              }
+            }
+            const generatedManifest = {
+              version: appVersion,
+              buildId: appBuildId,
+              releasedAt: appReleasedAt,
+              whatsNew:
+                Array.isArray(baseManifest.whatsNew) && baseManifest.whatsNew.length > 0
+                  ? baseManifest.whatsNew
+                  : ['Latest improvements and stability updates.'],
+              recommendedAction:
+                baseManifest.recommendedAction ||
+                'Upgrading automatically to keep your scanner and reports on the latest release.',
+            };
+            fs.writeFileSync(
+              path.resolve(distDir, 'version.json'),
+              `${JSON.stringify(generatedManifest, null, 2)}\n`,
+              'utf8',
+            );
           }
         },
       },

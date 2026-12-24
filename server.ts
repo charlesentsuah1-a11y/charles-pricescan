@@ -2877,16 +2877,25 @@ export async function createExpressApp(options?: {
 
   app.get('/api/app/version', (_req, res) => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    const candidateFiles = [
-      path.resolve(__dirname, 'public/version.json'),
-      path.resolve(process.cwd(), 'public/version.json'),
-      path.resolve(__dirname, 'dist/version.json'),
-    ];
+    res.setHeader('Pragma', 'no-cache');
+    const candidateFiles =
+      process.env.NODE_ENV === 'production'
+        ? [
+            path.resolve(__dirname, 'dist/version.json'),
+            path.resolve(process.cwd(), 'dist/version.json'),
+            path.resolve(__dirname, 'public/version.json'),
+          ]
+        : [
+            path.resolve(__dirname, 'public/version.json'),
+            path.resolve(process.cwd(), 'public/version.json'),
+            path.resolve(__dirname, 'dist/version.json'),
+          ];
     for (const filePath of candidateFiles) {
       if (!fs.existsSync(filePath)) continue;
       try {
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
           version?: string;
+          buildId?: string;
           releasedAt?: string;
           whatsNew?: string[];
           recommendedAction?: string;
@@ -2894,6 +2903,7 @@ export async function createExpressApp(options?: {
         res.json({
           ok: true,
           version: parsed.version || CURRENT_APP_VERSION,
+          ...(typeof parsed.buildId === 'string' && parsed.buildId ? {buildId: parsed.buildId} : {}),
           releasedAt: parsed.releasedAt || new Date().toISOString(),
           whatsNew: Array.isArray(parsed.whatsNew) && parsed.whatsNew.length > 0 ? parsed.whatsNew : [...DEFAULT_WHATS_NEW],
           recommendedAction: parsed.recommendedAction || DEFAULT_UPGRADE_RECOMMENDATION,
@@ -3743,22 +3753,33 @@ export async function createExpressApp(options?: {
       app.use(
         express.static(distDir, {
           setHeaders: (res, filePath) => {
+            const baseName = path.basename(filePath);
             if (
-              filePath.endsWith('sw.js') ||
-              filePath.endsWith('index.html') ||
-              filePath.endsWith('version.json')
+              baseName === 'sw.js' ||
+              baseName === 'registerSW.js' ||
+              baseName === 'index.html' ||
+              baseName === 'version.json' ||
+              baseName === 'manifest.webmanifest' ||
+              /^workbox-.*\.js$/i.test(baseName)
             ) {
               res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+              res.setHeader('Pragma', 'no-cache');
             } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
               res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             }
           },
         }),
       );
-      app.get('*', (_req, res) => {
+      app.get('*', (req, res) => {
+        if (req.path.startsWith('/assets/')) {
+          res.status(404).setHeader('Cache-Control', 'no-store');
+          res.type('text/plain').send('Asset not found.');
+          return;
+        }
         const indexFile = path.join(distDir, 'index.html');
         if (fs.existsSync(indexFile)) {
           res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          res.setHeader('Pragma', 'no-cache');
           res.sendFile(indexFile);
         } else {
           res.status(404).send('Build output not found.');

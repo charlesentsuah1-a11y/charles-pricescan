@@ -4060,14 +4060,53 @@ async function handleApiRoute(
 
   // Application Version API
   if (pathname === '/api/app/version' && request.method === 'GET') {
-    const resp = jsonResponse(request, {
+    let manifestPayload: {
+      ok: true;
+      version: string;
+      buildId?: string;
+      releasedAt: string;
+      whatsNew: string[];
+      recommendedAction: string;
+    } = {
       ok: true,
       version: CURRENT_APP_VERSION,
-      releasedAt: new Date().toISOString(),
+      releasedAt: '',
       whatsNew: [...DEFAULT_WHATS_NEW],
       recommendedAction: DEFAULT_UPGRADE_RECOMMENDATION,
-    });
+    };
+    if (env.ASSETS) {
+      try {
+        const versionUrl = new URL('/version.json', request.url);
+        const assetRes = await env.ASSETS.fetch(new Request(versionUrl.toString(), {method: 'GET'}));
+        if (assetRes.ok) {
+          const parsed = (await assetRes.json()) as {
+            version?: string;
+            buildId?: string;
+            releasedAt?: string;
+            whatsNew?: string[];
+            recommendedAction?: string;
+          };
+          manifestPayload = {
+            ok: true,
+            version: parsed.version || CURRENT_APP_VERSION,
+            ...(typeof parsed.buildId === 'string' && parsed.buildId
+              ? {buildId: parsed.buildId}
+              : {}),
+            releasedAt: parsed.releasedAt || '',
+            whatsNew:
+              Array.isArray(parsed.whatsNew) && parsed.whatsNew.length > 0
+                ? parsed.whatsNew
+                : [...DEFAULT_WHATS_NEW],
+            recommendedAction: parsed.recommendedAction || DEFAULT_UPGRADE_RECOMMENDATION,
+          };
+        }
+      } catch {
+        // Fallback to compiled version metadata
+      }
+    }
+    const resp = jsonResponse(request, manifestPayload);
     resp.headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    resp.headers.set('Pragma', 'no-cache');
     return resp;
   }
 
@@ -4675,7 +4714,39 @@ export default {
     }
 
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const pathname = url.pathname;
+      const contentType = assetRes.headers.get('content-type') || '';
+
+      if (pathname.startsWith('/assets/') && contentType.includes('text/html')) {
+        return new Response('Asset not found', {
+          status: 404,
+          headers: {'Cache-Control': 'no-store'},
+        });
+      }
+
+      const headers = new Headers(assetRes.headers);
+      if (
+        pathname === '/' ||
+        pathname === '/index.html' ||
+        pathname === '/sw.js' ||
+        pathname === '/registerSW.js' ||
+        pathname === '/manifest.webmanifest' ||
+        pathname === '/version.json' ||
+        /^\/workbox-.*\.js$/i.test(pathname) ||
+        contentType.includes('text/html')
+      ) {
+        headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+        headers.set('Pragma', 'no-cache');
+      } else if (pathname.startsWith('/assets/') && assetRes.ok) {
+        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+      }
+
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers,
+      });
     }
 
     return new Response('Static assets binding ASSETS is not configured.', {status: 500});
