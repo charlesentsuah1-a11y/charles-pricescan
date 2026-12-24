@@ -2745,50 +2745,70 @@ export default function App() {
           <div
             role="alert"
             aria-live="polite"
-            className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-2 text-amber-950 sm:px-6"
+            data-testid="promo-date-alert-banner"
+            className="demaadi-alert-slot shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1 text-amber-950 sm:px-6"
           >
-            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs font-semibold">
-              <div className="flex min-w-0 flex-1 items-start gap-2">
-                <Bell className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--theme-accent)]" />
-                <div className="min-w-0 space-y-0.5">
-                  <div>
-                    {promoDateAlertSummary.startingCount > 0 && (
-                      <span className="font-extrabold text-[#0F8A4B]">
-                        {promoDateAlertSummary.startingCount}{' '}
-                        {promoDateAlertSummary.startingCount === 1
-                          ? 'promo starts'
-                          : 'promos start'}{' '}
-                        today
+            <div className="mx-auto flex h-full w-full min-w-0 max-w-6xl flex-col justify-center gap-1">
+              <div className="flex min-w-0 items-center gap-2">
+                <Bell className="h-3.5 w-3.5 shrink-0 text-[var(--theme-accent)]" />
+                <div
+                  tabIndex={0}
+                  aria-label="Promo alerts — scroll horizontally to view all"
+                  className="demaadi-alert-scroll flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap text-xs font-semibold leading-tight"
+                >
+                  {promoDateAlertSummary.startingCount > 0 && (
+                    <span className="shrink-0 font-extrabold text-[#0F8A4B]">
+                      {promoDateAlertSummary.startingCount}{' '}
+                      {promoDateAlertSummary.startingCount === 1
+                        ? 'promo starts'
+                        : 'promos start'}{' '}
+                      today
+                    </span>
+                  )}
+                  {promoDateAlertSummary.startingCount > 0 &&
+                    promoDateAlertSummary.endingCount > 0 && (
+                      <span className="shrink-0 text-amber-700">·</span>
+                    )}
+                  {promoDateAlertSummary.endingCount > 0 && (
+                    <span className="shrink-0 font-extrabold text-[#C8161D]">
+                      {promoDateAlertSummary.endingCount} ending / ended (3-day alert)
+                    </span>
+                  )}
+                  {promoDateAlertSummary.endedPast7DaysCount > 0 && (
+                    <>
+                      {(promoDateAlertSummary.startingCount > 0 ||
+                        promoDateAlertSummary.endingCount > 0) && (
+                        <span className="shrink-0 text-amber-700">·</span>
+                      )}
+                      <span className="shrink-0 font-extrabold text-rose-700">
+                        {promoDateAlertSummary.endedPast7DaysCount} ended past 7d
                       </span>
-                    )}
-                    {promoDateAlertSummary.startingCount > 0 &&
-                      promoDateAlertSummary.endingCount > 0 && <span className="mx-1.5">·</span>}
-                    {promoDateAlertSummary.endingCount > 0 && (
-                      <span className="font-extrabold text-[#C8161D]">
-                        {promoDateAlertSummary.endingCount} ending / ended (3-day alert)
-                      </span>
-                    )}
-                    {promoDateAlertSummary.endedPast7DaysCount > 0 && (
-                      <>
-                        {(promoDateAlertSummary.startingCount > 0 ||
-                          promoDateAlertSummary.endingCount > 0) && (
-                          <span className="mx-1.5">·</span>
-                        )}
-                        <span className="font-extrabold text-rose-700">
-                          {promoDateAlertSummary.endedPast7DaysCount} ended past 7d
-                        </span>
-                      </>
-                    )}
-                  </div>
+                    </>
+                  )}
                   {promoDateAlertSummary.reducedToClearCount > 0 && (
-                    <div className="text-[11px] font-bold text-amber-900">
-                      Reduced to Clear ({promoDateAlertSummary.reducedToClearCount}):{' '}
-                      {promoDateAlertSummary.reducedToClearMessage}
-                    </div>
+                    <>
+                      {(promoDateAlertSummary.startingCount > 0 ||
+                        promoDateAlertSummary.endingCount > 0 ||
+                        promoDateAlertSummary.endedPast7DaysCount > 0) && (
+                        <span className="shrink-0 text-amber-700">·</span>
+                      )}
+                      <span className="shrink-0 font-bold text-amber-900">
+                        Reduced to Clear ({promoDateAlertSummary.reducedToClearCount}):{' '}
+                        {promoDateAlertSummary.reducedToClearMessage}
+                      </span>
+                    </>
                   )}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setPromoAlertBannerDismissedDate(promoDateAlertSummary.dateStr)}
+                  aria-label="Dismiss promo date alert"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-amber-800 hover:bg-amber-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <div className="demaadi-alert-scroll flex min-w-0 items-center gap-1.5 whitespace-nowrap">
                 {promoDateAlertSummary.startingCount > 0 && (
                   <button
                     type="button"
@@ -2799,7 +2819,7 @@ export default function App() {
                       setReportPresetNonce((n) => n + 1);
                       setActivePanel('reports');
                     }}
-                    className="rounded-lg bg-[#0F8A4B] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#0b703c] whitespace-nowrap"
+                    className="shrink-0 rounded-lg bg-[#0F8A4B] px-2.5 py-0.5 text-[11px] font-bold text-white hover:bg-[#0b703c] whitespace-nowrap"
                   >
                     Starting
                   </button>
@@ -2814,7 +2834,7 @@ export default function App() {
                       setReportPresetNonce((n) => n + 1);
                       setActivePanel('reports');
                     }}
-                    className="rounded-lg bg-[#C8161D] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#a91218] whitespace-nowrap"
+                    className="shrink-0 rounded-lg bg-[#C8161D] px-2.5 py-0.5 text-[11px] font-bold text-white hover:bg-[#a91218] whitespace-nowrap"
                   >
                     Ended (3d)
                   </button>
@@ -2829,7 +2849,7 @@ export default function App() {
                       setReportPresetNonce((n) => n + 1);
                       setActivePanel('reports');
                     }}
-                    className="rounded-lg bg-rose-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-800 whitespace-nowrap"
+                    className="shrink-0 rounded-lg bg-rose-700 px-2.5 py-0.5 text-[11px] font-bold text-white hover:bg-rose-800 whitespace-nowrap"
                   >
                     Past 7d
                   </button>
@@ -2844,19 +2864,11 @@ export default function App() {
                       setReportPresetNonce((n) => n + 1);
                       setActivePanel('reports');
                     }}
-                    className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700 whitespace-nowrap"
+                    className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-0.5 text-[11px] font-bold text-white hover:bg-amber-700 whitespace-nowrap"
                   >
                     Reduced
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setPromoAlertBannerDismissedDate(promoDateAlertSummary.dateStr)}
-                  aria-label="Dismiss promo date alert"
-                  className="flex h-6 w-6 items-center justify-center rounded text-amber-800 hover:bg-amber-100"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
               </div>
             </div>
           </div>

@@ -291,6 +291,32 @@ html[data-theme-mode="light"] .focus\:border-\[\#C8161D\]:focus {
   overflow: hidden !important;
 }
 
+/* Lock promo alert strip to 2.5cm height and allow smooth horizontal scrolling */
+.demaadi-alert-slot {
+  box-sizing: border-box !important;
+  flex: 0 0 2.5cm !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  height: 2.5cm !important;
+  min-height: 2.5cm !important;
+  max-height: 2.5cm !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+.demaadi-alert-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.demaadi-alert-scroll::-webkit-scrollbar {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-scan-sweep,
   .animate-ad-scroll-left,
