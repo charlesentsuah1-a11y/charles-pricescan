@@ -2964,23 +2964,35 @@ export default function App() {
                 </span>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <div className="hidden h-1.5 w-20 overflow-hidden rounded-full bg-slate-100 sm:block">
-                <div
-                  className={`h-full rounded-full ${
-                    (dailySyncStatus.failedCount ?? 0) > 0
-                      ? 'bg-amber-500'
-                      : dailySyncStatus.lastSyncAt
-                        ? 'bg-[#0F8A4B]'
-                        : 'bg-slate-300'
-                  }`}
-                  style={{width: dailySyncStatus.lastSyncAt ? '100%' : '0%'}}
-                />
-              </div>
-              <span className="font-mono text-[10px] font-bold text-slate-700 tabular-nums">
-                {dailySyncStatus.lastSyncAt ? '100%' : '0%'}
-              </span>
-            </div>
+            {(() => {
+              const done = dailySyncStatus.checkedCount || dailySyncStatus.scannedCount || 0;
+              const total = Math.max(done, dbStats?.totalItems || 0);
+              const failed = dailySyncStatus.failedCount || 0;
+              const effectiveDone = failed > 0 && done >= total && total > 0 ? total - failed : done;
+              const stripPct = total > 0 ? computeExactPercent(Math.max(0, effectiveDone), total) : 0;
+              const stripLabel = total > 0 ? formatExactPercent(Math.max(0, effectiveDone), total) : '0%';
+              return (
+                <div className="flex shrink-0 items-center gap-2">
+                  <div className="hidden h-1.5 w-20 overflow-hidden rounded-full bg-slate-100 sm:block">
+                    <div
+                      className={`h-full rounded-full ${
+                        failed > 0
+                          ? 'bg-amber-500'
+                          : stripPct >= 100
+                            ? 'bg-[#0F8A4B]'
+                            : dailySyncStatus.lastSyncAt
+                              ? 'bg-[var(--theme-accent)]'
+                              : 'bg-slate-300'
+                      }`}
+                      style={{width: `${stripPct}%`}}
+                    />
+                  </div>
+                  <span className="font-mono text-[10px] font-bold text-slate-700 tabular-nums">
+                    {stripLabel}
+                  </span>
+                </div>
+              );
+            })()}
           </div>
         </button>
       )}

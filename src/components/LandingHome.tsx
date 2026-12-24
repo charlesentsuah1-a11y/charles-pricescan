@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -53,330 +53,313 @@ export function LandingHome({
   onOpenUserGuide,
 }: LandingHomeProps) {
   const [showThemePicker, setShowThemePicker] = useState(false);
+  const pickerWrapRef = useRef<HTMLDivElement | null>(null);
   const firstName = (user.fullName || user.username || 'Staff').trim().split(/\s+/)[0];
   const hasUrgent7 = expiring7DaysCount > 0;
   const hasUrgent14 = expiring14DaysCount > 0;
-  const isEnlarged = textScale > 1.1;
+  const isEnlarged = textScale > 1.15;
   const activeTheme = getAppTheme(themeId);
+
+  useEffect(() => {
+    if (!showThemePicker) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (pickerWrapRef.current && !pickerWrapRef.current.contains(e.target as Node)) {
+        setShowThemePicker(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowThemePicker(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showThemePicker]);
 
   return (
     <div
-      className={`flex w-full flex-1 flex-col bg-[var(--theme-surface)] ${
+      className={`flex w-full flex-1 flex-col bg-[var(--theme-workspace)] ${
         isEnlarged ? 'min-h-full overflow-y-auto' : 'h-full min-h-0 overflow-hidden'
       }`}
     >
-      {/* Full-Width Flush Workspace Header */}
-      <section className="relative w-full shrink-0 border-b border-slate-200 bg-[var(--theme-surface)] px-3 py-2 sm:px-5 sm:py-2.5">
-        <div
-          className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-medium text-slate-500"
-          style={scaledClampStyle(0.6875, 2.2, 0.75, textScale, 1.25)}
-        >
-          <span>Welcome, {firstName}</span>
-          {user.storeBranch && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className={isEnlarged ? 'break-words' : 'truncate'}>{user.storeBranch}</span>
-            </>
-          )}
-          {(connectionIssue ? connectionIssue !== 'none' : !isOnline) && (
-            <>
-              <span aria-hidden="true">·</span>
-              <ConnectionLostBadge
-                issue={connectionIssue ?? (isOnline ? 'none' : 'internet')}
-                variant="inline"
-              />
-            </>
-          )}
-        </div>
+      {/* Compact Header Strip — Greeting & Quick Utility Buttons */}
+      <section className="relative z-20 shrink-0 border-b border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 sm:px-5 sm:py-2.5 lg:px-6">
+        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div
+              className="flex flex-wrap items-center gap-x-1.5 font-medium text-[var(--theme-ink-muted)]"
+              style={scaledClampStyle(0.6875, 1.8, 0.78, textScale, 1.2)}
+            >
+              <span className="truncate">Welcome, {firstName}</span>
+              {user.storeBranch && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate">{user.storeBranch}</span>
+                </>
+              )}
+              {(connectionIssue ? connectionIssue !== 'none' : !isOnline) && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <ConnectionLostBadge
+                    issue={connectionIssue ?? (isOnline ? 'none' : 'internet')}
+                    variant="inline"
+                  />
+                </>
+              )}
+            </div>
+            <h2
+              className="truncate font-display font-extrabold tracking-tight text-[var(--theme-ink)]"
+              style={scaledClampStyle(1.02, 2.8, 1.38, textScale, 1.15)}
+            >
+              Store Operations
+            </h2>
+          </div>
 
-        <div className="mt-0.5 flex flex-wrap items-center justify-between gap-2">
-          <h2
-            className={`min-w-0 font-display font-extrabold tracking-tight text-[var(--theme-ink)] ${
-              isEnlarged ? 'break-words' : 'truncate'
-            }`}
-            style={scaledClampStyle(1.0625, 4.2, 1.5, textScale, 1.18)}
-          >
-            Choose an operation
-          </h2>
-
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div ref={pickerWrapRef} className="relative flex shrink-0 items-center gap-1.5 sm:gap-2">
             {onThemeChange && (
               <button
                 type="button"
                 onClick={() => setShowThemePicker((prev) => !prev)}
                 aria-expanded={showThemePicker}
-                aria-label={`Change app color theme (current: ${activeTheme.name})`}
+                aria-label={`Change color theme (current: ${activeTheme.name})`}
                 title={`Theme: ${activeTheme.name}`}
-                className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 font-bold text-[var(--theme-ink)] transition-colors hover:border-[var(--theme-accent)]/50 hover:bg-slate-50 sm:min-h-9"
-                style={scaledClampStyle(0.6875, 2.1, 0.75, textScale, 1.15)}
+                className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-alt)] px-2.5 py-1.5 text-xs font-bold text-[var(--theme-ink)] transition-colors hover:border-[var(--theme-accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-accent)] whitespace-nowrap"
               >
-                <Palette className="h-3.5 w-3.5 shrink-0 text-[var(--theme-accent)] sm:h-4 sm:w-4" />
-                <span className="hidden whitespace-nowrap sm:inline">Theme</span>
+                <span className="flex shrink-0 overflow-hidden rounded border border-black/15">
+                  {activeTheme.swatches.slice(0, 2).map((hex) => (
+                    <span key={hex} className="h-3 w-1.5" style={{backgroundColor: hex}} />
+                  ))}
+                </span>
+                <Palette className="h-3.5 w-3.5 shrink-0 text-[var(--theme-accent)] sm:hidden" />
+                <span>Theme</span>
               </button>
             )}
 
             <button
               type="button"
               onClick={onOpenUserGuide}
-              aria-label="Open pictorial PDF user guide"
-              title="View or download the pictorial PDF user guide"
-              className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 font-bold text-[var(--theme-ink)] transition-colors hover:border-[var(--theme-accent)]/50 hover:bg-slate-50 sm:min-h-9 sm:px-3.5"
-              style={scaledClampStyle(0.6875, 2.1, 0.75, textScale, 1.15)}
+              aria-label="Open visual app user guide"
+              title="Open the 4-page visual app guide"
+              className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-alt)] px-2.5 py-1.5 text-xs font-bold text-[var(--theme-ink)] transition-colors hover:border-[var(--theme-accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-accent)] whitespace-nowrap sm:px-3"
             >
-              <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--theme-accent)] sm:h-4 sm:w-4" />
-              <span className="whitespace-nowrap sm:hidden">PDF Guide</span>
-              <span className="hidden whitespace-nowrap sm:inline">User Guide (PDF)</span>
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--theme-accent)]" />
+              <span>Guide</span>
             </button>
+
+            {/* Overlay Theme Picker — never pushes layout down or creates scroll */}
+            {showThemePicker && onThemeChange && (
+              <div
+                role="dialog"
+                aria-label="Choose app color theme"
+                className="absolute top-full right-0 z-40 mt-2 w-[min(92vw,420px)] rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-surface)] p-2.5 shadow-xl"
+              >
+                <p className="mb-2 px-1 text-[11px] font-bold text-[var(--theme-ink-muted)]">
+                  Select a Theme (9 Palettes)
+                </p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {APP_THEMES.map((theme) => {
+                    const isSelected = theme.id === themeId;
+                    return (
+                      <button
+                        key={theme.id}
+                        type="button"
+                        onClick={() => {
+                          onThemeChange(theme.id);
+                          setShowThemePicker(false);
+                        }}
+                        aria-pressed={isSelected}
+                        className={`flex flex-col gap-1 rounded-xl border p-1.5 text-left transition-colors ${
+                          isSelected
+                            ? 'border-[var(--theme-ink)] bg-[var(--theme-surface-alt)] ring-1 ring-[var(--theme-ink)]/25'
+                            : 'border-[var(--theme-border)] bg-[var(--theme-surface)] hover:border-[var(--theme-accent)]'
+                        }`}
+                      >
+                        <span className="flex h-3.5 w-full overflow-hidden rounded border border-black/15">
+                          {theme.swatches.map((hex) => (
+                            <span key={hex} className="flex-1" style={{backgroundColor: hex}} />
+                          ))}
+                        </span>
+                        <span className="flex w-full items-center justify-between gap-1">
+                          <span className="truncate text-[10px] font-bold text-[var(--theme-ink)]">
+                            {theme.name}
+                          </span>
+                          {isSelected && (
+                            <Check className="h-3 w-3 shrink-0 text-[var(--theme-ink)]" />
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         </div>
-
-        {/* Inline System-Generated Theme Picker (9 Themes) */}
-        {showThemePicker && onThemeChange && (
-          <div className="mt-2.5 grid grid-cols-2 gap-1.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-alt)] p-2 sm:grid-cols-3 lg:grid-cols-5">
-            {APP_THEMES.map((theme) => {
-              const isSelected = theme.id === themeId;
-              return (
-                <button
-                  key={theme.id}
-                  type="button"
-                  onClick={() => {
-                    onThemeChange(theme.id);
-                    setShowThemePicker(false);
-                  }}
-                  aria-pressed={isSelected}
-                  className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left transition-colors ${
-                    isSelected
-                      ? 'border-[var(--theme-ink)] bg-[var(--theme-surface)] ring-1 ring-[var(--theme-ink)]/25'
-                      : 'border-[var(--theme-border)] bg-[var(--theme-surface)] hover:border-[var(--theme-accent)]'
-                  }`}
-                >
-                  <span className="flex shrink-0 overflow-hidden rounded-md border border-black/15">
-                    {theme.swatches.map((hex) => (
-                      <span key={hex} className="h-5 w-2" style={{backgroundColor: hex}} />
-                    ))}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[11px] font-bold text-[var(--theme-ink)]">
-                    {theme.name}
-                  </span>
-                  {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--theme-ink)]" />}
-                </button>
-              );
-            })}
-          </div>
-        )}
       </section>
 
-      {/* Full-Bleed Three Operation Panels — covers 100% of remaining screen */}
+      {/* Main Single-View Workspace: 3 Balanced Cards with Explicit Action Buttons */}
       <section
-        aria-label="Store operations"
-        className={`grid w-full flex-1 grid-cols-1 gap-0 md:grid-cols-3 ${
+        aria-label="Primary store operations"
+        className={`mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-2 p-2.5 sm:gap-3 sm:p-4 md:grid-cols-3 lg:gap-5 lg:p-6 ${
           isEnlarged ? 'min-h-fit auto-rows-fr md:grid-rows-1' : 'min-h-0 grid-rows-3 md:grid-rows-1'
         }`}
       >
         {/* 01. Stock Details */}
-        <button
-          type="button"
+        <article
           onClick={onOpenStockDetails}
           style={{
             backgroundColor: 'var(--theme-tile-1-bg)',
             borderColor: 'var(--theme-tile-1-border)',
             color: 'var(--theme-tile-1-ink)',
           }}
-          className={`group flex h-full w-full flex-col justify-between gap-1.5 border-b px-4 py-3 text-left transition-opacity duration-150 hover:opacity-95 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-white active:opacity-90 md:border-r md:border-b-0 md:px-7 md:py-8 ${
-            isEnlarged ? 'overflow-visible' : 'min-h-0 overflow-hidden'
-          }`}
+          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-transform duration-150 active:scale-[0.99] sm:p-4 lg:p-6"
         >
-          <div className="flex w-full items-center justify-between gap-2 md:items-start">
-            <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white md:h-14 md:w-14">
-                <ScanBarcode className="h-5 w-5 md:h-7 md:w-7" />
-              </div>
-              <div className="min-w-0">
-                <p
-                  className="font-semibold tracking-wide"
-                  style={{
-                    ...scaledClampStyle(0.66, 2.2, 0.78, textScale, 1.2),
-                    color: 'var(--theme-tile-1-muted)',
-                  }}
-                >
-                  01 · Barcode &amp; Price Lookup
-                </p>
-                <h3
-                  className="font-display font-extrabold tracking-tight text-white md:mt-1"
-                  style={scaledClampStyle(1.06, 4.1, 1.5, textScale, 1.15)}
-                >
-                  Stock Details
-                </h3>
-              </div>
+          <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white md:h-12 md:w-12">
+              <ScanBarcode className="h-5 w-5 md:h-6 md:w-6" />
             </div>
-
-            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-transform duration-150 group-hover:translate-x-0.5 md:hidden">
-              <ArrowRight className="h-4 w-4" />
-            </span>
+            <div className="min-w-0">
+              <p
+                className="font-semibold"
+                style={{
+                  ...scaledClampStyle(0.66, 1.8, 0.78, textScale, 1.2),
+                  color: 'var(--theme-tile-1-muted)',
+                }}
+              >
+                01 · Barcode &amp; Price Lookup
+              </p>
+              <h3
+                className="truncate font-display font-extrabold tracking-tight text-white md:mt-0.5"
+                style={scaledClampStyle(1.06, 2.8, 1.48, textScale, 1.15)}
+              >
+                Stock Details
+              </h3>
+              <p
+                className="mt-0.5 hidden text-xs leading-snug md:mt-2 md:block md:text-sm"
+                style={{color: 'var(--theme-tile-1-muted)'}}
+              >
+                Scan a barcode or enter an item code to check selling prices, promos, clearance alerts, and live stock.
+              </p>
+            </div>
           </div>
 
           <p
-            className={isEnlarged ? 'break-words' : 'line-clamp-2 md:line-clamp-none'}
-            style={{
-              ...scaledClampStyle(0.75, 2.5, 1, textScale, 1.32),
-              color: 'var(--theme-tile-1-muted)',
-            }}
+            className="truncate text-[11px] font-medium md:hidden"
+            style={{color: 'var(--theme-tile-1-muted)'}}
           >
-            Scan barcodes or enter item codes to check selling price, promo price, and live stock.
+            Prices, promos, clearance &amp; live stock quantities
           </p>
 
-          <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-white/25 pt-2 font-semibold md:pt-4">
+          <div className="flex w-full items-center justify-between gap-2 border-t border-white/20 pt-2 md:pt-3.5">
             <span
-              className={isEnlarged ? 'break-words' : 'truncate'}
-              style={{
-                ...scaledClampStyle(0.69, 2.2, 0.875, textScale, 1.2),
-                color: 'var(--theme-tile-1-muted)',
-              }}
+              className="hidden text-[11px] font-semibold lg:inline"
+              style={{color: 'var(--theme-tile-1-muted)'}}
             >
-              Scan online · Enter code offline
+              Online &amp; offline ready
             </span>
-            <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2.5 py-1 font-bold whitespace-nowrap transition-colors group-hover:bg-slate-50 md:px-3.5 md:py-1.5"
-              style={{
-                ...scaledClampStyle(0.69, 2.1, 0.78, textScale, 1.1),
-                color: 'var(--theme-tile-1-btn-ink)',
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenStockDetails();
               }}
+              style={{color: 'var(--theme-tile-1-btn-ink)'}}
+              className="inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-white px-3.5 py-1.5 text-xs font-extrabold shadow-xs transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap md:w-auto md:min-h-10 md:px-4"
             >
-              <span>Open</span>
-              <ArrowRight className="h-3 w-3 transition-transform duration-150 group-hover:translate-x-0.5 md:h-3.5 md:w-3.5" />
-            </span>
+              <span>Open Stock Details</span>
+              <ArrowRight className="h-3.5 w-3.5 shrink-0 transition-transform duration-150 group-hover:translate-x-0.5" />
+            </button>
           </div>
-        </button>
+        </article>
 
         {/* 02. Stock Receipt & Expiry */}
-        <div
-          role="button"
-          tabIndex={0}
+        <article
           onClick={onOpenReceiving}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onOpenReceiving();
-            }
-          }}
           style={{
             backgroundColor: 'var(--theme-tile-2-bg)',
             borderColor: 'var(--theme-tile-2-border)',
+            color: 'var(--theme-tile-2-ink)',
           }}
-          className={`group flex h-full w-full cursor-pointer flex-col justify-between border-b text-left transition-opacity duration-150 hover:opacity-95 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#422006] md:border-r md:border-b-0 ${
-            isEnlarged ? 'overflow-visible' : 'min-h-0 overflow-hidden'
-          }`}
+          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-transform duration-150 active:scale-[0.99] sm:p-4 lg:p-6"
         >
-          <div className="flex min-h-0 flex-1 flex-col justify-center gap-1 px-4 py-1.5 md:justify-between md:px-7 md:pt-8 md:pb-6">
-            <div className="flex w-full items-center justify-between gap-2 md:items-start">
-              <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
-                <div
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-white md:h-14 md:w-14"
-                  style={{backgroundColor: 'var(--theme-tile-2-badge-bg)'}}
-                >
-                  <PackagePlus className="h-5 w-5 md:h-7 md:w-7" />
-                </div>
-                <div className="min-w-0">
-                  <p
-                    className="font-bold tracking-wide"
-                    style={{
-                      ...scaledClampStyle(0.66, 2.2, 0.78, textScale, 1.2),
-                      color: 'var(--theme-tile-2-muted)',
-                    }}
-                  >
-                    02 · Incoming Deliveries
-                  </p>
-                  <h3
-                    className={`font-display font-extrabold tracking-tight md:mt-1 ${
-                      isEnlarged ? 'break-words' : 'truncate'
-                    }`}
-                    style={{
-                      ...scaledClampStyle(1, 3.9, 1.5, textScale, 1.15),
-                      color: 'var(--theme-tile-2-ink)',
-                    }}
-                  >
-                    Stock Receipt &amp; Expiry
-                  </h3>
-                </div>
-              </div>
-
-              <span
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/10 transition-transform duration-150 group-hover:translate-x-0.5 md:hidden"
+          <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
+            <div
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white md:h-12 md:w-12"
+              style={{backgroundColor: 'var(--theme-tile-2-badge-bg)'}}
+            >
+              <PackagePlus className="h-5 w-5 md:h-6 md:w-6" />
+            </div>
+            <div className="min-w-0">
+              <p
+                className="font-bold"
+                style={{
+                  ...scaledClampStyle(0.66, 1.8, 0.78, textScale, 1.2),
+                  color: 'var(--theme-tile-2-muted)',
+                }}
+              >
+                02 · Incoming Deliveries
+              </p>
+              <h3
+                className="truncate font-display font-extrabold tracking-tight md:mt-0.5"
+                style={{
+                  ...scaledClampStyle(1.02, 2.8, 1.48, textScale, 1.15),
+                  color: 'var(--theme-tile-2-ink)',
+                }}
+              >
+                Stock Receipt &amp; Expiry
+              </h3>
+              <p
+                className="mt-0.5 hidden text-xs font-medium leading-snug md:mt-2 md:block md:text-sm"
                 style={{color: 'var(--theme-tile-2-ink)'}}
               >
-                <ArrowRight className="h-4 w-4" />
-              </span>
+                Log arriving cartons by code or name and track expiry dates before items go out of date.
+              </p>
             </div>
-
-            <p
-              className={`font-medium ${isEnlarged ? 'break-words' : 'line-clamp-2 md:line-clamp-none'}`}
-              style={{
-                ...scaledClampStyle(0.72, 2.5, 1, textScale, 1.3),
-                color: 'var(--theme-tile-2-ink)',
-              }}
-            >
-              Record received cartons, quantities, and expiry dates by department.
-            </p>
           </div>
 
-          <div
-            role={hasUrgent7 || hasUrgent14 ? 'status' : undefined}
-            aria-label={`Expiry alert: ${expiring7DaysCount} expiring in next 7 days, ${expiring14DaysCount} expiring in next 14 days`}
-            style={{
-              backgroundColor: 'var(--theme-tile-2-footer)',
-              borderColor: 'var(--theme-tile-2-border)',
-            }}
-            className="flex shrink-0 flex-col gap-1 border-t px-4 py-1.5 md:gap-3 md:px-7 md:py-5"
-          >
-            <div
-              className="flex flex-wrap items-center justify-between gap-1 font-bold"
-              style={{
-                ...scaledClampStyle(0.69, 2.2, 0.78, textScale, 1.2),
-                color: 'var(--theme-tile-2-ink)',
-              }}
-            >
-              <span className="inline-flex items-center gap-1.5">
+          <div className="flex flex-col gap-1.5 border-t border-black/15 pt-2 md:gap-2.5 md:pt-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className="inline-flex items-center gap-1 text-[11px] font-bold"
+                style={{color: 'var(--theme-tile-2-ink)'}}
+              >
                 <AlertTriangle
                   className={`h-3.5 w-3.5 shrink-0 ${
-                    hasUrgent7 ? 'text-[#C8161D]' : hasUrgent14 ? 'text-[#B45309]' : 'text-[#78350F]'
+                    hasUrgent7
+                      ? 'text-[#C8161D]'
+                      : hasUrgent14
+                        ? 'text-[#9A3412]'
+                        : 'text-[#5C3A00]'
                   }`}
                 />
-                <span>Expiry Alerts</span>
+                <span>Quick Alerts</span>
               </span>
               <span
-                className="hidden font-semibold md:inline"
+                className="text-[11px] font-semibold tabular-nums"
                 style={{color: 'var(--theme-tile-2-muted)'}}
               >
-                Receive stock →
+                {receiptsCount.toLocaleString()} logged
               </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 md:gap-3">
+            <div className="grid grid-cols-3 gap-1.5 md:grid-cols-2 md:gap-2">
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenExpiryAlert('7days');
                 }}
-                title="View items expiring in the next 7 days"
-                className={`flex min-h-7 items-center justify-between gap-1 rounded-xl border px-3 py-1 font-bold transition-colors md:min-h-11 md:px-4 ${
+                title="View items expiring in next 7 days"
+                className={`flex min-h-9 items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-[11px] font-extrabold transition-colors whitespace-nowrap md:justify-between md:px-3 ${
                   hasUrgent7
                     ? 'border-[#C8161D] bg-[#C8161D] text-white hover:bg-[#A91218]'
-                    : 'border-black/15 bg-white text-[#2E1600] hover:bg-amber-50'
+                    : 'border-black/15 bg-white text-[#1E1400] hover:bg-white/90'
                 }`}
               >
-                <span
-                  className="whitespace-nowrap"
-                  style={scaledClampStyle(0.72, 2.2, 0.875, textScale, 1.15)}
-                >
-                  7 days
-                </span>
-                <span
-                  className="font-mono font-extrabold tabular-nums"
-                  style={scaledClampStyle(0.82, 2.6, 1, textScale, 1.1)}
-                >
-                  {expiring7DaysCount}
-                </span>
+                <span>7 Days</span>
+                <span className="font-mono tabular-nums">{expiring7DaysCount}</span>
               </button>
 
               <button
@@ -385,148 +368,128 @@ export function LandingHome({
                   e.stopPropagation();
                   onOpenExpiryAlert('14days');
                 }}
-                title="View items expiring in the next 14 days"
-                className={`flex min-h-7 items-center justify-between gap-1 rounded-xl border px-3 py-1 font-bold transition-colors md:min-h-11 md:px-4 ${
+                title="View items expiring in next 14 days"
+                className={`flex min-h-9 items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-[11px] font-extrabold transition-colors whitespace-nowrap md:justify-between md:px-3 ${
                   hasUrgent14
                     ? 'border-[#B45309] bg-[#B45309] text-white hover:bg-[#92400E]'
-                    : 'border-black/15 bg-white text-[#2E1600] hover:bg-amber-50'
+                    : 'border-black/15 bg-white text-[#1E1400] hover:bg-white/90'
                 }`}
               >
-                <span
-                  className="whitespace-nowrap"
-                  style={scaledClampStyle(0.72, 2.2, 0.875, textScale, 1.15)}
-                >
-                  14 days
-                </span>
-                <span
-                  className="font-mono font-extrabold tabular-nums"
-                  style={scaledClampStyle(0.82, 2.6, 1, textScale, 1.1)}
-                >
-                  {expiring14DaysCount}
-                </span>
+                <span>14 Days</span>
+                <span className="font-mono tabular-nums">{expiring14DaysCount}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenReceiving();
+                }}
+                style={{backgroundColor: 'var(--theme-tile-2-badge-bg)'}}
+                className="inline-flex min-h-9 items-center justify-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-extrabold text-white shadow-xs transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E1400] whitespace-nowrap md:col-span-2 md:min-h-10 md:text-xs"
+              >
+                <span>Receive Stock</span>
+                <ArrowRight className="h-3.5 w-3.5 shrink-0" />
               </button>
             </div>
           </div>
-        </div>
+        </article>
 
         {/* 03. Generate Report */}
-        <button
-          type="button"
+        <article
           onClick={onOpenReports}
           style={{
             backgroundColor: 'var(--theme-tile-3-bg)',
+            borderColor: 'var(--theme-tile-1-border)',
             color: 'var(--theme-tile-3-ink)',
           }}
-          className={`group flex h-full w-full flex-col justify-between gap-1.5 px-4 py-3 text-left transition-opacity duration-150 hover:opacity-95 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-white active:opacity-90 md:px-7 md:py-8 ${
-            isEnlarged ? 'overflow-visible' : 'min-h-0 overflow-hidden'
-          }`}
+          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-transform duration-150 active:scale-[0.99] sm:p-4 lg:p-6"
         >
-          <div className="flex w-full items-center justify-between gap-2 md:items-start">
-            <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white md:h-14 md:w-14">
-                <FileSpreadsheet className="h-5 w-5 md:h-7 md:w-7" />
-              </div>
-              <div className="min-w-0">
-                <p
-                  className="font-semibold tracking-wide"
-                  style={{
-                    ...scaledClampStyle(0.66, 2.2, 0.78, textScale, 1.2),
-                    color: 'var(--theme-tile-3-muted)',
-                  }}
-                >
-                  03 · Analytics &amp; Export
-                </p>
-                <h3
-                  className="font-display font-extrabold tracking-tight text-white md:mt-1"
-                  style={scaledClampStyle(1.06, 4.1, 1.5, textScale, 1.15)}
-                >
-                  Generate Report
-                </h3>
-              </div>
+          <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white md:h-12 md:w-12">
+              <FileSpreadsheet className="h-5 w-5 md:h-6 md:w-6" />
             </div>
-
-            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-transform duration-150 group-hover:translate-x-0.5 md:hidden">
-              <ArrowRight className="h-4 w-4" />
-            </span>
+            <div className="min-w-0">
+              <p
+                className="font-semibold"
+                style={{
+                  ...scaledClampStyle(0.66, 1.8, 0.78, textScale, 1.2),
+                  color: 'var(--theme-tile-3-muted)',
+                }}
+              >
+                03 · Reports &amp; Exports
+              </p>
+              <h3
+                className="truncate font-display font-extrabold tracking-tight text-white md:mt-0.5"
+                style={scaledClampStyle(1.06, 2.8, 1.48, textScale, 1.15)}
+              >
+                Generate Report
+              </h3>
+              <p
+                className="mt-0.5 hidden text-xs leading-snug md:mt-2 md:block md:text-sm"
+                style={{color: 'var(--theme-tile-3-muted)'}}
+              >
+                Filter by main department with guided suggestions and export PDF, Excel, or CSV.
+              </p>
+            </div>
           </div>
 
-          <p
-            className={isEnlarged ? 'break-words' : 'line-clamp-2 md:line-clamp-none'}
-            style={{
-              ...scaledClampStyle(0.75, 2.5, 1, textScale, 1.32),
-              color: 'var(--theme-tile-3-muted)',
-            }}
-          >
-            Filter price, promo, and expiry reports and export to PDF, Excel, or CSV.
-          </p>
-
-          <div className="flex flex-col gap-2 border-t border-white/25 pt-2 md:gap-3 md:pt-4">
+          <div className="flex flex-col gap-2 border-t border-white/20 pt-2 md:gap-3 md:pt-3.5">
             <div className="grid grid-cols-3 gap-2">
               <div className="min-w-0">
-                <p
-                  className="font-mono font-extrabold text-white tabular-nums"
-                  style={scaledClampStyle(0.94, 3, 1.25, textScale, 1.15)}
-                >
+                <p className="font-mono text-sm font-extrabold text-white tabular-nums sm:text-base md:text-lg">
                   {expiryRegisterCount > 0 ? expiryRegisterCount.toLocaleString() : '0'}
                 </p>
                 <p
-                  className="font-medium md:mt-0.5"
-                  style={{
-                    ...scaledClampStyle(0.66, 2, 0.78, textScale, 1.2),
-                    color: 'var(--theme-tile-3-muted)',
-                  }}
+                  className="truncate text-[10px] font-medium sm:text-[11px]"
+                  style={{color: 'var(--theme-tile-3-muted)'}}
                 >
                   Register lots
                 </p>
               </div>
               <div className="min-w-0 border-l border-white/25 pl-2">
-                <p
-                  className="font-mono font-extrabold text-white tabular-nums"
-                  style={scaledClampStyle(0.94, 3, 1.25, textScale, 1.15)}
-                >
+                <p className="font-mono text-sm font-extrabold text-white tabular-nums sm:text-base md:text-lg">
                   {receiptsCount.toLocaleString()}
                 </p>
                 <p
-                  className="font-medium md:mt-0.5"
-                  style={{
-                    ...scaledClampStyle(0.66, 2, 0.78, textScale, 1.2),
-                    color: 'var(--theme-tile-3-muted)',
-                  }}
+                  className="truncate text-[10px] font-medium sm:text-[11px]"
+                  style={{color: 'var(--theme-tile-3-muted)'}}
                 >
                   {receiptsCount === 1 ? 'Receipt' : 'Receipts'}
                 </p>
               </div>
               <div className="min-w-0 border-l border-white/25 pl-2">
                 <p
-                  className="font-mono font-extrabold tabular-nums"
+                  className="font-mono text-sm font-extrabold tabular-nums sm:text-base md:text-lg"
                   style={{
-                    ...scaledClampStyle(0.94, 3, 1.25, textScale, 1.15),
                     color: expiringSoonCount > 0 ? 'var(--theme-tile-3-accent)' : '#FFFFFF',
                   }}
                 >
                   {expiringSoonCount.toLocaleString()}
                 </p>
                 <p
-                  className="font-medium md:mt-0.5"
-                  style={{
-                    ...scaledClampStyle(0.66, 2, 0.78, textScale, 1.2),
-                    color: 'var(--theme-tile-3-muted)',
-                  }}
+                  className="truncate text-[10px] font-medium sm:text-[11px]"
+                  style={{color: 'var(--theme-tile-3-muted)'}}
                 >
                   Expiring
                 </p>
               </div>
             </div>
 
-            <div
-              className="hidden items-center justify-between font-bold text-white md:flex"
-              style={scaledClampStyle(0.875, 1.2, 0.95, textScale, 1.2)}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenReports();
+              }}
+              style={{color: 'var(--theme-tile-1-btn-ink)'}}
+              className="inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-white px-3.5 py-1.5 text-xs font-extrabold shadow-xs transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap md:min-h-10 md:px-4"
             >
-              <span className="whitespace-nowrap">View reports</span>
-              <ArrowRight className="h-4 w-4 transition-transform duration-150 group-hover:translate-x-1" />
-            </div>
+              <span>Open Reports</span>
+              <ArrowRight className="h-3.5 w-3.5 shrink-0 transition-transform duration-150 group-hover:translate-x-0.5" />
+            </button>
           </div>
-        </button>
+        </article>
       </section>
     </div>
   );
