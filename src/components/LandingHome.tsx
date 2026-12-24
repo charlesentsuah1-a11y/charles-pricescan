@@ -214,7 +214,7 @@ export function LandingHome({
             borderColor: 'var(--theme-tile-1-border)',
             color: 'var(--theme-tile-1-ink)',
           }}
-          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-transform duration-150 active:scale-[0.99] sm:p-4 lg:p-6"
+          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-all duration-150 hover:shadow-md hover:brightness-[1.03] active:scale-[0.985] focus-within:ring-2 focus-within:ring-white/80 sm:p-4 lg:p-6"
         >
           <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white md:h-12 md:w-12">
@@ -282,7 +282,7 @@ export function LandingHome({
             borderColor: 'var(--theme-tile-2-border)',
             color: 'var(--theme-tile-2-ink)',
           }}
-          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-transform duration-150 active:scale-[0.99] sm:p-4 lg:p-6"
+          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-all duration-150 hover:shadow-md hover:brightness-[1.02] active:scale-[0.985] focus-within:ring-2 focus-within:ring-black/30 sm:p-4 lg:p-6"
         >
           <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
             <div
@@ -344,7 +344,7 @@ export function LandingHome({
               </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5 md:grid-cols-2 md:gap-2">
+            <div className="grid grid-cols-[minmax(0,0.85fr)_minmax(0,0.85fr)_minmax(0,1.3fr)] gap-1.5 md:grid-cols-2 md:gap-2">
               <button
                 type="button"
                 onClick={(e) => {
@@ -403,7 +403,7 @@ export function LandingHome({
             borderColor: 'var(--theme-tile-1-border)',
             color: 'var(--theme-tile-3-ink)',
           }}
-          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-transform duration-150 active:scale-[0.99] sm:p-4 lg:p-6"
+          className="group flex h-full min-h-0 w-full cursor-pointer flex-col justify-between gap-2 overflow-hidden rounded-2xl border p-3 shadow-sm transition-all duration-150 hover:shadow-md hover:brightness-[1.03] active:scale-[0.985] focus-within:ring-2 focus-within:ring-white/80 sm:p-4 lg:p-6"
         >
           <div className="flex min-w-0 items-center gap-3 md:flex-col md:items-start md:gap-4">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white md:h-12 md:w-12">
