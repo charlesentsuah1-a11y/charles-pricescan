@@ -377,21 +377,22 @@ export function PriceDisplayCard({
       {/* 2. ITEM CODE & BARCODE PRODUCT DETAIL CARD (Warm Cream) */}
       <section className="rounded-2xl border border-[#ECD07E] bg-[#FFF7DA] px-3 py-1.5 sm:px-4 sm:py-3">
         <div className="grid grid-cols-2 gap-3">
-          <div className="min-w-0">
+          <div className="flex min-w-0 flex-col">
             <p
               style={scaledClampStyle(0.78 * 0.75, 2.4 * 0.75, 1.2 * 0.75, textScale, 1.2)}
               className="font-extrabold tracking-wider text-[#8C4A0B] uppercase"
             >
               Item Code
             </p>
-            <p
-              className={`mt-0.5 font-mono font-bold tracking-wider text-[#7A3B08] sm:mt-1 ${
-                textScale > 1.25 ? 'break-all' : 'truncate'
-              }`}
-              style={scaledClampStyle(1.28 * 1.25, 4.1 * 1.25, 2.24 * 1.25, textScale, 1.14)}
-            >
-              {displayedCode}
-            </p>
+            <div className="flex flex-1 items-center justify-center py-0.5 sm:py-1">
+              <p
+                className={`price-card-emphasis-value w-full text-center font-mono font-extrabold tracking-tight text-[#7A3B08] tabular-nums ${
+                  textScale > 1.25 ? 'break-all' : 'truncate'
+                }`}
+              >
+                {displayedCode}
+              </p>
+            </div>
           </div>
 
           <div className="min-w-0 border-l border-[#ECD07E]/80 pl-3">
@@ -638,39 +639,41 @@ export function PriceDisplayCard({
       {/* 3. 2x2 METRICS GRID: Price, Promo Price, Shop Stock Qty, Warehouse Stock Qty */}
       <div className="grid grid-cols-2 gap-1.5 sm:gap-3">
         {/* Price */}
-        <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
+        <section className="flex min-h-[60px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2 py-1.5 sm:min-h-[110px] sm:p-4">
           <p
             style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
             className="truncate font-bold text-[#2E5BFF]"
           >
             Price
           </p>
-          <p
-            className={`font-mono font-bold tracking-tight text-[#0B1220] ${
-              textScale > 1.25 ? 'break-all' : 'truncate'
-            }`}
-            style={scaledClampStyle(1.4 * 1.25, 4.7 * 1.25, 2.36 * 1.25, textScale, 1.12)}
-          >
-            {displayedPrice}
-          </p>
+          <div className="flex flex-1 items-center justify-center py-0.5">
+            <p
+              className={`price-card-emphasis-value w-full text-center font-mono font-extrabold tracking-tight text-[#0B1220] tabular-nums ${
+                textScale > 1.25 ? 'break-all' : 'truncate'
+              }`}
+            >
+              {displayedPrice}
+            </p>
+          </div>
         </section>
 
         {/* Promo Price */}
-        <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#A2E3BB] bg-[#EEFAF2] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
+        <section className="flex min-h-[60px] flex-col justify-between rounded-2xl border border-[#A2E3BB] bg-[#EEFAF2] px-2 py-1.5 sm:min-h-[110px] sm:p-4">
           <p
             style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
             className="truncate font-bold text-[#0F8A4B]"
           >
             Promo Price
           </p>
-          <p
-            className={`font-mono font-bold tracking-tight text-[#0A8748] ${
-              textScale > 1.25 ? 'break-all' : 'truncate'
-            }`}
-            style={scaledClampStyle(1.4 * 1.25, 4.7 * 1.25, 2.36 * 1.25, textScale, 1.12)}
-          >
-            {displayedPromo}
-          </p>
+          <div className="flex flex-1 items-center justify-center py-0.5">
+            <p
+              className={`price-card-emphasis-value w-full text-center font-mono font-extrabold tracking-tight text-[#0A8748] tabular-nums ${
+                textScale > 1.25 ? 'break-all' : 'truncate'
+              }`}
+            >
+              {displayedPromo}
+            </p>
+          </div>
         </section>
 
         {/* Shop Stock Qty */}

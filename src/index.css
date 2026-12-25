@@ -447,6 +447,13 @@ html[data-theme-mode="light"] .focus\:border-\[\#C8161D\]:focus {
   font-size: var(--app-font-size, calc(1rem * var(--app-text-scale, 1))) !important;
 }
 
+/* Enlarge (+0.5 / 1.5x) and center marked Item Code, Price, and Promo Price display values */
+.price-card-emphasis-value {
+  font-size: calc(var(--app-font-size, calc(1rem * var(--app-text-scale, 1))) * 1.5) !important;
+  line-height: 1.1 !important;
+  text-align: center !important;
+}
+
 @media (min-width: 1024px) {
   .lg\:h-screen-safe-auto {
     height: auto;
