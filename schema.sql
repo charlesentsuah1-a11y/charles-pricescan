@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS products (
 
 CREATE INDEX IF NOT EXISTS idx_products_item_code ON products(item_code);
 CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
+CREATE INDEX IF NOT EXISTS idx_products_department ON products(department);
+CREATE INDEX IF NOT EXISTS idx_products_updated_at ON products(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS prices (
   id TEXT PRIMARY KEY,
@@ -92,6 +94,7 @@ CREATE TABLE IF NOT EXISTS prices (
 
 CREATE INDEX IF NOT EXISTS idx_prices_item_code ON prices(item_code);
 CREATE INDEX IF NOT EXISTS idx_prices_barcode ON prices(barcode);
+CREATE INDEX IF NOT EXISTS idx_prices_promo_end_date ON prices(promo_end_date);
 
 CREATE TABLE IF NOT EXISTS scans (
   id TEXT PRIMARY KEY,
@@ -115,6 +118,10 @@ CREATE INDEX IF NOT EXISTS idx_scans_barcode ON scans(barcode);
 CREATE INDEX IF NOT EXISTS idx_scans_store ON scans(store);
 CREATE INDEX IF NOT EXISTS idx_scans_entry_date ON scans(entry_date);
 CREATE INDEX IF NOT EXISTS idx_scans_expiry_date ON scans(expiry_date);
+CREATE INDEX IF NOT EXISTS idx_scans_item_code ON scans(item_code);
+CREATE INDEX IF NOT EXISTS idx_scans_department ON scans(department);
+CREATE INDEX IF NOT EXISTS idx_scans_user_id ON scans(user_id);
+CREATE INDEX IF NOT EXISTS idx_scans_created_at ON scans(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS price_comparisons (
   id TEXT PRIMARY KEY,
@@ -141,6 +148,7 @@ CREATE TABLE IF NOT EXISTS price_comparisons (
 
 CREATE INDEX IF NOT EXISTS idx_price_cmp_date ON price_comparisons(report_date);
 CREATE INDEX IF NOT EXISTS idx_price_cmp_code ON price_comparisons(item_code);
+CREATE INDEX IF NOT EXISTS idx_price_cmp_date_checked ON price_comparisons(report_date, checked_at DESC);
 
 CREATE TABLE IF NOT EXISTS price_history (
   id TEXT PRIMARY KEY,
@@ -159,6 +167,7 @@ CREATE TABLE IF NOT EXISTS price_history (
 
 CREATE INDEX IF NOT EXISTS idx_price_hist_date ON price_history(date_recorded);
 CREATE INDEX IF NOT EXISTS idx_price_hist_code ON price_history(item_code);
+CREATE INDEX IF NOT EXISTS idx_price_hist_date_detected ON price_history(date_recorded, detected_at DESC);
 
 CREATE TABLE IF NOT EXISTS promo_history (
   id TEXT PRIMARY KEY,
@@ -178,7 +187,10 @@ CREATE TABLE IF NOT EXISTS promo_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_promo_hist_date ON promo_history(date_recorded);
+CREATE INDEX IF NOT EXISTS idx_promo_hist_code ON promo_history(item_code);
 CREATE INDEX IF NOT EXISTS idx_promo_hist_status ON promo_history(promo_status);
+CREATE INDEX IF NOT EXISTS idx_promo_hist_date_detected ON promo_history(date_recorded, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_promo_hist_status_date ON promo_history(promo_status, date_recorded);
 
 CREATE TABLE IF NOT EXISTS app_ads (
   id TEXT PRIMARY KEY,
@@ -192,6 +204,8 @@ CREATE TABLE IF NOT EXISTS app_ads (
   updated_at TEXT NOT NULL,
   updated_by TEXT DEFAULT ''
 );
+
+CREATE INDEX IF NOT EXISTS idx_app_ads_status_updated ON app_ads(status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,

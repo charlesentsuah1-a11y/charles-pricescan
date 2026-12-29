@@ -45,6 +45,12 @@ import type {
   SyncStatusResponse,
 } from '../types/catalog.ts';
 import {apiUrl} from '../utils/apiUrl.ts';
+import {
+  compactExpiryDataset,
+  type CompactExpiryRegisterDataset,
+  hydrateCatalogSeedPayload,
+  hydrateExpiryDataset,
+} from '../utils/datasetCodec.ts';
 import {deriveStoreFromZone} from '../utils/expiryStoreMapping.ts';
 import {
   addCatalogCodeEntry,
@@ -992,6 +998,7 @@ async function seedCatalogFromPayload(
     }
   }
 
+  invalidateCatalogItemsCache();
   await setMetaEntries(db, [[META_SEED_VERSION, payload.version]]);
   return {inserted, updated};
 }
@@ -1006,14 +1013,9 @@ async function fetchBundledDefaultCatalog(): Promise<CatalogSeedPayload | null> 
     if (contentType.includes('text/html')) {
       return null;
     }
-    const payload = (await response.json()) as Partial<CatalogSeedPayload>;
-    if (Array.isArray(payload?.items) && payload.items.length > 0) {
-      return {
-        version: payload.version || 'csv-seed-2',
-        source: payload.source || 'default-catalog',
-        count: payload.count || payload.items.length,
-        items: payload.items,
-      };
+    const payload = hydrateCatalogSeedPayload(await response.json());
+    if (payload && Array.isArray(payload.items) && payload.items.length > 0) {
+      return payload;
     }
   } catch {
     // Fallback to authenticated server endpoint below
@@ -1235,6 +1237,7 @@ export async function upsertItemFromOnline(
 
     const tx = db.transaction(writeStores, 'readwrite');
     tx.objectStore(STORE_ITEMS).put(record);
+    invalidateCatalogItemsCache();
     writeAliasesForItem(tx.objectStore(STORE_ALIASES), itemKey, record.barcodes);
 
     if (normalizedQuery && normalizedQuery !== itemKey) {
@@ -1309,6 +1312,7 @@ export async function linkBarcodeToItem(
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+  invalidateCatalogItemsCache();
 
   let syncedOnline = false;
   if (isOnline && authTokenGetter() && updatedRecord.barcodes && updatedRecord.barcodes.length > 0) {
@@ -1330,6 +1334,29 @@ export async function linkBarcodeToItem(
   return {savedItem: updatedRecord, syncedOnline};
 }
 
+let cachedAllCatalogItems: StoredItemRecord[] | null = null;
+let cachedAllCatalogItemsAt = 0;
+
+function invalidateCatalogItemsCache(): void {
+  cachedAllCatalogItems = null;
+  cachedAllCatalogItemsAt = 0;
+  cachedOfflineCodeIndex = null;
+  cachedOfflineCodeIndexAt = 0;
+}
+
+async function getCachedCatalogItems(db?: IDBDatabase): Promise<StoredItemRecord[]> {
+  const now = Date.now();
+  if (cachedAllCatalogItems && now - cachedAllCatalogItemsAt < 60_000) {
+    return cachedAllCatalogItems;
+  }
+  const activeDb = db ?? (await openDatabase());
+  const tx = activeDb.transaction(STORE_ITEMS, 'readonly');
+  const allItems = (await idbRequest(tx.objectStore(STORE_ITEMS).getAll())) as StoredItemRecord[];
+  cachedAllCatalogItems = allItems;
+  cachedAllCatalogItemsAt = now;
+  return allItems;
+}
+
 export async function searchLocalItems(rawQuery: string, limit = 20): Promise<CatalogItem[]> {
   const query = normalizeCode(rawQuery);
   if (!query) {
@@ -1337,9 +1364,7 @@ export async function searchLocalItems(rawQuery: string, limit = 20): Promise<Ca
   }
 
   await ensureCatalogSeeded();
-  const db = await openDatabase();
-  const tx = db.transaction(STORE_ITEMS, 'readonly');
-  const allItems = (await idbRequest(tx.objectStore(STORE_ITEMS).getAll())) as StoredItemRecord[];
+  const allItems = await getCachedCatalogItems();
 
   const exact: StoredItemRecord[] = [];
   const prefix: StoredItemRecord[] = [];
@@ -1456,6 +1481,7 @@ async function upsertBatchFromSync(
       }
       if (isNew || isUpdated || existing?.origin !== 'live') {
         itemStore.put(record);
+        invalidateCatalogItemsCache();
       }
       writeAliasesForItem(aliasStore, key, record.barcodes);
 
@@ -1600,6 +1626,7 @@ async function syncBarcodesWithServer(db: IDBDatabase): Promise<{
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    invalidateCatalogItemsCache();
   }
 
   return {
@@ -1707,6 +1734,7 @@ export async function syncOfflineBundleFromServer(): Promise<{
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
+      invalidateCatalogItemsCache();
     }
 
     if (
@@ -3028,7 +3056,7 @@ export interface ExpiryRegisterSummaryInfo {
 
 interface StoredExpirySnapshotRecord {
   id: 'active';
-  dataset: ExpiryRegisterDataset;
+  dataset: ExpiryRegisterDataset | CompactExpiryRegisterDataset;
   syncedAt: string;
 }
 
@@ -3087,9 +3115,10 @@ async function getOfflineExpiryDataset(): Promise<ExpiryRegisterDataset | null> 
     const rec = (await idbRequest(
       tx.objectStore(STORE_EXPIRY).get('active'),
     )) as StoredExpirySnapshotRecord | undefined;
-    if (rec?.dataset && Array.isArray(rec.dataset.items)) {
-      cachedOfflineExpiryDataset = rec.dataset;
-      return rec.dataset;
+    const hydrated = rec?.dataset ? hydrateExpiryDataset(rec.dataset) : null;
+    if (hydrated && Array.isArray(hydrated.items)) {
+      cachedOfflineExpiryDataset = hydrated;
+      return hydrated;
     }
   } catch {
     // Ignore storage read errors
@@ -3098,7 +3127,9 @@ async function getOfflineExpiryDataset(): Promise<ExpiryRegisterDataset | null> 
 }
 
 async function saveOfflineExpiryDataset(dataset: ExpiryRegisterDataset): Promise<void> {
-  cachedOfflineExpiryDataset = dataset;
+  const hydrated = hydrateExpiryDataset(dataset) ?? dataset;
+  cachedOfflineExpiryDataset = hydrated;
+  const compact = compactExpiryDataset(hydrated);
   try {
     const db = await openDatabase();
     if (!db.objectStoreNames.contains(STORE_EXPIRY)) return;
@@ -3106,7 +3137,7 @@ async function saveOfflineExpiryDataset(dataset: ExpiryRegisterDataset): Promise
       const tx = db.transaction(STORE_EXPIRY, 'readwrite');
       tx.objectStore(STORE_EXPIRY).put({
         id: 'active',
-        dataset,
+        dataset: compact,
         syncedAt: new Date().toISOString(),
       } satisfies StoredExpirySnapshotRecord);
       tx.oncomplete = () => resolve();
@@ -3127,11 +3158,7 @@ async function getOfflineCatalogCodeIndex(): Promise<CatalogCodeNameIndex> {
   }
   const index = createCatalogCodeNameIndex();
   try {
-    const db = await openDatabase();
-    const tx = db.transaction(STORE_ITEMS, 'readonly');
-    const allItems = (await idbRequest(
-      tx.objectStore(STORE_ITEMS).getAll(),
-    )) as StoredItemRecord[];
+    const allItems = await getCachedCatalogItems();
     for (const item of allItems) {
       addCatalogCodeEntry(index, item.itemCode, item.itemName, item.sellingPrice);
     }
@@ -3146,11 +3173,7 @@ async function getOfflineCatalogCodeIndex(): Promise<CatalogCodeNameIndex> {
 export async function getCatalogSellingPriceMap(): Promise<Map<string, number>> {
   const prices = new Map<string, number>();
   try {
-    const db = await openDatabase();
-    const tx = db.transaction(STORE_ITEMS, 'readonly');
-    const allItems = (await idbRequest(
-      tx.objectStore(STORE_ITEMS).getAll(),
-    )) as StoredItemRecord[];
+    const allItems = await getCachedCatalogItems();
     for (const item of allItems) {
       const code = normalizeItemCodeNumber(item.itemCode);
       const price = parseNumericPrice(item.sellingPrice);
@@ -3416,7 +3439,7 @@ export async function syncExpiryRegisterSnapshot(): Promise<{
       skipUnauthorizedRedirect: true,
     });
     if (!res.ok) return {ok: false, count: 0, version: ''};
-    const dataset = (await res.json()) as ExpiryRegisterDataset;
+    const dataset = hydrateExpiryDataset(await res.json());
     if (!dataset || !Array.isArray(dataset.items)) {
       return {ok: false, count: 0, version: ''};
     }

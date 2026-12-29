@@ -36,6 +36,7 @@ import {
   DEFAULT_WHATS_NEW,
 } from './constants/appRelease.ts';
 import {DEFAULT_STORE_BRANCHES} from './constants/storeBranches.ts';
+import {hydrateCatalogSeedPayload} from './utils/datasetCodec.ts';
 import type {
   AdRecord,
   CatalogItem,
@@ -692,8 +693,8 @@ async function loadWorkerBundledCatalogItems(
         ? await env.ASSETS.fetch(new Request(assetUrl, {method: 'GET'}))
         : await fetch(assetUrl, {method: 'GET'});
       if (!res.ok) continue;
-      const parsed = (await res.json()) as {items?: unknown};
-      if (!Array.isArray(parsed?.items) || parsed.items.length === 0) continue;
+      const parsed = hydrateCatalogSeedPayload(await res.json());
+      if (!parsed || !Array.isArray(parsed.items) || parsed.items.length === 0) continue;
       const items: Array<{
         itemCode: string;
         itemName: string;

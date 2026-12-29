@@ -2118,14 +2118,51 @@ export async function upsertPromoHistoryInRedis(
   return count;
 }
 
+function compactBaseline(baseline: ItemPriceBaseline, code: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    itemCode: code,
+    sellingPrice: baseline.sellingPrice,
+  };
+  if (baseline.promoPrice) out.promoPrice = baseline.promoPrice;
+  if (baseline.promoStartDate) out.promoStartDate = baseline.promoStartDate;
+  if (baseline.promoEndDate) out.promoEndDate = baseline.promoEndDate;
+  if (baseline.promoStatus && baseline.promoStatus !== 'None') {
+    out.promoStatus = baseline.promoStatus;
+  }
+  if (baseline.promoDiscount) out.promoDiscount = baseline.promoDiscount;
+  if (baseline.promoDiscountPct !== null && baseline.promoDiscountPct !== undefined) {
+    out.promoDiscountPct = baseline.promoDiscountPct;
+  }
+  if (baseline.updatedAt) out.updatedAt = baseline.updatedAt;
+  if (baseline.lastSyncRef) out.lastSyncRef = baseline.lastSyncRef;
+  return out;
+}
+
+function hydrateBaseline(raw: Partial<ItemPriceBaseline>, fallbackCode: string): ItemPriceBaseline {
+  return {
+    itemCode: normalizeCode(raw.itemCode || fallbackCode),
+    sellingPrice: typeof raw.sellingPrice === 'number' ? raw.sellingPrice : 0,
+    promoPrice: typeof raw.promoPrice === 'number' ? raw.promoPrice : 0,
+    promoStartDate: raw.promoStartDate || '',
+    promoEndDate: raw.promoEndDate || '',
+    promoStatus: raw.promoStatus || 'None',
+    promoDiscount: typeof raw.promoDiscount === 'number' ? raw.promoDiscount : 0,
+    promoDiscountPct:
+      typeof raw.promoDiscountPct === 'number' ? raw.promoDiscountPct : null,
+    updatedAt: raw.updatedAt || '',
+    lastSyncRef: raw.lastSyncRef || '',
+  };
+}
+
 export async function getAllItemBaselinesFromRedis(): Promise<Record<string, ItemPriceBaseline>> {
   const map = await getRedis().hgetall<Record<string, unknown>>('catalog:item_baselines');
   const out: Record<string, ItemPriceBaseline> = {};
   if (map && typeof map === 'object') {
     for (const [k, raw] of Object.entries(map)) {
-      const parsed = safeJsonParse<ItemPriceBaseline>(raw);
-      if (parsed && parsed.itemCode) {
-        out[normalizeCode(parsed.itemCode || k)] = parsed;
+      const parsed = safeJsonParse<Partial<ItemPriceBaseline>>(raw);
+      if (parsed && (parsed.itemCode || k)) {
+        const code = normalizeCode(parsed.itemCode || k);
+        out[code] = hydrateBaseline(parsed, code);
       }
     }
   }
@@ -2136,7 +2173,7 @@ export async function saveItemBaselineInRedis(baseline: ItemPriceBaseline): Prom
   const code = normalizeCode(baseline.itemCode);
   if (!code) return;
   await getRedis().hset('catalog:item_baselines', {
-    [code]: JSON.stringify({...baseline, itemCode: code}),
+    [code]: JSON.stringify(compactBaseline(baseline, code)),
   });
 }
 
@@ -2148,7 +2185,7 @@ export async function restoreItemBaselineInRedis(
   if (!code) return;
   if (previousBaseline) {
     await getRedis().hset('catalog:item_baselines', {
-      [code]: JSON.stringify({...previousBaseline, itemCode: code}),
+      [code]: JSON.stringify(compactBaseline(previousBaseline, code)),
     });
   } else {
     await getRedis().hdel('catalog:item_baselines', code);

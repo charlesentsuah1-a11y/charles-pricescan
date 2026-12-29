@@ -91,6 +91,7 @@ import {
   normalizeDepartmentLabel,
 } from './src/constants/departments.ts';
 import {resolveKnownOrCustomBranch} from './src/constants/storeBranches.ts';
+import {hydrateCatalogSeedPayload} from './src/utils/datasetCodec.ts';
 import {
   APP_TIMEZONE,
   computePromoLifecycleStatus,
@@ -133,7 +134,19 @@ function normalizeCode(raw: string): string {
   return raw.trim().toUpperCase();
 }
 
-function readBundledCatalogFile(): {rawJson: string; parsed: CatalogSeedPayload} | null {
+let cachedBundledCatalog: {
+  filePath: string;
+  mtimeMs: number;
+  rawJson: string;
+  gzipBuffer: Buffer;
+  parsed: CatalogSeedPayload;
+} | null = null;
+
+function readBundledCatalogFile(): {
+  rawJson: string;
+  gzipBuffer: Buffer;
+  parsed: CatalogSeedPayload;
+} | null {
   const candidatePaths = [
     path.resolve(__dirname, 'data/company_catalog.json'),
     path.resolve(process.cwd(), 'data/company_catalog.json'),
@@ -145,9 +158,25 @@ function readBundledCatalogFile(): {rawJson: string; parsed: CatalogSeedPayload}
   for (const filePath of candidatePaths) {
     if (!fs.existsSync(filePath)) continue;
     try {
+      const stat = fs.statSync(filePath);
+      if (
+        cachedBundledCatalog &&
+        cachedBundledCatalog.filePath === filePath &&
+        cachedBundledCatalog.mtimeMs === stat.mtimeMs
+      ) {
+        return cachedBundledCatalog;
+      }
       const rawJson = fs.readFileSync(filePath, 'utf8');
-      const parsed = JSON.parse(rawJson) as CatalogSeedPayload;
-      return {rawJson, parsed};
+      const parsed = hydrateCatalogSeedPayload(JSON.parse(rawJson) as unknown);
+      if (!parsed) continue;
+      cachedBundledCatalog = {
+        filePath,
+        mtimeMs: stat.mtimeMs,
+        rawJson,
+        gzipBuffer: zlib.gzipSync(rawJson),
+        parsed,
+      };
+      return cachedBundledCatalog;
     } catch {
       // Try next candidate
     }
@@ -1404,16 +1433,10 @@ async function runServerDailyMidnightSync(options?: {
       for (let i = 0; i < comparisonRecords.length; i += CHUNK_SIZE) {
         const chunk = comparisonRecords.slice(i, i + CHUNK_SIZE);
         const allMap: Record<string, string> = {};
-        const dayMap: Record<string, string> = {};
         for (const rec of chunk) {
-          const serialized = JSON.stringify(rec);
-          allMap[rec.id] = serialized;
-          dayMap[rec.id] = serialized;
+          allMap[rec.id] = JSON.stringify(rec);
         }
-        const pipe = redis.pipeline();
-        pipe.hset('d1:price_comparisons', allMap);
-        pipe.hset(`d1:price_comparisons:${today}`, dayMap);
-        await pipe.exec();
+        await redis.hset('d1:price_comparisons', allMap);
       }
     }
     if (priceHistoryRecords.length > 0) {
@@ -2678,13 +2701,14 @@ export async function createExpressApp(options?: {
     try {
       const reportDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
       const redis = getRedis();
-      const map = await redis.hgetall<Record<string, unknown>>(
-        reportDate ? `d1:price_comparisons:${reportDate}` : 'd1:price_comparisons',
-      );
+      // Single source of truth: filter by reportDate from d1:price_comparisons (eliminates duplicate per-date hashes).
+      const map = await redis.hgetall<Record<string, unknown>>('d1:price_comparisons');
       const records: PriceComparisonRecord[] = [];
       if (map && typeof map === 'object') {
-        for (const raw of Object.values(map)) {
+        const datePrefix = reportDate ? `${reportDate}::` : '';
+        for (const [key, raw] of Object.entries(map)) {
           if (!raw) continue;
+          if (datePrefix && !key.startsWith(datePrefix)) continue;
           const parsed =
             typeof raw === 'string'
               ? (JSON.parse(raw) as PriceComparisonRecord)
@@ -2708,23 +2732,14 @@ export async function createExpressApp(options?: {
         : [];
       if (incoming.length > 0) {
         const redis = getRedis();
-        const pipeline = redis.pipeline();
         const allPayload: Record<string, string> = {};
-        const byDate: Record<string, Record<string, string>> = {};
         for (const rec of incoming) {
           if (!rec?.id || !rec?.reportDate || !rec?.itemCode) continue;
-          const serialized = JSON.stringify(rec);
-          allPayload[rec.id] = serialized;
-          byDate[rec.reportDate] = byDate[rec.reportDate] || {};
-          byDate[rec.reportDate][rec.id] = serialized;
+          allPayload[rec.id] = JSON.stringify(rec);
         }
         if (Object.keys(allPayload).length > 0) {
-          pipeline.hset('d1:price_comparisons', allPayload);
+          await redis.hset('d1:price_comparisons', allPayload);
         }
-        for (const [dt, fields] of Object.entries(byDate)) {
-          pipeline.hset(`d1:price_comparisons:${dt}`, fields);
-        }
-        await pipeline.exec();
       }
       res.json({ok: true, saved: incoming.length});
     } catch {
@@ -3359,7 +3374,7 @@ export async function createExpressApp(options?: {
     const acceptEncoding = String(req.headers['accept-encoding'] || '');
     if (acceptEncoding.includes('gzip')) {
       res.setHeader('Content-Encoding', 'gzip');
-      res.send(zlib.gzipSync(catalog.rawJson));
+      res.send(catalog.gzipBuffer);
       return;
     }
     res.send(catalog.rawJson);

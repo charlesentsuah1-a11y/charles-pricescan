@@ -21,6 +21,12 @@ import {
   consolidateExpiryRegisterRecords,
   sortExpiryRegisterRecords,
 } from '../src/utils/reportStandards.ts';
+import {
+  compactExpiryDataset,
+  hydrateCatalogSeedPayload,
+  hydrateExpiryDataset,
+  isValidExpiryDatasetLike,
+} from '../src/utils/datasetCodec.ts';
 import {parseExpiryRegisterCsv} from './expiryCsvParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -48,10 +54,9 @@ function getCatalogCodeLookup(): CatalogCodeNameIndex {
   for (const candidate of CATALOG_FILE_CANDIDATES) {
     try {
       if (!fs.existsSync(candidate)) continue;
-      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
-        items?: Array<unknown[]>;
-      };
-      if (!Array.isArray(parsed.items)) continue;
+      const raw = JSON.parse(fs.readFileSync(candidate, 'utf8')) as unknown;
+      const parsed = hydrateCatalogSeedPayload(raw);
+      if (!parsed || !Array.isArray(parsed.items)) continue;
       for (const row of parsed.items) {
         if (!Array.isArray(row)) continue;
         addCatalogCodeEntry(index, row[0], row[1], row[3]);
@@ -148,16 +153,7 @@ let cachedGzipSnapshot: {version: string; buffer: Buffer} | null = null;
 let loadPromise: Promise<ExpiryRegisterDataset | null> | null = null;
 
 function isValidDataset(candidate: unknown): candidate is ExpiryRegisterDataset {
-  if (!candidate || typeof candidate !== 'object') return false;
-  const obj = candidate as Partial<ExpiryRegisterDataset>;
-  return (
-    typeof obj.version === 'string' &&
-    Array.isArray(obj.zones) &&
-    Array.isArray(obj.departments) &&
-    Array.isArray(obj.groups) &&
-    Array.isArray(obj.subGroups) &&
-    Array.isArray(obj.items)
-  );
+  return isValidExpiryDatasetLike(candidate);
 }
 
 async function syncDatasetToRedis(dataset: ExpiryRegisterDataset): Promise<void> {
@@ -227,7 +223,7 @@ async function restoreDatasetFromRedis(): Promise<ExpiryRegisterDataset | null> 
 
     const gunzipped = zlib.gunzipSync(Buffer.from(parts.join(''), 'base64')).toString('utf8');
     const parsed = JSON.parse(gunzipped) as unknown;
-    return isValidDataset(parsed) ? parsed : null;
+    return hydrateExpiryDataset(parsed);
   } catch {
     return null;
   }
@@ -237,7 +233,8 @@ function getOrCreateGzipBuffer(dataset: ExpiryRegisterDataset): Buffer {
   if (cachedGzipSnapshot && cachedGzipSnapshot.version === dataset.version) {
     return cachedGzipSnapshot.buffer;
   }
-  const json = JSON.stringify(dataset);
+  const compact = compactExpiryDataset(dataset);
+  const json = JSON.stringify(compact);
   const buffer = zlib.gzipSync(json);
   cachedGzipSnapshot = {version: dataset.version, buffer};
   return buffer;
@@ -251,7 +248,8 @@ export async function saveExpiryRegisterDataset(
 
   try {
     await fs.promises.mkdir(path.dirname(DATA_FILE_PATH), {recursive: true});
-    await fs.promises.writeFile(DATA_FILE_PATH, JSON.stringify(dataset), 'utf8');
+    const compact = compactExpiryDataset(dataset);
+    await fs.promises.writeFile(DATA_FILE_PATH, JSON.stringify(compact), 'utf8');
   } catch (err) {
     console.warn(
       'Unable to persist expiry_register.json to local filesystem:',
@@ -287,8 +285,8 @@ export async function loadExpiryRegisterDataset(): Promise<ExpiryRegisterDataset
     if (fs.existsSync(DATA_FILE_PATH)) {
       try {
         const raw = await fs.promises.readFile(DATA_FILE_PATH, 'utf8');
-        const parsed = JSON.parse(raw) as unknown;
-        if (isValidDataset(parsed)) {
+        const parsed = hydrateExpiryDataset(JSON.parse(raw) as unknown);
+        if (parsed && isValidDataset(parsed)) {
           cachedDataset = parsed;
           getOrCreateGzipBuffer(parsed);
           try {

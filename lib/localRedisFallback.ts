@@ -75,6 +75,16 @@ export class FileBackedRedis {
       this.flushTimer = null;
     }
     try {
+      const now = Date.now();
+      for (const [k, exp] of Array.from(this.expires.entries())) {
+        if (now >= exp) {
+          this.expires.delete(k);
+          this.kv.delete(k);
+          this.hashes.delete(k);
+          this.sets.delete(k);
+          this.lists.delete(k);
+        }
+      }
       const dir = path.dirname(this.storePath);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, {recursive: true});
