@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS products (
 );
 
 CREATE INDEX IF NOT EXISTS idx_products_item_code ON products(item_code);
+CREATE INDEX IF NOT EXISTS idx_products_item_code_lower ON products(LOWER(item_code));
 CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
 CREATE INDEX IF NOT EXISTS idx_products_department ON products(department);
 CREATE INDEX IF NOT EXISTS idx_products_updated_at ON products(updated_at DESC);
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS prices (
 );
 
 CREATE INDEX IF NOT EXISTS idx_prices_item_code ON prices(item_code);
+CREATE INDEX IF NOT EXISTS idx_prices_item_code_lower ON prices(LOWER(item_code));
 CREATE INDEX IF NOT EXISTS idx_prices_barcode ON prices(barcode);
 CREATE INDEX IF NOT EXISTS idx_prices_promo_end_date ON prices(promo_end_date);
 
