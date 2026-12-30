@@ -3130,7 +3130,9 @@ export default function App() {
       <main
         className={`app-scaled-surface mx-auto flex w-full flex-1 flex-col ${
           isViewportLocked
-            ? 'min-h-0 max-w-none overflow-hidden p-0'
+            ? activePanel === 'scanner'
+              ? 'scanner-fit-main min-h-0 max-w-6xl overflow-hidden px-1.5 py-1 sm:px-4 sm:py-2 lg:px-6 lg:py-4'
+              : 'min-h-0 max-w-none overflow-hidden p-0'
             : 'max-w-6xl overflow-visible px-2.5 pt-2 pb-6 sm:px-6 sm:py-4'
         }`}
       >
@@ -3297,9 +3299,9 @@ export default function App() {
               />
             </div>
           ) : (
-            <div className="flex flex-1 flex-col gap-2 sm:gap-3 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
+            <div className="flex min-h-0 flex-1 flex-col gap-1 sm:gap-2 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6">
               {/* Scanner + Compact Manual Query + Clear & Scan Buttons immediately below scanner */}
-              <div className="flex shrink-0 flex-col gap-2 sm:gap-3 lg:col-span-5">
+              <div className="flex min-h-0 flex-1 flex-col gap-1 sm:gap-2 lg:col-span-5 lg:flex-none lg:gap-3">
                 <BarcodeScannerViewport
                   barcode={barcode}
                   isScanning={isScanning}
@@ -3316,11 +3318,11 @@ export default function App() {
                 />
 
                 {/* Clear (LEFT) & Scan (RIGHT) immediately below the barcode scanner */}
-                <div className="grid shrink-0 grid-cols-2 gap-2.5 sm:gap-3">
+                <div className="grid shrink-0 grid-cols-2 gap-2 sm:gap-3">
                   <button
                     type="button"
                     onClick={handleClear}
-                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-[#FCD223] px-4 py-2 text-base font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 whitespace-nowrap shrink-0 sm:min-h-[52px] sm:px-5"
+                    className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-xl bg-[#FCD223] px-3 py-1 text-base font-bold text-[#0B1220] shadow-xs transition-colors hover:bg-[#F2C60D] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 whitespace-nowrap shrink-0 sm:min-h-[52px] sm:gap-2 sm:rounded-2xl sm:px-5 sm:py-2"
                   >
                     <RotateCcw className="h-4 w-4 sm:h-5 sm:w-5" />
                     <span>Clear</span>
@@ -3329,7 +3331,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={isScanning ? handleStopScan : handleStartScan}
-                    className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl px-4 py-2 text-base font-bold text-white shadow-xs transition-colors active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 sm:min-h-[52px] sm:px-5 ${
+                    className={`inline-flex min-h-9 items-center justify-center gap-1.5 rounded-xl px-3 py-1 text-base font-bold text-white shadow-xs transition-colors active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 sm:min-h-[52px] sm:gap-2 sm:rounded-2xl sm:px-5 sm:py-2 ${
                       isScanning
                         ? 'bg-slate-800 hover:bg-slate-900 focus-visible:outline-slate-900'
                         : 'bg-[#EA3829] hover:bg-[#D52C1E] focus-visible:outline-[#EA3829]'
@@ -3346,7 +3348,7 @@ export default function App() {
               </div>
 
               {/* Color-Coded Item Information Cards below Clear and Scan */}
-              <div className="flex shrink-0 flex-col gap-1.5 sm:gap-3 lg:col-span-7">
+              <div className="flex shrink-0 flex-col gap-1 sm:gap-2 lg:col-span-7">
                 <PriceDisplayCard
                   barcode={barcode}
                   isLoading={isLoading}
@@ -3372,7 +3374,7 @@ export default function App() {
       {/* Static single-line creator signature visible across all views */}
       <footer
         aria-label="Application creator"
-        className="shrink-0 w-full overflow-hidden border-t border-slate-200/90 bg-white px-2 py-1.5 text-center pb-safe"
+        className="shrink-0 w-full overflow-hidden border-t border-slate-200/90 bg-white px-2 py-1 text-center pb-safe"
       >
         <p className="whitespace-nowrap font-sans text-[clamp(11px,3.55vw,22px)] font-bold leading-tight tracking-normal text-slate-700">
           Created By Mr. CAKE

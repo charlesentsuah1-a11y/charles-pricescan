@@ -202,6 +202,7 @@ CREATE TABLE IF NOT EXISTS promo_history (
 
 CREATE INDEX IF NOT EXISTS idx_promo_hist_date ON promo_history(date_recorded);
 CREATE INDEX IF NOT EXISTS idx_promo_hist_code ON promo_history(item_code);
+CREATE INDEX IF NOT EXISTS idx_promo_history_item_code_lower ON promo_history(LOWER(item_code));
 CREATE INDEX IF NOT EXISTS idx_promo_hist_status ON promo_history(promo_status);
 CREATE INDEX IF NOT EXISTS idx_promo_hist_date_detected ON promo_history(date_recorded, detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_promo_hist_status_date ON promo_history(promo_status, date_recorded);

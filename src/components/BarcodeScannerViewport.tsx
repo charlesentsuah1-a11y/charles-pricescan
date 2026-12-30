@@ -663,11 +663,11 @@ export function BarcodeScannerViewport({
   };
 
   return (
-    <section className="flex shrink-0 flex-col rounded-[20px] bg-[#040D1E] p-2 text-white shadow-sm sm:p-3.5">
+    <section className="flex min-h-0 flex-1 flex-col rounded-2xl bg-[#040D1E] p-1.5 text-white shadow-sm sm:rounded-[20px] sm:p-3 lg:flex-none">
       <div id="barcode-frame-scratch" className="hidden" aria-hidden="true" />
 
-      {/* See-Through Live Scanner Viewfinder (1/3 screen height) */}
-      <div className="viewfinder-height relative w-full overflow-hidden rounded-2xl border border-[#19253C] bg-[#071124]">
+      {/* See-Through Live Scanner Viewfinder (flex-fits remaining mobile height above all product properties) */}
+      <div className="scanner-viewfinder-fit relative w-full overflow-hidden rounded-xl border border-[#19253C] bg-[#071124] sm:rounded-2xl">
         <video
           ref={videoRef}
           autoPlay
@@ -869,7 +869,7 @@ export function BarcodeScannerViewport({
       {/* Compact Catalog Query Input + Lookup Button on one horizontal line */}
       <form
         onSubmit={onSubmitLookup}
-        className="mx-auto mt-1.5 flex w-full max-w-sm shrink-0 items-center gap-1.5 sm:mt-2.5 sm:max-w-md sm:gap-2"
+        className="mx-auto mt-1 flex w-full max-w-sm shrink-0 items-center gap-1.5 sm:mt-2 sm:max-w-md sm:gap-2"
       >
         <input
           ref={inputRef}
@@ -893,13 +893,13 @@ export function BarcodeScannerViewport({
           autoCapitalize="characters"
           spellCheck={false}
           aria-label="Item code or barcode query box"
-          className="h-9 min-h-9 min-w-0 flex-1 rounded-lg border border-[#1F2C44] bg-[#050E20] px-2.5 py-1 font-mono text-xs font-semibold text-white placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:h-10 sm:min-h-10 sm:px-3 sm:text-sm"
+          className="h-8 min-h-8 min-w-0 flex-1 rounded-lg border border-[#1F2C44] bg-[#050E20] px-2.5 py-0.5 font-mono text-xs font-semibold text-white placeholder:font-sans placeholder:font-normal placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:h-10 sm:min-h-10 sm:px-3 sm:py-1 sm:text-sm"
         />
 
         <button
           type="submit"
           disabled={isLoading}
-          className="inline-flex h-9 min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#1B263B] px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-[#25334F] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:h-10 sm:min-h-10 sm:px-3.5 sm:text-sm"
+          className="inline-flex h-8 min-h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#1B263B] px-2.5 py-0.5 text-xs font-semibold text-white transition-colors hover:bg-[#25334F] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap sm:h-10 sm:min-h-10 sm:px-3.5 sm:py-1 sm:text-sm"
         >
           {isLoading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin sm:h-4 sm:w-4" />

@@ -48,11 +48,11 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
         .prepare(
           `SELECT pr.*, p.item_name, p.department
            FROM prices pr
-           LEFT JOIN products p ON upper(p.item_code) = upper(pr.item_code)
-           WHERE upper(pr.item_code) = ? OR upper(pr.barcode) = ?
+           LEFT JOIN products p ON LOWER(p.item_code) = LOWER(pr.item_code)
+           WHERE LOWER(pr.item_code) = ? OR upper(pr.barcode) = ?
            LIMIT 1`,
         )
-        .bind(code, code)
+        .bind(code.toLowerCase(), code)
         .first<D1PriceRow & {item_name?: string; department?: string}>();
       return jsonResponse(request, {ok: true, price: row ?? null}, 200, undefined, env);
     }
@@ -62,7 +62,7 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
         .prepare(
           `SELECT pr.*, p.item_name, p.department
            FROM prices pr
-           LEFT JOIN products p ON upper(p.item_code) = upper(pr.item_code)
+           LEFT JOIN products p ON LOWER(p.item_code) = LOWER(pr.item_code)
            WHERE lower(pr.store) = lower(?)
            ORDER BY pr.updated_at DESC LIMIT ?`,
         )
@@ -75,7 +75,7 @@ export async function handlePricesRequest(request: Request, env: WorkerEnv): Pro
       .prepare(
         `SELECT pr.*, p.item_name, p.department
          FROM prices pr
-         LEFT JOIN products p ON upper(p.item_code) = upper(pr.item_code)
+         LEFT JOIN products p ON LOWER(p.item_code) = LOWER(pr.item_code)
          ORDER BY pr.updated_at DESC LIMIT ?`,
       )
       .bind(limit)

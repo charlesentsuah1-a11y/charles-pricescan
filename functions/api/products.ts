@@ -46,10 +46,10 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
       const row = await db
         .prepare(
           `SELECT * FROM products
-           WHERE upper(item_code) = ? OR upper(barcode) = ? OR barcodes_json LIKE ?
+           WHERE LOWER(item_code) = ? OR upper(barcode) = ? OR barcodes_json LIKE ?
            LIMIT 1`,
         )
-        .bind(code, code, `%${code}%`)
+        .bind(code.toLowerCase(), code, `%${code}%`)
         .first<D1ProductRow>();
       return jsonResponse(request, {ok: true, product: row ?? null}, 200, undefined, env);
     }
@@ -212,8 +212,8 @@ export async function handleProductsRequest(request: Request, env: WorkerEnv): P
       return jsonResponse(request, {ok: false, message: 'id or itemCode is required.'}, 400, undefined, env);
     }
     await db
-      .prepare('DELETE FROM products WHERE id = ? OR upper(item_code) = ?')
-      .bind(idOrCode, idOrCode.toUpperCase())
+      .prepare('DELETE FROM products WHERE id = ? OR LOWER(item_code) = ?')
+      .bind(idOrCode, idOrCode.toLowerCase())
       .run();
     return jsonResponse(request, {ok: true, deleted: idOrCode}, 200, undefined, env);
   }

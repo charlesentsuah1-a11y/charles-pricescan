@@ -324,38 +324,31 @@ export function PriceDisplayCard({
   };
 
   return (
-    <div aria-live="polite" className="flex shrink-0 flex-col gap-1.5 sm:gap-3">
+    <div aria-live="polite" className="flex shrink-0 flex-col gap-1 sm:gap-2.5">
       {/* 1. ITEM DESCRIPTION CARD (Sky Blue) */}
-      <section className="rounded-2xl border border-[#8FCBFF] bg-[#EAF5FF] px-3 py-1.5 sm:px-4 sm:py-3.5">
-        <div className="flex items-start justify-between gap-2">
-          <span
-            style={scaledClampStyle(0.78 * 0.75, 2.4 * 0.75, 1.2 * 0.75, textScale, 1.2)}
-            className="shrink-0 font-extrabold tracking-wider text-[#0B63B8] uppercase"
-          >
+      <section className="rounded-xl border border-[#8FCBFF] bg-[#EAF5FF] px-2 py-1 sm:rounded-2xl sm:px-4 sm:py-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="price-card-compact-label shrink-0 font-extrabold tracking-wider text-[#0B63B8] uppercase">
             Item Description
           </span>
 
-          <span
-            style={scaledClampStyle(0.82, 2.5, 1.25, textScale, 1.2)}
-            className="flex min-w-0 items-center justify-end gap-1 text-right font-bold text-[#0B63B8]"
-          >
-            {!isOnline && <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />}
+          <span className="price-card-compact-label flex min-w-0 items-center justify-end gap-1 text-right font-bold text-[#0B63B8]">
+            {!isOnline && <WifiOff className="h-3 w-3 shrink-0 text-amber-700" aria-hidden="true" />}
             <span className="truncate">{descriptionMeta}</span>
           </span>
         </div>
 
-        <div className="mt-0.5 flex items-end justify-between gap-2 sm:mt-1.5">
+        <div className="mt-0.5 flex items-end justify-between gap-2 sm:mt-1">
           <div className="min-w-0 flex-1">
             <h2
-              className={`font-display font-extrabold tracking-tight uppercase ${
+              className={`price-card-compact-title font-display font-extrabold tracking-tight uppercase ${
                 textScale > 1.25 ? 'break-words' : 'line-clamp-2'
               } ${isLoading ? 'text-slate-600' : 'text-[#0B1220]'}`}
-              style={scaledClampStyle(1.3 * 1.25, 4.3 * 1.25, 2 * 1.25, textScale, 1.15)}
             >
               {descriptionTitle}
             </h2>
             {statusHelperNote && (
-              <p className="mt-0.5 text-xs font-medium text-[#0B4A8A]/90">
+              <p className="price-card-compact-label mt-0.5 font-medium text-[#0B4A8A]/90">
                 {statusHelperNote}
               </p>
             )}
@@ -365,9 +358,9 @@ export function PriceDisplayCard({
             <button
               type="button"
               onClick={onRetry}
-              className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-[#8FCBFF] bg-white px-2.5 py-1 text-xs font-bold text-[#0B4A8A] transition-colors hover:bg-sky-50 whitespace-nowrap shrink-0"
+              className="price-card-compact-chip inline-flex min-h-6 items-center gap-1 rounded-md border border-[#8FCBFF] bg-white px-2 py-0.5 font-bold text-[#0B4A8A] transition-colors hover:bg-sky-50 whitespace-nowrap shrink-0"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
+              <RotateCcw className="h-3 w-3" />
               <span>Retry</span>
             </button>
           )}
@@ -375,19 +368,20 @@ export function PriceDisplayCard({
       </section>
 
       {/* 2. ITEM CODE & BARCODE PRODUCT DETAIL CARD (Warm Cream) */}
-      <section className="rounded-2xl border border-[#ECD07E] bg-[#FFF7DA] px-3 py-1.5 sm:px-4 sm:py-3">
-        <div className="grid grid-cols-2 gap-3">
-          <div className="flex min-w-0 flex-col">
-            <p
-              style={scaledClampStyle(0.78 * 0.75, 2.4 * 0.75, 1.2 * 0.75, textScale, 1.2)}
-              className="font-extrabold tracking-wider text-[#8C4A0B] uppercase"
-            >
+      <section className="rounded-xl border border-[#ECD07E] bg-[#FFF7DA] px-2 py-1 sm:rounded-2xl sm:px-4 sm:py-2.5">
+        <div className="grid grid-cols-2 gap-2 sm:gap-3">
+          <div className="flex min-w-0 flex-col justify-between">
+            <p className="price-card-compact-label font-extrabold tracking-wider text-[#8C4A0B] uppercase">
               Item Code
             </p>
-            <div className="flex flex-1 items-center justify-center py-0.5 sm:py-1">
+            <div className="price-card-emphasis-box flex flex-1 items-center justify-center py-0.5">
               <p
-                className={`price-card-emphasis-value w-full text-center font-mono font-extrabold tracking-tight text-[#7A3B08] tabular-nums ${
-                  textScale > 1.25 ? 'break-all' : 'truncate'
+                className={`price-card-emphasis-value w-full text-center font-mono font-extrabold text-[#7A3B08] tabular-nums ${
+                  textScale > 1.25
+                    ? 'price-card-emphasis-wrap'
+                    : displayedCode.length > 8
+                      ? ''
+                      : 'price-card-emphasis-code'
                 }`}
               >
                 {displayedCode}
@@ -395,21 +389,15 @@ export function PriceDisplayCard({
             </div>
           </div>
 
-          <div className="min-w-0 border-l border-[#ECD07E]/80 pl-3">
-            <div className="flex flex-wrap items-center justify-between gap-1">
-              <div className="flex min-w-0 flex-wrap items-center gap-1">
-                <p
-                  style={scaledClampStyle(0.78 * 0.75, 2.4 * 0.75, 1.2 * 0.75, textScale, 1.2)}
-                  className="font-extrabold tracking-wider text-[#8C4A0B] uppercase"
-                >
+          <div className="flex min-w-0 flex-col justify-between border-l border-[#ECD07E]/80 pl-2 sm:pl-3">
+            <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5">
+              <div className="flex min-w-0 items-center gap-1">
+                <p className="price-card-compact-label font-extrabold tracking-wide text-[#8C4A0B] uppercase">
                   Barcode
                 </p>
                 {item && primaryBarcode && (
-                  <span
-                    style={scaledClampStyle(0.68, 2, 1.05, textScale, 1.1)}
-                    className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-100 px-1 py-0.5 font-bold whitespace-nowrap text-emerald-800 uppercase"
-                  >
-                    <Check className="h-3 w-3 shrink-0" />
+                  <span className="price-card-compact-chip inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-100 px-1 py-0.5 font-bold whitespace-nowrap text-emerald-800 uppercase">
+                    <Check className="h-2.5 w-2.5 shrink-0" />
                     <span>Stored</span>
                   </span>
                 )}
@@ -419,23 +407,23 @@ export function PriceDisplayCard({
                   type="button"
                   onClick={() => setShowLinkInput((prev) => !prev)}
                   title={primaryBarcode ? 'Add another barcode' : 'Link barcode to this item'}
-                  style={scaledClampStyle(0.72, 2.2, 1.1, textScale, 1.1)}
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-[#ECD07E] bg-white/80 px-1.5 py-0.5 font-bold text-[#8C4A0B] hover:bg-white"
+                  className="price-card-compact-chip inline-flex shrink-0 items-center gap-0.5 rounded border border-[#ECD07E] bg-white/80 px-1 py-0.5 font-bold text-[#8C4A0B] hover:bg-white"
                 >
-                  <Plus className="h-3 w-3" />
+                  <Plus className="h-2.5 w-2.5" />
                   <span>{primaryBarcode ? 'Add' : 'Link'}</span>
                 </button>
               )}
             </div>
-            <p
-              className={`mt-0.5 font-mono font-bold tracking-wider sm:mt-1 ${
-                textScale > 1.25 ? 'break-all' : 'truncate'
-              } ${primaryBarcode ? 'text-[#7A3B08]' : 'text-[#8C4A0B]/70'}`}
-              style={scaledClampStyle(1.22 * 1.25, 3.9 * 1.25, 2.12 * 1.25, textScale, 1.14)}
-              title={allBarcodes.join(', ') || displayedBarcode}
-            >
-              {displayedBarcode}
-            </p>
+            <div className="flex flex-1 items-center">
+              <p
+                className={`price-card-compact-value w-full font-mono font-bold tracking-tight ${
+                  textScale > 1.25 ? 'break-all' : 'truncate'
+                } ${primaryBarcode ? 'text-[#7A3B08]' : 'text-[#8C4A0B]/70'}`}
+                title={allBarcodes.join(', ') || displayedBarcode}
+              >
+                {displayedBarcode}
+              </p>
+            </div>
           </div>
         </div>
 
@@ -637,19 +625,20 @@ export function PriceDisplayCard({
       )}
 
       {/* 3. 2x2 METRICS GRID: Price, Promo Price, Shop Stock Qty, Warehouse Stock Qty */}
-      <div className="grid grid-cols-2 gap-1.5 sm:gap-3">
+      <div className="grid grid-cols-2 gap-1 sm:gap-2.5">
         {/* Price */}
-        <section className="flex min-h-[60px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2 py-1.5 sm:min-h-[110px] sm:p-4">
-          <p
-            style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
-            className="truncate font-bold text-[#2E5BFF]"
-          >
+        <section className="flex flex-col justify-between rounded-xl border border-[#CBD5FF] bg-[#F7F8FF] px-1.5 py-1 sm:min-h-[104px] sm:rounded-2xl sm:p-3.5">
+          <p className="price-card-compact-label truncate font-bold text-[#2E5BFF]">
             Price
           </p>
-          <div className="flex flex-1 items-center justify-center py-0.5">
+          <div className="price-card-emphasis-box flex flex-1 items-center justify-center py-0.5">
             <p
-              className={`price-card-emphasis-value w-full text-center font-mono font-extrabold tracking-tight text-[#0B1220] tabular-nums ${
-                textScale > 1.25 ? 'break-all' : 'truncate'
+              className={`price-card-emphasis-value w-full text-center font-mono font-extrabold text-[#0B1220] tabular-nums ${
+                textScale > 1.25
+                  ? 'price-card-emphasis-wrap'
+                  : displayedPrice.length > 10
+                    ? 'price-card-emphasis-long'
+                    : ''
               }`}
             >
               {displayedPrice}
@@ -658,17 +647,18 @@ export function PriceDisplayCard({
         </section>
 
         {/* Promo Price */}
-        <section className="flex min-h-[60px] flex-col justify-between rounded-2xl border border-[#A2E3BB] bg-[#EEFAF2] px-2 py-1.5 sm:min-h-[110px] sm:p-4">
-          <p
-            style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
-            className="truncate font-bold text-[#0F8A4B]"
-          >
+        <section className="flex flex-col justify-between rounded-xl border border-[#A2E3BB] bg-[#EEFAF2] px-1.5 py-1 sm:min-h-[104px] sm:rounded-2xl sm:p-3.5">
+          <p className="price-card-compact-label truncate font-bold text-[#0F8A4B]">
             Promo Price
           </p>
-          <div className="flex flex-1 items-center justify-center py-0.5">
+          <div className="price-card-emphasis-box flex flex-1 items-center justify-center py-0.5">
             <p
-              className={`price-card-emphasis-value w-full text-center font-mono font-extrabold tracking-tight text-[#0A8748] tabular-nums ${
-                textScale > 1.25 ? 'break-all' : 'truncate'
+              className={`price-card-emphasis-value w-full text-center font-mono font-extrabold text-[#0A8748] tabular-nums ${
+                textScale > 1.25
+                  ? 'price-card-emphasis-wrap'
+                  : displayedPromo.length > 10
+                    ? 'price-card-emphasis-long'
+                    : ''
               }`}
             >
               {displayedPromo}
@@ -677,147 +667,101 @@ export function PriceDisplayCard({
         </section>
 
         {/* Shop Stock Qty */}
-        <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#CBD5FF] bg-[#F7F8FF] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
-          <p
-            style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
-            className="truncate font-bold text-[#2E5BFF]"
-          >
+        <section className="flex flex-col justify-between rounded-xl border border-[#CBD5FF] bg-[#F7F8FF] px-2 py-1 sm:min-h-[78px] sm:rounded-2xl sm:p-3.5">
+          <p className="price-card-compact-label truncate font-bold text-[#2E5BFF]">
             Shop Stock Qty
           </p>
 
           <p
-            className={`font-mono font-bold tracking-tight text-[#0B1220] ${
+            className={`price-card-compact-value font-mono font-bold tracking-tight text-[#0B1220] ${
               textScale > 1.25 ? 'break-all' : 'truncate'
             }`}
-            style={scaledClampStyle(1.4 * 1.25, 4.7 * 1.25, 2.36 * 1.25, textScale, 1.12)}
           >
             {displayedShopMetric}
           </p>
         </section>
 
         {/* Warehouse Stock Qty */}
-        <section className="flex min-h-[56px] flex-col justify-between rounded-2xl border border-[#F0D68A] bg-[#FFFBEA] px-2.5 py-1.5 sm:min-h-[110px] sm:p-4">
-          <p
-            style={scaledClampStyle(0.84 * 0.75, 2.6 * 0.75, 1.3 * 0.75, textScale, 1.2)}
-            className="truncate font-bold text-[#9A530B]"
-          >
+        <section className="flex flex-col justify-between rounded-xl border border-[#F0D68A] bg-[#FFFBEA] px-2 py-1 sm:min-h-[78px] sm:rounded-2xl sm:p-3.5">
+          <p className="price-card-compact-label truncate font-bold text-[#9A530B]">
             Warehouse Stock Qty
           </p>
           <p
-            className={`font-mono font-bold tracking-tight text-[#0B1220] ${
+            className={`price-card-compact-value font-mono font-bold tracking-tight text-[#0B1220] ${
               textScale > 1.25 ? 'break-all' : 'truncate'
             }`}
-            style={scaledClampStyle(1.4 * 1.25, 4.7 * 1.25, 2.36 * 1.25, textScale, 1.12)}
           >
             {displayedWarehouse}
           </p>
         </section>
       </div>
 
-      {/* 5 & 6. ADDITIONAL ITEM DETAILS: (5) Type, Pack Size & GRN Date, (6) Pending PO & Sales */}
-      <section className="rounded-2xl border border-slate-200 bg-white px-3 py-2 sm:px-4 sm:py-3">
-        <div className="grid grid-cols-3 gap-x-3 gap-y-1">
+      {/* 5 & 6. ADDITIONAL ITEM DETAILS: (5) Type, Pack Size & GRN Date, (6) Pending PO & Sales, Department & Department Area */}
+      <section className="rounded-xl border border-slate-200 bg-white px-2 py-1 sm:rounded-2xl sm:px-4 sm:py-2.5">
+        <div className="grid grid-cols-3 gap-x-2">
           <div className="min-w-0">
-            <p
-              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
-              className="font-semibold text-slate-400 uppercase"
-            >
+            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
               Type
             </p>
-            <p
-              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
-              className="truncate font-mono font-bold text-slate-800"
-            >
+            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
               {item?.type || '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p
-              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
-              className="font-semibold text-slate-400 uppercase"
-            >
+            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
               Pack Size
             </p>
-            <p
-              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
-              className="truncate font-mono font-bold text-slate-800"
-            >
+            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
               {item?.packSize || '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p
-              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
-              className="font-semibold text-slate-400 uppercase"
-            >
+            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
               GRN Date
             </p>
-            <p
-              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
-              className="truncate font-mono font-bold text-slate-800"
-            >
+            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
               {item?.grnDate || '—'}
             </p>
           </div>
         </div>
 
-        <div className="mt-1.5 grid grid-cols-2 gap-x-3 border-t border-slate-100 pt-1.5 sm:mt-2 sm:pt-2">
+        <div className="mt-1 grid grid-cols-2 gap-x-2 border-t border-slate-100 pt-1 sm:mt-1.5 sm:pt-1.5">
           <div className="min-w-0">
-            <p
-              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
-              className="font-semibold text-slate-400 uppercase"
-            >
+            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
               Pending PO
             </p>
-            <p
-              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
-              className="truncate font-mono font-bold text-slate-800"
-            >
+            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
               {item ? item.penPo || '0' : '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p
-              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
-              className="font-semibold text-slate-400 uppercase"
-            >
+            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
               Sales
             </p>
-            <p
-              style={scaledClampStyle(0.95, 2.9, 1.35, textScale, 1.2)}
-              className="truncate font-mono font-bold text-slate-800"
-            >
+            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
               {item ? item.sales || '0' : '—'}
             </p>
           </div>
         </div>
 
-        <div className="mt-1.5 grid grid-cols-1 gap-x-3 gap-y-1 border-t border-slate-100 pt-1.5 sm:mt-2 sm:grid-cols-2 sm:pt-2">
+        <div className="mt-1 grid grid-cols-2 gap-x-2 border-t border-slate-100 pt-1 sm:mt-1.5 sm:pt-1.5">
           <div className="min-w-0">
-            <p
-              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
-              className="font-semibold text-slate-400 uppercase"
-            >
+            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
               Department
             </p>
             <p
-              style={scaledClampStyle(0.9, 2.7, 1.25, textScale, 1.2)}
-              className="truncate font-bold text-slate-800"
+              className="price-card-compact-value truncate font-bold text-slate-800"
               title={displayedDepartment}
             >
               {item ? displayedDepartment : '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p
-              style={scaledClampStyle(0.75, 2.3, 1.15, textScale, 1.15)}
-              className="font-semibold text-slate-400 uppercase"
-            >
+            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
               Department Area
             </p>
             <p
-              style={scaledClampStyle(0.9, 2.7, 1.25, textScale, 1.2)}
-              className="truncate font-bold text-slate-800"
+              className="price-card-compact-value truncate font-bold text-slate-800"
               title={displayedDepartmentArea}
             >
               {item ? displayedDepartmentArea : '—'}

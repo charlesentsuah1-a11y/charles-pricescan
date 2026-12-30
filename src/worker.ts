@@ -751,7 +751,7 @@ async function loadWorkerCatalogCodesOrdered(
   >;
 }> {
   const [d1Res, bundledItems] = await Promise.all([
-    db.prepare('SELECT item_code FROM products ORDER BY upper(item_code) ASC').all<{
+    db.prepare('SELECT item_code FROM products ORDER BY LOWER(item_code) ASC').all<{
       item_code: string;
     }>(),
     loadWorkerBundledCatalogItems(env, requestOrigin),
@@ -1320,6 +1320,7 @@ async function runWorkerDailySyncChunk(
   }
 
   const placeholders = sliceCodes.map(() => '?').join(',');
+  const lowerSliceCodes = sliceCodes.map((c) => c.toLowerCase());
   const [{results: productRows}, {results: promoRows}] = await Promise.all([
     db
       .prepare(
@@ -1329,16 +1330,16 @@ async function runWorkerDailySyncChunk(
            pr.promo_start_date, pr.promo_end_date, pr.wh_qty, pr.shop_qty,
            pr.sales_qty, pr.grn_date, pr.pen_po
          FROM products p
-         LEFT JOIN prices pr ON upper(pr.item_code) = upper(p.item_code)
-         WHERE upper(p.item_code) IN (${placeholders})`,
+         LEFT JOIN prices pr ON LOWER(pr.item_code) = LOWER(p.item_code)
+         WHERE LOWER(p.item_code) IN (${placeholders})`,
       )
-      .bind(...sliceCodes)
+      .bind(...lowerSliceCodes)
       .all<Record<string, unknown>>(),
     db
       .prepare(
-        `SELECT * FROM promo_history WHERE upper(item_code) IN (${placeholders}) ORDER BY detected_at DESC`,
+        `SELECT * FROM promo_history WHERE LOWER(item_code) IN (${placeholders}) ORDER BY detected_at DESC`,
       )
-      .bind(...sliceCodes)
+      .bind(...lowerSliceCodes)
       .all<Record<string, unknown>>(),
   ]);
 
@@ -1421,9 +1422,6 @@ async function runWorkerDailySync(
 
   const effectiveTriggerSource: 'scheduled' | 'manual' =
     options?.triggerSource ?? (options?.force ? 'manual' : 'scheduled');
-  const effectiveTriggeredBy =
-    options?.triggeredBy ??
-    (effectiveTriggerSource === 'manual' ? 'manual-user' : 'auto-00:00-gmt');
 
   workerDailySyncRunning = true;
   const syncRef = `SYNC-${today.replace(/-/g, '')}-${Date.now().toString(36).toUpperCase()}`;
@@ -1475,8 +1473,8 @@ async function runWorkerDailySync(
              pr.grn_date,
              pr.pen_po
            FROM products p
-           LEFT JOIN prices pr ON upper(pr.item_code) = upper(p.item_code)
-           ORDER BY upper(p.item_code) ASC`,
+           LEFT JOIN prices pr ON LOWER(pr.item_code) = LOWER(p.item_code)
+           ORDER BY LOWER(p.item_code) ASC`,
         )
         .all<Record<string, unknown>>(),
       db
@@ -3249,11 +3247,11 @@ async function handleApiRoute(
           `SELECT p.item_code, p.barcode, p.barcodes_json, p.item_name, p.department, p.pack_size, p.type,
                   pr.selling_price, pr.promo_price, pr.promo_start_date, pr.promo_end_date, pr.wh_qty, pr.shop_qty, pr.sales_qty, pr.grn_date, pr.pen_po
            FROM products p
-           LEFT JOIN prices pr ON upper(pr.item_code) = upper(p.item_code)
-           WHERE upper(p.item_code) = ? OR upper(p.barcode) = ? OR p.barcodes_json LIKE ?
+           LEFT JOIN prices pr ON LOWER(pr.item_code) = LOWER(p.item_code)
+           WHERE LOWER(p.item_code) = ? OR upper(p.barcode) = ? OR p.barcodes_json LIKE ?
            LIMIT 1`,
         )
-        .bind(candidate, candidate, `%${candidate}%`)
+        .bind(candidate.toLowerCase(), candidate, `%${candidate}%`)
         .first<Record<string, unknown>>();
       if (row) break;
     }
@@ -4405,7 +4403,7 @@ async function handleApiRoute(
           `SELECT p.item_code, p.barcode, p.barcodes_json, p.item_name, p.department, p.pack_size, p.type, p.updated_at,
                   pr.selling_price, pr.promo_price, pr.promo_start_date, pr.promo_end_date, pr.wh_qty, pr.shop_qty, pr.sales_qty, pr.grn_date, pr.pen_po
            FROM products p
-           LEFT JOIN prices pr ON upper(pr.item_code) = upper(p.item_code)
+           LEFT JOIN prices pr ON LOWER(pr.item_code) = LOWER(p.item_code)
            LIMIT 20000`,
         )
         .all<Record<string, unknown>>(),
@@ -4547,8 +4545,8 @@ async function handleApiRoute(
         if (incoming.length === 0) continue;
 
         const existing = await db
-          .prepare('SELECT item_code, barcode, barcodes_json FROM products WHERE upper(item_code) = ? LIMIT 1')
-          .bind(itemCode)
+          .prepare('SELECT item_code, barcode, barcodes_json FROM products WHERE LOWER(item_code) = ? LIMIT 1')
+          .bind(itemCode.toLowerCase())
           .first<{item_code: string; barcode: string | null; barcodes_json: string | null}>();
 
         if (!existing) continue;

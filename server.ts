@@ -896,9 +896,6 @@ async function runServerDailyMidnightSync(options?: {
   }
   const effectiveTriggerSource: 'scheduled' | 'manual' =
     options?.triggerSource ?? (options?.force ? 'manual' : 'scheduled');
-  const effectiveTriggeredBy =
-    options?.triggeredBy ??
-    (effectiveTriggerSource === 'manual' ? 'manual-user' : 'auto-00:00-gmt');
 
   dailyServerSyncRunning = true;
   const syncRef = `SYNC-${today.replace(/-/g, '')}-${Date.now().toString(36).toUpperCase()}`;
