@@ -289,7 +289,7 @@ export function ScanHistoryList({
               <div className="min-w-0">
                 <h2 className="flex items-center gap-2 font-display text-base font-bold text-slate-900">
                   {isOnline ? (
-                    <Database className="h-4 w-4 text-[#C8161D]" />
+                    <Database className={`h-4 w-4 text-[#C8161D] ${isSyncing ? 'animate-spin' : ''}`} />
                   ) : (
                     <WifiOff className="h-4 w-4 text-amber-600" />
                   )}
