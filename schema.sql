@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS price_comparisons (
 CREATE INDEX IF NOT EXISTS idx_price_cmp_date ON price_comparisons(report_date);
 CREATE INDEX IF NOT EXISTS idx_price_cmp_code ON price_comparisons(item_code);
 CREATE INDEX IF NOT EXISTS idx_price_cmp_date_checked ON price_comparisons(report_date, checked_at DESC);
+CREATE INDEX IF NOT EXISTS idx_price_comparisons_report_checked ON price_comparisons(report_date, checked_at);
 
 CREATE TABLE IF NOT EXISTS price_history (
   id TEXT PRIMARY KEY,
