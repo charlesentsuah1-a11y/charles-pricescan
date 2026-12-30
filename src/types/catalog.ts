@@ -21,6 +21,17 @@ export interface CatalogItem {
   branchName?: string;
   category?: string;
   origin?: 'embedded' | 'live';
+  primaryPriceSource?: string;
+  secondaryPriceSource?: string;
+  primaryRegularPrice?: string;
+  primaryPromoPrice?: string;
+  secondaryRegularPrice?: string;
+  secondaryPromoPrice?: string;
+  sourceUrl?: string;
+  lastPriceVerificationDate?: string;
+  lastPromoVerificationDate?: string;
+  priceDiscrepancyStatus?: 'normal' | 'discrepant' | 'secondary_fallback';
+  sourceVerificationStatus?: 'verified_primary' | 'secondary_source' | 'unverified';
 }
 
 export type LookupStatus = 'found' | 'not_found' | 'upstream_error';
@@ -692,6 +703,24 @@ export interface AppVersionManifest {
   releasedAt: string;
   whatsNew: string[];
   recommendedAction: string;
+}
+
+export interface BarcodeDiscoveryRecord {
+  id: string;
+  itemCode: string;
+  sku?: string;
+  itemName: string;
+  brand?: string;
+  category?: string;
+  sizeVariant?: string;
+  barcode: string;
+  barcodeType: string;
+  sourceName: string;
+  sourceUrl?: string;
+  verificationStatus: 'VERIFIED' | 'CROSS-VERIFIED' | 'UNVERIFIED' | 'NOT FOUND';
+  discoveryDate: string;
+  lastVerificationDate: string;
+  discoveredBy?: string;
 }
 
 
