@@ -700,26 +700,26 @@ export function PriceDisplayCard({
       <section className="rounded-xl border border-slate-200 bg-white px-2 py-1 sm:rounded-2xl sm:px-4 sm:py-2.5">
         <div className="grid grid-cols-3 gap-x-2">
           <div className="min-w-0">
-            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
+            <p className="additional-details-title font-semibold text-slate-400 uppercase">
               Type
             </p>
-            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
+            <p className="additional-details-value truncate font-mono font-bold text-slate-800">
               {item?.type || '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
+            <p className="additional-details-title font-semibold text-slate-400 uppercase">
               Pack Size
             </p>
-            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
+            <p className="additional-details-value truncate font-mono font-bold text-slate-800">
               {item?.packSize || '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
+            <p className="additional-details-title font-semibold text-slate-400 uppercase">
               GRN Date
             </p>
-            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
+            <p className="additional-details-value truncate font-mono font-bold text-slate-800">
               {item?.grnDate || '—'}
             </p>
           </div>
@@ -727,18 +727,18 @@ export function PriceDisplayCard({
 
         <div className="mt-1 grid grid-cols-2 gap-x-2 border-t border-slate-100 pt-1 sm:mt-1.5 sm:pt-1.5">
           <div className="min-w-0">
-            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
+            <p className="additional-details-title font-semibold text-slate-400 uppercase">
               Pending PO
             </p>
-            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
+            <p className="additional-details-value truncate font-mono font-bold text-slate-800">
               {item ? item.penPo || '0' : '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
+            <p className="additional-details-title font-semibold text-slate-400 uppercase">
               Sales
             </p>
-            <p className="price-card-compact-value truncate font-mono font-bold text-slate-800">
+            <p className="additional-details-value truncate font-mono font-bold text-slate-800">
               {item ? item.sales || '0' : '—'}
             </p>
           </div>
@@ -746,22 +746,22 @@ export function PriceDisplayCard({
 
         <div className="mt-1 grid grid-cols-2 gap-x-2 border-t border-slate-100 pt-1 sm:mt-1.5 sm:pt-1.5">
           <div className="min-w-0">
-            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
+            <p className="additional-details-title font-semibold text-slate-400 uppercase">
               Department
             </p>
             <p
-              className="price-card-compact-value truncate font-bold text-slate-800"
+              className="additional-details-value truncate font-bold text-slate-800"
               title={displayedDepartment}
             >
               {item ? displayedDepartment : '—'}
             </p>
           </div>
           <div className="min-w-0">
-            <p className="price-card-compact-label font-semibold text-slate-400 uppercase">
+            <p className="additional-details-title font-semibold text-slate-400 uppercase">
               Department Area
             </p>
             <p
-              className="price-card-compact-value truncate font-bold text-slate-800"
+              className="additional-details-value truncate font-bold text-slate-800"
               title={displayedDepartmentArea}
             >
               {item ? displayedDepartmentArea : '—'}
