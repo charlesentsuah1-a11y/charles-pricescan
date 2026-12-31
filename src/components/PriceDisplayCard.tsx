@@ -376,7 +376,6 @@ export function PriceDisplayCard({
             </p>
             <div className="price-card-emphasis-box flex flex-1 items-center justify-center py-0.5">
               <p
-                style={{fontSize: '300%'}}
                 className={`w-full text-center font-mono font-extrabold text-[#7A3B08] tabular-nums ${
                   textScale > 1.25
                     ? 'price-card-emphasis-wrap'
