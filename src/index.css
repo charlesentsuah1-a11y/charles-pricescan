@@ -504,16 +504,7 @@ html[data-theme-mode="light"] .focus\:border-\[\#C8161D\]:focus {
   line-height: 1.05 !important;
 }
 
-/* 50% font size reduction for titles and values in the red-marked Additional Item Details section */
-.additional-details-title {
-  font-size: calc(var(--app-font-size, calc(1rem * var(--app-text-scale, 1))) * 0.5) !important;
-  line-height: 1.1 !important;
-}
 
-.additional-details-value {
-  font-size: calc(var(--app-font-size, calc(1rem * var(--app-text-scale, 1))) * 0.5) !important;
-  line-height: 1.1 !important;
-}
 
 /* Fit-to-screen scanner viewfinder: takes remaining vertical space above the complete property cards */
 .scanner-viewfinder-fit {
