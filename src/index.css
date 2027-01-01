@@ -506,6 +506,8 @@ html[data-theme-mode="light"] .focus\:border-\[\#C8161D\]:focus {
 
 
 
+
+
 /* Fit-to-screen scanner viewfinder: takes remaining vertical space above the complete property cards */
 .scanner-viewfinder-fit {
   flex: 1 1 0%;

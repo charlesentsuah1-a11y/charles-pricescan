@@ -415,7 +415,7 @@ export function AuthGate({
   };
 
   const resolvedSignupBranch =
-    resolveSelectedShopBranch(signupBranchSelection, signupCustomBranch) || 'Main Store';
+    resolveSelectedShopBranch(signupBranchSelection, signupCustomBranch);
 
   const handleSignupSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -441,6 +441,12 @@ export function AuthGate({
     }
     if (!signupPassword || signupPassword.length < 4) {
       setErrorMsg('Password must be at least 4 characters.');
+      return;
+    }
+
+    const cleanBranch = resolveSelectedShopBranch(signupBranchSelection, signupCustomBranch);
+    if (!cleanBranch) {
+      setErrorMsg('Please select or enter your Shop / Branch.');
       return;
     }
 
@@ -952,17 +958,17 @@ export function AuthGate({
 
                 <div>
                   <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Shop / Branch (Optional)
+                    Shop / Branch (Required)
                   </label>
                   <ShopBranchSelect
                     compact
                     selection={signupBranchSelection}
                     customValue={signupCustomBranch}
                     extraBranches={authStatus?.availableBranches}
-                    required={false}
+                    required={true}
                     onSelectionChange={(val) => setSignupBranchSelection(val)}
                     onCustomValueChange={(val) => setSignupCustomBranch(val)}
-                    placeholder="Defaults to Main Store"
+                    placeholder="Enter your store / branch name"
                   />
                 </div>
 

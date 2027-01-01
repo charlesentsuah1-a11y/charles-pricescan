@@ -633,8 +633,7 @@ export function PriceDisplayCard({
           </p>
           <div className="price-card-emphasis-box flex flex-1 items-center justify-center py-0.5">
             <p
-              style={{fontSize: '300%'}}
-              className={`w-full text-center font-mono font-extrabold text-[#0B1220] tabular-nums ${
+              className={`price-card-emphasis-value w-full text-center font-mono font-extrabold text-[#0B1220] tabular-nums ${
                 textScale > 1.25
                   ? 'price-card-emphasis-wrap'
                   : displayedPrice.length > 10
@@ -654,8 +653,7 @@ export function PriceDisplayCard({
           </p>
           <div className="price-card-emphasis-box flex flex-1 items-center justify-center py-0.5">
             <p
-              style={{fontSize: '300%'}}
-              className={`w-full text-center font-mono font-extrabold text-[#0A8748] tabular-nums ${
+              className={`price-card-emphasis-value w-full text-center font-mono font-extrabold text-[#0A8748] tabular-nums ${
                 textScale > 1.25
                   ? 'price-card-emphasis-wrap'
                   : displayedPromo.length > 10
